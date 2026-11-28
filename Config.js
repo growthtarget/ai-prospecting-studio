@@ -6,8 +6,9 @@
  * File: Config.gs / Config.js
  *
  * Provides frozen master settings, API property keys, model designations,
- * pricing rates, budget guardrails, and canonical header schemas across
- * all 13 core project tabs plus the Email Performance & Deliverability Module.
+ * Search API & B2B Database provider definitions, pricing rates, budget
+ * guardrails, and canonical header schemas across all 13 core project tabs
+ * plus the Email Performance & Deliverability Module.
  * ============================================================================
  */
 
@@ -19,23 +20,74 @@ const APP_CONFIG = Object.freeze({
   defaultOpenAiModel: 'gpt-4o',
   geminiApiKeyProperty: 'GEMINI_API_KEY',
   openAiApiKeyProperty: 'OPENAI_API_KEY',
+
+  // Search API Script Property Keys & Endpoints (Client-Scoped via CLIENT_{NAME}_*)
   serperApiKeyProperty: 'SERPER_API_KEY',
   serperSearchUrl: 'https://google.serper.dev/search',
+  searchApiIoKeyProperty: 'SEARCHAPI_API_KEY',
+  searchApiIoUrl: 'https://www.searchapi.io/api/v1/search',
+  searchApiIoAccountUrl: 'https://www.searchapi.io/api/v1/me',
+  serpApiKeyProperty: 'SERPAPI_API_KEY',
+  serpApiSearchUrl: 'https://serpapi.com/search.json',
+  serpApiAccountUrl: 'https://serpapi.com/account.json',
+  customSearchApiKeyProperty: 'CUSTOM_SEARCH_API_KEY',
+
+  // B2B Contact Database Script Property Keys & Endpoints (Client-Scoped via CLIENT_{NAME}_*)
+  apolloApiKeyProperty: 'APOLLO_API_KEY',
+  apolloAuthHealthUrl: 'https://api.apollo.io/api/v1/auth/health',
+  apolloPeopleSearchUrl: 'https://api.apollo.io/api/v1/mixed_people/api_search',
+  apolloPeopleMatchUrl: 'https://api.apollo.io/api/v1/people/match',
+  hunterApiKeyProperty: 'HUNTER_API_KEY',
+  hunterAccountUrl: 'https://api.hunter.io/v2/account',
+  hunterEmailFinderUrl: 'https://api.hunter.io/v2/email-finder',
+  hunterDomainSearchUrl: 'https://api.hunter.io/v2/domain-search',
+  hunterEmailVerifierUrl: 'https://api.hunter.io/v2/email-verifier',
+  pdlApiKeyProperty: 'PDL_API_KEY',
+  pdlPersonEnrichUrl: 'https://api.peopledatalabs.com/v5/person/enrich',
+  pdlCompanyCleanUrl: 'https://api.peopledatalabs.com/v5/company/clean',
+  customB2bApiKeyProperty: 'CUSTOM_B2B_API_KEY',
+
   openAiResponsesUrl: 'https://api.openai.com/v1/responses',
   openAiChatCompletionsUrl: 'https://api.openai.com/v1/chat/completions',
   defaultEmailVerifier: 'ZeroBounce',
+  defaultSearchProvider: 'None (AI Grounding Only)',
+  defaultB2bDbProvider: 'None',
   defaultSenderMode: 'Workspace Gmail (Drafts Only)',
   emailEventsSheetName: 'EmailEvents',
   deliverabilityDashboardSheetName: 'Email Deliverability',
   deliverabilityLookbackDays: 7,
   deliverabilityDeliveryGraceHours: 4,
 
-  // API Financial & Guardrail Defaults (Configurable)
-  guardrails: {
+  // Canonical Provider Option Lists (Used by ControlPanel, Audits & PersonaMapper)
+  searchProviders: Object.freeze([
+    'None (AI Grounding Only)',
+    'Serper.dev (Google Search)',
+    'SearchAPI.io (Google Search)',
+    'SerpApi (Google Search)',
+    'Custom HTTPS'
+  ]),
+  b2bDbProviders: Object.freeze([
+    'None',
+    'Apollo.io',
+    'Hunter.io',
+    'People Data Labs',
+    'Auto Waterfall (Apollo -> Hunter -> PDL)',
+    'Custom HTTPS'
+  ]),
+  b2bAutoWaterfallOrder: Object.freeze([
+    'Apollo.io',
+    'Hunter.io',
+    'People Data Labs'
+  ]),
+
+  // API Financial & Guardrail Defaults (Configurable per Client in Agent Settings / Script Properties)
+  guardrails: Object.freeze({
     defaultDailySpendCapUsd: 10.00,        // Max daily spend limit in USD before hard exit
     defaultMinVerifierCredits: 500,        // Minimum email verification credits before email alert
-    // Standard Pricing Rates (per 1 Million tokens for LLMs, per unit/query for search & verifiers)
-    pricing: {
+    defaultMinSearchCredits: 100,          // Minimum Search API credits before low-credit warning
+    defaultMinB2bCredits: 50,              // Minimum B2B DB credits before low-credit warning
+    // Standard Pricing Rates (per 1 Million tokens for LLMs, per unit/query for search, B2B & verifiers)
+    pricing: Object.freeze({
       'gemini-4-carbon':       { inputPer1M: 2.00,  outputPer1M: 10.00 },
       'gemini-4-argon':        { inputPer1M: 2.00,  outputPer1M: 10.00 },
       'gemini-4-neon':         { inputPer1M: 3.00,  outputPer1M: 15.00 },
@@ -58,12 +110,22 @@ const APP_CONFIG = Object.freeze({
       'o1-mini':               { inputPer1M: 1.10,  outputPer1M: 4.40 },
       'o4-mini':               { inputPer1M: 1.10,  outputPer1M: 4.40 },
       'Serper':                { costPerUnit: 0.001 },
+      'Serper.dev':            { costPerUnit: 0.001 },
+      'SearchAPI.io':          { costPerUnit: 0.004 },
+      'SerpApi':               { costPerUnit: 0.015 },
+      'Custom Search':         { costPerUnit: 0.002 },
+      'Apollo Search':         { costPerUnit: 0.000 },
+      'Apollo.io':             { costPerUnit: 0.020 },
+      'Hunter.io':             { costPerUnit: 0.025 },
+      'Hunter Verifier':       { costPerUnit: 0.011 },
+      'People Data Labs':      { costPerUnit: 0.280 },
+      'Custom B2B':            { costPerUnit: 0.025 },
       'ZeroBounce':            { costPerUnit: 0.007 },
       'MillionVerifier':       { costPerUnit: 0.003 },
       'NeverBounce':           { costPerUnit: 0.008 },
       'Custom HTTPS':          { costPerUnit: 0.005 }
-    }
-  },
+    })
+  }),
 
   // Confirmed Tab Schemas (Exact 13 Core Tabs + 2 Deliverability Module Tabs)
   sheetDefinitions: [

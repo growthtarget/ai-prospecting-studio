@@ -32,6 +32,7 @@
       .status { font-size: 11px; padding: 8px; border-radius: 4px; margin-top: 8px; display: none; line-height: 1.4; word-break: break-word; }
       .status.info { display: block; background: #e8f0fe; color: #174ea6; border: 1px solid #d2e3fc; }
       .status.success { display: block; background: #e6f4ea; color: #137333; border: 1px solid #ceead6; }
+      .status.warn { display: block; background: #fef7e0; color: #b06000; border: 1px solid #fde293; }
       .status.error { display: block; background: #fce8e6; color: #c5221f; border: 1px solid #fad2cf; }
       .hint { font-size: 11px; color: #5f6368; margin-top: 3px; font-style: italic; }
       .client-badge { font-size: 11px; padding: 5px 8px; border-radius: 4px; margin-top: 5px; line-height: 1.35; }
@@ -367,13 +368,52 @@
       </div>
     </div>
 
-    <!-- 5. Email Verification & Sender Config -->
+    <!-- 5. Search, B2B Database, Email Verification & Sender Profile -->
     <div class="card">
       <div class="section-toggle" onclick="toggleSection('secEmail')">
-        <span>5. Email Verification & Sender Profile</span>
+        <span>5. Search, B2B DB, Verifier &amp; Sender</span>
         <span id="iconEmail">▼</span>
       </div>
       <div id="secEmail">
+        <div class="subheading">Search API (Live LinkedIn &amp; Domain Pre-Search)</div>
+        <div class="field">
+          <label for="searchProviderSelect">Search API Provider</label>
+          <select id="searchProviderSelect" onchange="onSearchChanged()">
+            <option value="None (AI Grounding Only)" selected>None (AI Grounding Only)</option>
+            <option value="Serper.dev (Google Search)">Serper.dev (Google Search — $0.001/query)</option>
+            <option value="SearchAPI.io (Google Search)">SearchAPI.io (Google Search)</option>
+            <option value="SerpApi (Google Search)">SerpApi (Google Search)</option>
+            <option value="Custom HTTPS">Custom HTTPS Search Endpoint</option>
+          </select>
+          <div class="hint" id="searchHint">AI Grounding (or Apollo 0-credit Search if configured) will handle persona discovery.</div>
+        </div>
+        <div class="field" id="searchEndpointField" style="display:none;">
+          <label for="searchEndpointInput">Custom Search HTTPS Endpoint</label>
+          <input type="text" id="searchEndpointInput" placeholder="https://your-search-api.com/search">
+        </div>
+
+        <hr>
+
+        <div class="subheading">B2B Contact Database (Optional Enrichment)</div>
+        <div class="field">
+          <label for="b2bDbProviderSelect">B2B Database Provider</label>
+          <select id="b2bDbProviderSelect" onchange="onB2bDbChanged()">
+            <option value="None" selected>None (Use Search + Pattern Memory)</option>
+            <option value="Apollo.io">Apollo.io (0-cr Search + Verified Match)</option>
+            <option value="Hunter.io">Hunter.io (Email Finder + Built-in Verifier)</option>
+            <option value="People Data Labs">People Data Labs (Enrichment Fallback)</option>
+            <option value="Auto Waterfall (Apollo -> Hunter -> PDL)">Auto Waterfall (Apollo -&gt; Hunter -&gt; PDL)</option>
+            <option value="Custom HTTPS">Custom HTTPS B2B Endpoint</option>
+          </select>
+          <div class="hint" id="b2bDbHint">Uses client's Search + Domain-Pattern Memory + Email Verifier without B2B DB spend.</div>
+        </div>
+        <div class="field" id="b2bDbEndpointField" style="display:none;">
+          <label for="b2bDbEndpointInput">Custom B2B DB HTTPS Endpoint</label>
+          <input type="text" id="b2bDbEndpointInput" placeholder="https://your-b2b-api.com/enrich">
+        </div>
+
+        <hr>
+
         <div class="subheading">Email Verification Service</div>
         <div class="field">
           <label for="emailVerifierSelect">Email Verification Provider</label>
@@ -384,6 +424,7 @@
             <option value="Custom HTTPS">Custom HTTPS REST Endpoint</option>
             <option value="None">None (Skip Verification)</option>
           </select>
+          <div class="hint" id="verifierHint">Zero double-verification: B2B-verified emails skip verifier; verifier-verified emails skip B2B.</div>
         </div>
         <div class="field" id="verifierEndpointField">
           <label for="emailEndpoint">Verifier Endpoint (Optional if standard)</label>
@@ -580,6 +621,23 @@
         '1000+ Enterprise'
       ];
 
+      var SEARCH_PROVIDER_PRESETS_ = [
+        'None (AI Grounding Only)',
+        'Serper.dev (Google Search)',
+        'SearchAPI.io (Google Search)',
+        'SerpApi (Google Search)',
+        'Custom HTTPS'
+      ];
+
+      var B2B_PROVIDER_PRESETS_ = [
+        'None',
+        'Apollo.io',
+        'Hunter.io',
+        'People Data Labs',
+        'Auto Waterfall (Apollo -> Hunter -> PDL)',
+        'Custom HTTPS'
+      ];
+
       window.onload = function() {
         const activeClientsList = getAllKnownClients_(serverClients);
         if (serverCampaigns && serverCampaigns.length > 0) {
@@ -692,13 +750,17 @@
         presetSel.value = matched;
       }
 
-      function ensureTargetingSectionExpanded_() {
-        const sec = document.getElementById('secTargeting');
-        const icon = document.getElementById('iconTargeting');
+      function ensureSectionExpanded_(secId, iconId) {
+        const sec = document.getElementById(secId);
+        const icon = document.getElementById(iconId);
         if (sec && sec.style.display === 'none') {
           sec.style.display = 'block';
           if (icon) icon.textContent = '▼';
         }
+      }
+
+      function ensureTargetingSectionExpanded_() {
+        ensureSectionExpanded_('secTargeting', 'iconTargeting');
       }
 
       function setTargetCountriesValue_(rawCountry) {
@@ -1061,6 +1123,9 @@
           lastValidClientOwner = select.value;
         }
         updateClientScopeBadge_();
+        onSearchChanged();
+        onB2bDbChanged();
+        onVerifierChanged();
         onSenderChanged();
       }
 
@@ -1130,6 +1195,9 @@
         const selectedClient = select.value || 'Growth Target';
         lastValidClientOwner = selectedClient;
         updateClientScopeBadge_();
+        onSearchChanged();
+        onB2bDbChanged();
+        onVerifierChanged();
         onSenderChanged();
 
         const selectedCamp = renderCampaignOptionsForClient(selectedClient);
@@ -1376,6 +1444,15 @@
         return s || 'Workspace Gmail (Drafts Only)';
       }
 
+      function normalizePresetSelectValue_(rawVal, presetsList, fallback) {
+        const clean = String(rawVal || '').trim();
+        if (!clean) return fallback;
+        const found = presetsList.find(function(item) {
+          return item.toLowerCase() === clean.toLowerCase();
+        });
+        return found || fallback;
+      }
+
       function populateNewCampaignDefaults_(clientName) {
         const targetClient = String(clientName || lastValidClientOwner || 'Growth Target').trim();
         document.getElementById('campaignIdInput').value = suggestNextCampaignId_(targetClient);
@@ -1429,6 +1506,11 @@
         document.getElementById('aiProviderSelect').value = 'GEMINI';
         renderAiModelOptions_('GEMINI', 'gemini-3.8-flash');
 
+        document.getElementById('searchProviderSelect').value = 'None (AI Grounding Only)';
+        document.getElementById('searchEndpointInput').value = '';
+        document.getElementById('b2bDbProviderSelect').value = 'None';
+        document.getElementById('b2bDbEndpointInput').value = '';
+
         document.getElementById('emailVerifierSelect').value = 'ZeroBounce';
         document.getElementById('emailEndpoint').value = '';
         document.getElementById('senderProviderSelect').value = 'Workspace Gmail (Drafts Only)';
@@ -1440,8 +1522,10 @@
         document.getElementById('senderEmail').value = '';
         document.getElementById('replyToEmail').value = '';
 
-        onSenderChanged();
+        onSearchChanged();
+        onB2bDbChanged();
         onVerifierChanged();
+        onSenderChanged();
       }
 
       function populateFormWithData(data) {
@@ -1508,6 +1592,20 @@
         document.getElementById('aiProviderSelect').value = aiProv;
         renderAiModelOptions_(aiProv, data.aiModel || (aiProv === 'GEMINI' ? 'gemini-3.8-flash' : 'gpt-4o'));
 
+        document.getElementById('searchProviderSelect').value = normalizePresetSelectValue_(
+          data.searchProvider,
+          SEARCH_PROVIDER_PRESETS_,
+          'None (AI Grounding Only)'
+        );
+        document.getElementById('searchEndpointInput').value = data.searchEndpoint || '';
+
+        document.getElementById('b2bDbProviderSelect').value = normalizePresetSelectValue_(
+          data.b2bDbProvider,
+          B2B_PROVIDER_PRESETS_,
+          'None'
+        );
+        document.getElementById('b2bDbEndpointInput').value = data.b2bDbEndpoint || '';
+
         document.getElementById('emailVerifierSelect').value = data.emailVerifier || 'ZeroBounce';
         document.getElementById('emailEndpoint').value = data.emailEndpoint || '';
 
@@ -1523,8 +1621,10 @@
         document.getElementById('senderEmail').value = data.senderEmail || '';
         document.getElementById('replyToEmail').value = data.replyToEmail || data.senderEmail || '';
 
-        onSenderChanged();
+        onSearchChanged();
+        onB2bDbChanged();
         onVerifierChanged();
+        onSenderChanged();
       }
 
       function onCampaignSelected(skipSync, statusPrefix) {
@@ -1583,13 +1683,88 @@
         renderAiModelOptions_(p, defaultModel);
       }
 
+      function onSearchChanged() {
+        const sel = document.getElementById('searchProviderSelect');
+        if (!sel) return;
+        const val = sel.value;
+        const endpointField = document.getElementById('searchEndpointField');
+        const hintEl = document.getElementById('searchHint');
+        const selectedClient = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : 'Growth Target';
+        const isLocal = isLocalBrand_(selectedClient);
+        const prefix = normalizeClientPrefix_(selectedClient);
+
+        if (endpointField) {
+          endpointField.style.display = (val === 'Custom HTTPS') ? 'block' : 'none';
+        }
+        if (!hintEl) return;
+
+        if (val === 'Serper.dev (Google Search)') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'SERPER_API_KEY' : prefix + 'SERPER_API_KEY') + ' ($0.001/query). Auto-bypasses with warning if out of credits.';
+        } else if (val === 'SearchAPI.io (Google Search)') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'SEARCHAPI_API_KEY' : prefix + 'SEARCHAPI_API_KEY') + ' (includes free $0.00 balance check & auto-bypass).';
+        } else if (val === 'SerpApi (Google Search)') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'SERPAPI_API_KEY' : prefix + 'SERPAPI_API_KEY') + ' (includes free $0.00 balance check & auto-bypass).';
+        } else if (val === 'Custom HTTPS') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'CUSTOM_SEARCH_API_KEY' : prefix + 'CUSTOM_SEARCH_API_KEY') + ' + HTTPS endpoint below.';
+        } else {
+          hintEl.textContent = 'Uses AI Search Grounding (or Apollo 0-credit Search if configured) at $0.00 Search API cost.';
+        }
+      }
+
+      function onB2bDbChanged() {
+        const sel = document.getElementById('b2bDbProviderSelect');
+        if (!sel) return;
+        const val = sel.value;
+        const endpointField = document.getElementById('b2bDbEndpointField');
+        const hintEl = document.getElementById('b2bDbHint');
+        const selectedClient = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : 'Growth Target';
+        const isLocal = isLocalBrand_(selectedClient);
+        const prefix = normalizeClientPrefix_(selectedClient);
+
+        if (endpointField) {
+          endpointField.style.display = (val === 'Custom HTTPS') ? 'block' : 'none';
+        }
+        if (!hintEl) return;
+
+        if (val === 'Apollo.io') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'APOLLO_API_KEY' : prefix + 'APOLLO_API_KEY') + ' (0-credit Search + Verified Match; phones OFF). Verified matches skip Verifier.';
+        } else if (val === 'Hunter.io') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'HUNTER_API_KEY' : prefix + 'HUNTER_API_KEY') + ' (Email Finder + Domain Pattern). Verified matches skip Verifier.';
+        } else if (val === 'People Data Labs') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'PDL_API_KEY' : prefix + 'PDL_API_KEY') + ' (last-resort enrichment; pairs with Verifier if enabled).';
+        } else if (val.indexOf('Auto Waterfall') >= 0) {
+          hintEl.textContent = 'Tries configured keys in cost order: Apollo -> Hunter -> PDL (' + (isLocal ? 'APOLLO_ / HUNTER_ / PDL_API_KEY' : prefix + '*') + '). Auto-skips exhausted services.';
+        } else if (val === 'Custom HTTPS') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'CUSTOM_B2B_API_KEY' : prefix + 'CUSTOM_B2B_API_KEY') + ' + HTTPS endpoint below.';
+        } else {
+          hintEl.textContent = 'Disabled — uses Search + $0.00 Domain-Pattern Memory + Email Verifier.';
+        }
+      }
+
       function onVerifierChanged() {
         const v = document.getElementById('emailVerifierSelect').value;
         const ep = document.getElementById('emailEndpoint');
+        const hintEl = document.getElementById('verifierHint');
+        const selectedClient = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : 'Growth Target';
+        const isLocal = isLocalBrand_(selectedClient);
+        const prefix = normalizeClientPrefix_(selectedClient);
+
         if (v === 'ZeroBounce') ep.placeholder = 'https://api.zerobounce.net/v2/validate';
         if (v === 'MillionVerifier') ep.placeholder = 'https://api.millionverifier.com/api/v3/';
         if (v === 'NeverBounce') ep.placeholder = 'https://api.neverbounce.com/v4/single/check';
         if (v === 'Custom HTTPS') ep.placeholder = 'https://your-custom-api.com/verify';
+
+        if (!hintEl) return;
+        if (v === 'None') {
+          hintEl.textContent = 'Skipped — trusts B2B verified emails if active, or marks inferred guesses "unverified / Needs Review".';
+        } else {
+          const baseKey = (v === 'MillionVerifier')
+            ? 'MILLIONVERIFIER_API_KEY'
+            : ((v === 'NeverBounce')
+              ? 'NEVERBOUNCE_API_KEY'
+              : ((v === 'Custom HTTPS') ? 'CUSTOM_VERIFIER_API_KEY' : 'ZEROBOUNCE_API_KEY'));
+          hintEl.textContent = 'Uses ' + (isLocal ? baseKey : prefix + baseKey) + ' (or _VERIFIER_API_KEY). Skipped automatically if B2B DB already verified the email.';
+        }
       }
 
       function onSenderChanged() {
@@ -1718,6 +1893,10 @@
           campaignId: campaignId,
           aiProvider: document.getElementById('aiProviderSelect').value,
           aiModel: getSelectedAiModel_(),
+          searchProvider: document.getElementById('searchProviderSelect').value,
+          searchEndpoint: document.getElementById('searchEndpointInput').value.trim(),
+          b2bDbProvider: document.getElementById('b2bDbProviderSelect').value,
+          b2bDbEndpoint: document.getElementById('b2bDbEndpointInput').value.trim(),
           emailVerifier: document.getElementById('emailVerifierSelect').value,
           emailEndpoint: document.getElementById('emailEndpoint').value.trim(),
           emailSenderProvider: document.getElementById('senderProviderSelect').value,
@@ -1726,7 +1905,7 @@
         };
 
         setPipelineBusy_(true);
-        showStatus('🩺 Testing Budget Cap, AI Key, Verifier Credits, Sender Mailbox & Serper Key for "' + ownerVal + '" ($0.00 dry-run)...', 'info');
+        showStatus('🩺 Testing Budget, AI, Search API, B2B DB, Verifier & Sender for "' + ownerVal + '" ($0.00 dry-run)...', 'info');
 
         google.script.run
           .withSuccessHandler(function(res) {
@@ -1749,7 +1928,7 @@
             if (res.overallStatus === 'PASS') {
               showStatus('✅ All connections & budget checks PASSED for "' + res.clientName + '" (' + res.checkedAt + '). Ready to run!', 'success');
             } else if (res.overallStatus === 'WARN') {
-              showStatus('⚠️ Connection audit passed with warnings for "' + res.clientName + '" (' + res.checkedAt + '). Review details above.', 'info');
+              showStatus('⚠️ Connection audit passed with warnings for "' + res.clientName + '" (' + res.checkedAt + '). Review details above.', 'warn');
             } else {
               showStatus('❌ Connection / Budget audit detected blocking issue(s) for "' + res.clientName + '". Review details above before running.', 'error');
             }
@@ -1788,11 +1967,15 @@
 
         appendAuditRow('Budget', res.budget);
         appendAuditRow('AI (' + ((res.ai && res.ai.provider) || 'LLM') + ')', res.ai);
+        const searchItem = res.search || res.serper;
+        if (searchItem) {
+          appendAuditRow('Search (' + (searchItem.provider || 'None') + ')', searchItem);
+        }
+        if (res.b2bDb) {
+          appendAuditRow('B2B DB (' + (res.b2bDb.provider || 'None') + ')', res.b2bDb);
+        }
         appendAuditRow('Verifier (' + ((res.verifier && res.verifier.provider) || 'None') + ')', res.verifier);
         appendAuditRow('Sender (' + ((res.sender && res.sender.provider) || 'Gmail') + ')', res.sender);
-        if (res.serper) {
-          appendAuditRow('Serper Search', res.serper);
-        }
         box.style.display = 'block';
       }
 
@@ -1835,21 +2018,35 @@
         }
         if (document.getElementById('aiModelSelect').value === '__CUSTOM_MODEL__' &&
             !document.getElementById('aiModelCustomInput').value.trim()) {
+          ensureSectionExpanded_('secAI', 'iconAI');
           showStatus('⚠️ Please enter a Custom AI Model ID or select a preset model.', 'error');
           document.getElementById('aiModelCustomInput').focus();
+          return;
+        }
+
+        const selectedSearchProvider = document.getElementById('searchProviderSelect').value;
+        const searchEndpointVal = document.getElementById('searchEndpointInput').value.trim();
+        if (selectedSearchProvider === 'Custom HTTPS' && !/^https:\/\//i.test(searchEndpointVal)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ Custom Search HTTPS requires a valid https:// endpoint URL in Section 5.', 'error');
+          document.getElementById('searchEndpointInput').focus();
+          return;
+        }
+
+        const selectedB2bProvider = document.getElementById('b2bDbProviderSelect').value;
+        const b2bEndpointVal = document.getElementById('b2bDbEndpointInput').value.trim();
+        if (selectedB2bProvider === 'Custom HTTPS' && !/^https:\/\//i.test(b2bEndpointVal)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ Custom B2B DB HTTPS requires a valid https:// endpoint URL in Section 5.', 'error');
+          document.getElementById('b2bDbEndpointInput').focus();
           return;
         }
 
         const selectedSenderProvider = document.getElementById('senderProviderSelect').value;
         const senderEmailVal = document.getElementById('senderEmail').value.trim();
         if (selectedSenderProvider.indexOf('Microsoft 365') >= 0 && (!senderEmailVal || senderEmailVal.indexOf('@') < 1)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
           showStatus('⚠️ Microsoft 365 requires a valid Sender Email / Mailbox (e.g. sales@clientdomain.com) in Section 5 before saving.', 'error');
-          const secEmail = document.getElementById('secEmail');
-          const iconEmail = document.getElementById('iconEmail');
-          if (secEmail && secEmail.style.display === 'none') {
-            secEmail.style.display = 'block';
-            if (iconEmail) iconEmail.textContent = '▼';
-          }
           document.getElementById('senderEmail').focus();
           return;
         }
@@ -1898,6 +2095,11 @@
 
           aiProvider: document.getElementById('aiProviderSelect').value,
           aiModel: getSelectedAiModel_(),
+
+          searchProvider: selectedSearchProvider,
+          searchEndpoint: searchEndpointVal,
+          b2bDbProvider: selectedB2bProvider,
+          b2bDbEndpoint: b2bEndpointVal,
 
           emailVerifier: document.getElementById('emailVerifierSelect').value,
           emailEndpoint: document.getElementById('emailEndpoint').value.trim(),
@@ -1983,7 +2185,11 @@
             setPipelineBusy_(false);
             refreshBudgetSnapshot_();
             if (res && res.success) {
-              showStatus('✅ ' + res.message, 'success');
+              if (res.hasWarnings || (Array.isArray(res.warnings) && res.warnings.length > 0)) {
+                showStatus('⚠️ ' + res.message, 'warn');
+              } else {
+                showStatus('✅ ' + res.message, 'success');
+              }
             } else {
               showStatus('⚠️ ' + (res ? res.message : 'Persona Mapper finished with no leads.'), 'error');
             }

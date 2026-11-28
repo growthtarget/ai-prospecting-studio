@@ -103,9 +103,10 @@ function isStudioValidSecretValue_(val) {
   const s = String(val || '').trim();
   if (!s) return false;
   const upper = s.toUpperCase();
-  if (upper.indexOf('PASTE_') >= 0) return false;
+  if (upper.indexOf('PASTE_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
   if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
-  if (upper.indexOf('PROTECTED') >= 0 && s.length < 35) return false;
+  if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
+  if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
   return true;
 }
 
@@ -135,6 +136,80 @@ function normalizeClientPropertyPrefix_(clientName) {
     .replace(/[^A-Z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
   return clean ? ('CLIENT_' + clean + '_') : '';
+}
+
+/**
+ * Reads extended attributes stored in "Campaigns" Column AA (Campaign Config JSON) for a Campaign ID.
+ */
+function readCampaignExtendedJson_(ss, campaignId) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const cid = String(campaignId || '').trim().toLowerCase();
+  if (!spreadsheet || !cid) return {};
+
+  const campSheet = spreadsheet.getSheetByName('Campaigns');
+  if (!campSheet || campSheet.getLastRow() <= 1) return {};
+
+  const data = campSheet.getDataRange().getValues();
+  const headers = data[0].map(function(h) { return normalizeStudioKey(h); });
+  const idIdx = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
+  const jsonIdx = headers.indexOf('CAMPAIGNCONFIGJSON');
+  if (jsonIdx < 0) return {};
+
+  for (let r = 1; r < data.length; r++) {
+    if (String(data[r][idIdx] || '').trim().toLowerCase() === cid) {
+      const rawJson = data[r][jsonIdx];
+      if (!rawJson) return {};
+      try {
+        const parsed = JSON.parse(rawJson);
+        return (parsed && typeof parsed === 'object') ? parsed : {};
+      } catch (e) {
+        return {};
+      }
+    }
+  }
+  return {};
+}
+
+/**
+ * Dynamically locates the Campaign Performance Rollup title, header, and first data row
+ * on "Dashboard" (supports both legacy Row 16/17/18 and upgraded Row 17/18/19 layouts).
+ */
+function findDashboardRollupLayout_(dashSheet) {
+  const fallback = { titleRow: 17, headerRow: 18, dataStartRow: 19 };
+  if (!dashSheet) return fallback;
+
+  const lastRow = Math.max(dashSheet.getLastRow(), 22);
+  const scanMax = Math.min(lastRow, 30);
+  const colA = dashSheet.getRange(1, 1, scanMax, 1).getValues();
+
+  let titleRow = -1;
+  let headerRow = -1;
+  for (let r = 13; r < colA.length; r++) {
+    const val = String(colA[r][0] || '').trim();
+    const norm = normalizeStudioKey(val);
+    if (norm === 'CAMPAIGNPERFORMANCEROLLUP') {
+      titleRow = r + 1;
+    } else if (norm === 'CAMPAIGNID' && r >= 14) {
+      headerRow = r + 1;
+      break;
+    }
+  }
+
+  if (headerRow > 0) {
+    return {
+      titleRow: titleRow > 0 ? titleRow : (headerRow - 1),
+      headerRow: headerRow,
+      dataStartRow: headerRow + 1
+    };
+  }
+  if (titleRow > 0) {
+    return {
+      titleRow: titleRow,
+      headerRow: titleRow + 1,
+      dataStartRow: titleRow + 2
+    };
+  }
+  return fallback;
 }
 
 /**
@@ -479,9 +554,9 @@ function filterCampaignsSheetByClient_(ss, clientName) {
 }
 
 /**
- * Filters the "Dashboard" tab's Campaign Performance Rollup table (Row 17+, Col C = Department)
+ * Filters the "Dashboard" tab's Campaign Performance Rollup table (Col C = Department)
  * using native Google Sheets FilterCriteria so only campaigns belonging to clientName are shown.
- * Leaves Dashboard KPI rows (Rows 1-16) completely untouched.
+ * Leaves Dashboard KPI rows completely untouched.
  */
 function filterDashboardRollupByClient_(ss, clientName) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -490,10 +565,9 @@ function filterDashboardRollupByClient_(ss, clientName) {
   const dashSheet = spreadsheet.getSheetByName('Dashboard');
   if (!dashSheet) return;
 
-  // Locate the Campaign Performance Rollup header row (default Row 17)
   let headerRow = -1;
   let deptColIndex = 3;
-  const scanMax = Math.min(dashSheet.getLastRow(), 25);
+  const scanMax = Math.min(dashSheet.getLastRow(), 30);
   if (scanMax >= 15) {
     const scanCols = Math.min(Math.max(dashSheet.getLastColumn(), 7), 10);
     const scanVals = dashSheet.getRange(15, 1, scanMax - 14, scanCols).getValues();
@@ -587,7 +661,6 @@ function filterDashboardRollupByClient_(ss, clientName) {
  * Adds or reactivates a Client / Account in "Lists & Settings", pins Client - Account rows
  * at the top, refreshes sheet dropdowns, provisions "Agent Settings", and filters tabs
  * (including Email Deliverability B3/D3).
- * Callable directly from the Sidebar Control Panel "[ + Add New Client... ]".
  */
 function addClientAccountToSettings(clientName) {
   const cleanName = String(clientName || '').trim();
@@ -846,8 +919,9 @@ function onEdit(e) {
           if (dashSheet) {
             dashSheet.getRange('C1').setValue(val);
             dashSheet.getRange('B4').setValue(val);
+            const rollupLayout = findDashboardRollupLayout_(dashSheet);
             const lastDashR = dashSheet.getLastRow();
-            for (let dr = 18; dr <= lastDashR; dr++) {
+            for (let dr = rollupLayout.dataStartRow; dr <= lastDashR; dr++) {
               if (String(dashSheet.getRange(dr, 1).getValue()).trim() === editedCampId) {
                 dashSheet.getRange(dr, 2).setValue(val);
                 break;
@@ -909,7 +983,6 @@ function onEdit(e) {
       const listVal = String(rowVals[1] || '').trim();
       const lowerType = listType.toLowerCase();
 
-      // Wait until both List name and Value are filled so an in-progress new row doesn't jump mid-entry
       if (listType && listVal) {
         const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
         if (typeof sortListsAndSettingsTab_ === 'function') {
@@ -1016,9 +1089,10 @@ function updateDashboardStatusOnly_(cid, newStatus) {
   dashSheet.getRange('D1').setValue(newStatus);
   dashSheet.getRange('C4').setValue(newStatus);
 
+  const rollupLayout = findDashboardRollupLayout_(dashSheet);
   const lastRow = dashSheet.getLastRow();
-  if (lastRow >= 18) {
-    for (let r = 18; r <= lastRow; r++) {
+  if (lastRow >= rollupLayout.dataStartRow) {
+    for (let r = rollupLayout.dataStartRow; r <= lastRow; r++) {
       const rowCampId = String(dashSheet.getRange(r, 1).getValue()).trim();
       if (rowCampId === cid) {
         dashSheet.getRange(r, 4).setValue(newStatus);
@@ -1223,6 +1297,10 @@ function getSidebarInitialData() {
             campaignObj = Object.assign(campaignObj, parsed);
             if (parsed.senderEmail) campaignObj.senderEmail = String(parsed.senderEmail).trim();
             if (parsed.replyToEmail) campaignObj.replyToEmail = String(parsed.replyToEmail).trim();
+            if (parsed.searchProvider) campaignObj.searchProvider = String(parsed.searchProvider).trim();
+            if (parsed.searchEndpoint) campaignObj.searchEndpoint = String(parsed.searchEndpoint).trim();
+            if (parsed.b2bDbProvider) campaignObj.b2bDbProvider = String(parsed.b2bDbProvider).trim();
+            if (parsed.b2bDbEndpoint) campaignObj.b2bDbEndpoint = String(parsed.b2bDbEndpoint).trim();
           }
         } catch (e) {}
       }
@@ -1263,6 +1341,9 @@ function getSidebarInitialData() {
       if (senderNameIdx >= 0 && campData[i][senderNameIdx]) campaignObj.senderName = String(campData[i][senderNameIdx]).trim();
       if (senderTitleIdx >= 0 && campData[i][senderTitleIdx]) campaignObj.senderTitle = String(campData[i][senderTitleIdx]).trim();
       if (senderCoIdx >= 0 && campData[i][senderCoIdx]) campaignObj.senderCompany = String(campData[i][senderCoIdx]).trim();
+
+      if (!campaignObj.searchProvider) campaignObj.searchProvider = 'None (AI Grounding Only)';
+      if (!campaignObj.b2bDbProvider) campaignObj.b2bDbProvider = 'None';
 
       configsMap[cid] = campaignObj;
     }
@@ -1319,6 +1400,8 @@ function getSidebarInitialData() {
       if (pData[i][36] && !c.emailEndpoint) c.emailEndpoint = String(pData[i][36]);
       c.emailSenderProvider = String(c.emailSenderProvider || pData[i][37] || 'Workspace Gmail (Drafts Only)');
       if (pData[i][38] && !c.emailSenderEndpoint) c.emailSenderEndpoint = String(pData[i][38]);
+      if (!c.searchProvider) c.searchProvider = 'None (AI Grounding Only)';
+      if (!c.b2bDbProvider) c.b2bDbProvider = 'None';
     }
   }
 
@@ -1392,10 +1475,8 @@ function selectAndActivateCampaign(cid) {
 /**
  * Direct Campaign Pipeline Saver (LOCKED 38 PARAMETERS SCHEMA):
  * Preserves the exact 38 parameter rows in Campaign Configuration without erasing validations.
- * Honors isActivationOnly so switching campaigns never overwrites saved rows in
- * Campaigns or Persona Mapper Settings. When saving (!isActivationOnly), also syncs
- * Campaign Name across Company Intelligence, Persona Leads, and Prospect Review Queue,
- * and updates local Agent Settings GEMINI_MODEL / OPENAI_MODEL if Growth Target is saved.
+ * Stores extended settings (searchProvider, searchEndpoint, b2bDbProvider, b2bDbEndpoint,
+ * senderEmail, replyToEmail, presetNeed) safely inside Campaigns Col AA JSON.
  */
 function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   if (!payload || !payload.id) {
@@ -1408,6 +1489,38 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   const campId = payload.id;
   const campName = payload.name || campId;
   const clientOwner = String(payload.department || '').trim() || 'Growth Target';
+
+  const existingJson = readCampaignExtendedJson_(ss, campId);
+  const searchProvider = String(
+    payload.searchProvider !== undefined
+      ? payload.searchProvider
+      : (existingJson.searchProvider || 'None (AI Grounding Only)')
+  ).trim() || 'None (AI Grounding Only)';
+  const searchEndpoint = String(
+    payload.searchEndpoint !== undefined
+      ? payload.searchEndpoint
+      : (existingJson.searchEndpoint || '')
+  ).trim();
+  const b2bDbProvider = String(
+    payload.b2bDbProvider !== undefined
+      ? payload.b2bDbProvider
+      : (existingJson.b2bDbProvider || 'None')
+  ).trim() || 'None';
+  const b2bDbEndpoint = String(
+    payload.b2bDbEndpoint !== undefined
+      ? payload.b2bDbEndpoint
+      : (existingJson.b2bDbEndpoint || '')
+  ).trim();
+  const senderEmailVal = String(
+    payload.senderEmail !== undefined
+      ? payload.senderEmail
+      : (existingJson.senderEmail || '')
+  ).trim();
+  const replyToEmailVal = String(
+    payload.replyToEmail !== undefined
+      ? payload.replyToEmail
+      : (existingJson.replyToEmail || senderEmailVal || '')
+  ).trim();
 
   // Ensure new Client / Owner is registered in Lists & Settings before writing to strict-validated cells
   const registeredClients = getRegisteredClientsList_(ss);
@@ -1516,10 +1629,14 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   }
 
   if (!isActivationOnly || !cFound) {
-    const normalizedPayload = Object.assign({}, payload, {
+    const normalizedPayload = Object.assign({}, existingJson, payload, {
       department: clientOwner,
-      senderEmail: String(payload.senderEmail || '').trim(),
-      replyToEmail: String(payload.replyToEmail || payload.senderEmail || '').trim()
+      searchProvider: searchProvider,
+      searchEndpoint: searchEndpoint,
+      b2bDbProvider: b2bDbProvider,
+      b2bDbEndpoint: b2bDbEndpoint,
+      senderEmail: senderEmailVal,
+      replyToEmail: replyToEmailVal
     });
 
     const campMasterRow = [
@@ -1553,7 +1670,6 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       new Date().toLocaleString()
     ];
 
-    // Enforce plain integer format on Limit/Period/Score columns so Sheets doesn't treat 80/85 as 1900 dates
     campSheet.getRange(cTargetRow, 8).setNumberFormat('0');
     campSheet.getRange(cTargetRow, 10, 1, 4).setNumberFormat('0');
     campSheet.getRange(cTargetRow, 1, 1, campMasterRow.length).setValues([campMasterRow]);
@@ -1641,17 +1757,22 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
     syncCampaignNameAcrossOperationalTabs_(ss, campId, campName);
   }
 
-  // Sync Agent Settings key protection badges & dropdowns first
   if (typeof setupAgentSettingsTabDropdowns === 'function') {
     setupAgentSettingsTabDropdowns(ss, clientOwner);
   }
 
-  // Safely sync Growth Target's GEMINI_MODEL / OPENAI_MODEL default row on explicit save
   if (!isActivationOnly && isLocalAgencyClient_(clientOwner) && payload.aiModel) {
     syncLocalAgentModelDefault_(ss, payload.aiProvider, payload.aiModel);
   }
 
-  const dashboardPayload = Object.assign({}, payload, { department: clientOwner, status: status });
+  const dashboardPayload = Object.assign({}, payload, {
+    department: clientOwner,
+    status: status,
+    searchProvider: searchProvider,
+    searchEndpoint: searchEndpoint,
+    b2bDbProvider: b2bDbProvider,
+    b2bDbEndpoint: b2bDbEndpoint
+  });
   updateDashboardForActiveCampaign(dashboardPayload);
 
   if (typeof refreshDeliverabilityFilterDropdowns_ === 'function') {
@@ -1669,13 +1790,132 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
 }
 
 /**
- * EXACT 4-COLUMN DASHBOARD UPDATER (Client-Aware AI, Verifier & Serper Key Checks)
+ * Resolves live Search API display label & connection status for Dashboard Row 15.
+ */
+function resolveDashboardSearchStatus_(ss, cid, clientName, isLocal, searchProvider, searchEndpoint) {
+  const cleanProv = String(searchProvider || 'None (AI Grounding Only)').trim();
+  const pLow = cleanProv.toLowerCase();
+
+  if (!cleanProv || pLow === 'none' || pLow.indexOf('ai grounding') >= 0) {
+    return { display: 'None (AI Grounding Only)', status: 'AI Grounding Active' };
+  }
+
+  let candidateKeys = [];
+  if (pLow.indexOf('searchapi') >= 0) {
+    candidateKeys = ['SEARCHAPI_API_KEY', 'SEARCH_API_KEY'];
+  } else if (pLow.indexOf('serpapi') >= 0) {
+    candidateKeys = ['SERPAPI_API_KEY', 'SEARCH_API_KEY'];
+  } else if (pLow.indexOf('custom') >= 0) {
+    candidateKeys = ['CUSTOM_SEARCH_API_KEY', 'SEARCH_API_KEY'];
+  } else {
+    candidateKeys = ['SERPER_API_KEY'];
+  }
+
+  const keyInfo = resolveClientScopedSecret_(
+    candidateKeys,
+    { campaignId: cid, clientName: clientName },
+    { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+  );
+
+  if (pLow.indexOf('custom') >= 0) {
+    const validEndpoint = Boolean(searchEndpoint && /^https:\/\//i.test(searchEndpoint));
+    if (!validEndpoint) {
+      return {
+        display: cleanProv,
+        status: keyInfo.key ? 'Missing HTTPS Endpoint' : (isLocal ? 'Key Not Configured' : ('Missing: ' + keyInfo.expectedProperty))
+      };
+    }
+  }
+
+  return {
+    display: cleanProv,
+    status: keyInfo.key
+      ? 'Connected'
+      : (isLocal ? 'Key Not Configured' : ('Missing: ' + keyInfo.expectedProperty))
+  };
+}
+
+/**
+ * Resolves live B2B Contact DB display label & connection status for Dashboard Row 16.
+ */
+function resolveDashboardB2bStatus_(ss, cid, clientName, isLocal, b2bDbProvider, b2bDbEndpoint) {
+  const cleanProv = String(b2bDbProvider || 'None').trim();
+  const pLow = cleanProv.toLowerCase();
+
+  if (!cleanProv || pLow === 'none') {
+    return { display: 'None', status: 'Optional' };
+  }
+
+  if (pLow.indexOf('waterfall') >= 0) {
+    const checks = [
+      { name: 'Apollo.io', prop: 'APOLLO_API_KEY' },
+      { name: 'Hunter.io', prop: 'HUNTER_API_KEY' },
+      { name: 'People Data Labs', prop: 'PDL_API_KEY' }
+    ];
+    let connectedCount = 0;
+    let firstExpected = '';
+
+    checks.forEach(function(item) {
+      const info = resolveClientScopedSecret_(
+        [item.prop],
+        { campaignId: cid, clientName: clientName },
+        { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+      );
+      if (info.key) connectedCount++;
+      if (!firstExpected) firstExpected = info.expectedProperty;
+    });
+
+    return {
+      display: cleanProv,
+      status: connectedCount > 0
+        ? ('Connected (' + connectedCount + '/3 APIs)')
+        : (isLocal ? 'Keys Not Configured' : ('Missing: ' + firstExpected))
+    };
+  }
+
+  let candidateKeys = [];
+  if (pLow.indexOf('apollo') >= 0) candidateKeys = ['APOLLO_API_KEY'];
+  else if (pLow.indexOf('hunter') >= 0) candidateKeys = ['HUNTER_API_KEY'];
+  else if (pLow.indexOf('people data labs') >= 0 || pLow === 'pdl') candidateKeys = ['PDL_API_KEY'];
+  else candidateKeys = ['CUSTOM_B2B_API_KEY', 'B2B_DB_API_KEY'];
+
+  const keyInfo = resolveClientScopedSecret_(
+    candidateKeys,
+    { campaignId: cid, clientName: clientName },
+    { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+  );
+
+  if (pLow.indexOf('custom') >= 0) {
+    const validEndpoint = Boolean(b2bDbEndpoint && /^https:\/\//i.test(b2bDbEndpoint));
+    if (!validEndpoint) {
+      return {
+        display: cleanProv,
+        status: keyInfo.key ? 'Missing HTTPS Endpoint' : (isLocal ? 'Key Not Configured' : ('Missing: ' + keyInfo.expectedProperty))
+      };
+    }
+  }
+
+  return {
+    display: cleanProv,
+    status: keyInfo.key
+      ? 'Connected'
+      : (isLocal ? 'Key Not Configured' : ('Missing: ' + keyInfo.expectedProperty))
+  };
+}
+
+/**
+ * EXACT 4-COLUMN DASHBOARD UPDATER (Client-Aware AI, Verifier, Search API & B2B DB Checks)
  */
 function updateDashboardForActiveCampaign(payloadOrId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) return;
   const dashSheet = ss.getSheetByName('Dashboard');
   if (!dashSheet) return;
+
+  // Ensure Row 15 (Search API Configured), Row 16 (B2B Contact DB Configured), and Rollup Row 17/18+ exist
+  if (typeof syncDashboardStandardLabels_ === 'function') {
+    syncDashboardStandardLabels_(dashSheet);
+  }
 
   let cid = '';
   let payload = {};
@@ -1690,6 +1930,8 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   }
 
   if (!cid) cid = getStudioActiveCampaignId_();
+
+  const savedExtJson = readCampaignExtendedJson_(ss, cid);
 
   let status = payload.status || 'Active';
   let dept = payload.department || '';
@@ -1737,6 +1979,19 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   limit = limit || 5;
   dispatchChannel = dispatchChannel || 'Workspace Gmail (Drafts Only)';
   verifierProvider = verifierProvider || 'ZeroBounce';
+  const searchProvider = String(
+    payload.searchProvider !== undefined ? payload.searchProvider : (savedExtJson.searchProvider || 'None (AI Grounding Only)')
+  ).trim() || 'None (AI Grounding Only)';
+  const searchEndpoint = String(
+    payload.searchEndpoint !== undefined ? payload.searchEndpoint : (savedExtJson.searchEndpoint || '')
+  ).trim();
+  const b2bDbProvider = String(
+    payload.b2bDbProvider !== undefined ? payload.b2bDbProvider : (savedExtJson.b2bDbProvider || 'None')
+  ).trim() || 'None';
+  const b2bDbEndpoint = String(
+    payload.b2bDbEndpoint !== undefined ? payload.b2bDbEndpoint : (savedExtJson.b2bDbEndpoint || '')
+  ).trim();
+
   const limitDisplay = String(limit).includes('Companies') ? limit : (limit + ' Companies');
 
   const campName = payload.name || payload.campaignName || cid;
@@ -1759,7 +2014,6 @@ function updateDashboardForActiveCampaign(payloadOrId) {
     ? 'Connected'
     : (keyInfo.isLocal ? 'Key Not Configured' : 'Missing: ' + keyInfo.expectedProperty);
 
-  // Client-scoped Email Verifier key check (matches ApiTracker.js / PersonaMapper.js priority order)
   const verifLow = verifierProvider.toLowerCase();
   let verifierDisplay = verifierProvider;
   let verifierStatus = '';
@@ -1785,16 +2039,8 @@ function updateDashboardForActiveCampaign(payloadOrId) {
       : (verifKeyInfo.isLocal ? 'Key Not Configured' : ('Missing: ' + verifKeyInfo.expectedProperty));
   }
 
-  // Client-scoped Serper Search key check (optional enhancement, zero local fallback for external clients)
-  const serperKeyInfo = resolveClientScopedSecret_(
-    ['SERPER_API_KEY'],
-    { campaignId: cid, clientName: dept },
-    { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
-  );
-  const serperDisplay = serperKeyInfo.key ? 'Serper.dev (Google Search)' : 'Not Configured (Optional)';
-  const serperStatus = serperKeyInfo.key
-    ? 'Connected'
-    : (serperKeyInfo.isLocal ? 'Optional (Not Set)' : ('Optional: ' + serperKeyInfo.expectedProperty));
+  const searchDisplayObj = resolveDashboardSearchStatus_(ss, cid, dept, keyInfo.isLocal, searchProvider, searchEndpoint);
+  const b2bDisplayObj = resolveDashboardB2bStatus_(ss, cid, dept, keyInfo.isLocal, b2bDbProvider, b2bDbEndpoint);
 
   const nowTimestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
 
@@ -1856,9 +2102,9 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   dashSheet.getRange('D1').setValue(status);
   dashSheet.getRange('B2').setValue(cid);
 
-  let verifierRowUpdated = false;
-  let serperRowUpdated = false;
-  const kpiMaxRow = Math.min(dashSheet.getLastRow(), 15);
+  const rollupLayout = findDashboardRollupLayout_(dashSheet);
+  const kpiMaxRow = Math.min(dashSheet.getLastRow(), rollupLayout.titleRow - 1);
+
   if (kpiMaxRow >= 4) {
     const labels = dashSheet.getRange(4, 1, kpiMaxRow - 3, 1).getValues();
 
@@ -1914,60 +2160,24 @@ function updateDashboardForActiveCampaign(payloadOrId) {
         dashSheet.getRange(rowNum, 2).setValue(verifierDisplay);
         dashSheet.getRange(rowNum, 3).setValue(verifierStatus);
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
-        verifierRowUpdated = true;
-      } else if (label.includes('SERPER')) {
-        dashSheet.getRange(rowNum, 1).setValue('Serper Search Configured');
-        dashSheet.getRange(rowNum, 2).setValue(serperDisplay);
-        dashSheet.getRange(rowNum, 3).setValue(serperStatus);
+      } else if (label === 'SEARCHAPICONFIGURED' || label.includes('SERPER')) {
+        dashSheet.getRange(rowNum, 1).setValue('Search API Configured');
+        dashSheet.getRange(rowNum, 2).setValue(searchDisplayObj.display);
+        dashSheet.getRange(rowNum, 3).setValue(searchDisplayObj.status);
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
-        serperRowUpdated = true;
+      } else if (label.includes('B2BCONTACTDB') || label.includes('B2BDATABASE')) {
+        dashSheet.getRange(rowNum, 1).setValue('B2B Contact DB Configured');
+        dashSheet.getRange(rowNum, 2).setValue(b2bDisplayObj.display);
+        dashSheet.getRange(rowNum, 3).setValue(b2bDisplayObj.status);
+        dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       }
-    }
-  }
-
-  // Safely initialize Row 14 ("Email Verifier Configured") on existing Dashboards without shifting Row 16+
-  if (!verifierRowUpdated) {
-    const row14Existing = normalizeStudioKey(dashSheet.getRange(14, 1).getValue());
-    if (!row14Existing || row14Existing.includes('EMAILVERIFIER') || row14Existing.includes('VERIFIERCONFIGURED')) {
-      if (!row14Existing) {
-        dashSheet.getRange('A13:D13').copyTo(
-          dashSheet.getRange('A14:D14'),
-          SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
-          false
-        );
-      }
-      dashSheet.getRange(14, 1, 1, 4).setValues([[
-        'Email Verifier Configured',
-        verifierDisplay,
-        verifierStatus,
-        nowTimestamp
-      ]]);
-    }
-  }
-
-  // Safely populate Row 15 ("Serper Search Configured") in reserved spacer slot without shifting Row 16+ Rollup
-  if (!serperRowUpdated) {
-    const row15Existing = normalizeStudioKey(dashSheet.getRange(15, 1).getValue());
-    if (!row15Existing || row15Existing.includes('SERPER')) {
-      if (!row15Existing) {
-        dashSheet.getRange('A14:D14').copyTo(
-          dashSheet.getRange('A15:D15'),
-          SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
-          false
-        );
-      }
-      dashSheet.getRange(15, 1, 1, 4).setValues([[
-        'Serper Search Configured',
-        serperDisplay,
-        serperStatus,
-        nowTimestamp
-      ]]);
     }
   }
 
   if (dashSheet.getLastRow() >= 13) {
-    if (!dashSheet.getRange('A16').getValue()) {
-      dashSheet.getRange('A16').setValue('Campaign Performance Rollup').setFontWeight('bold').setFontSize(12);
+    const titleCell = dashSheet.getRange(rollupLayout.titleRow, 1);
+    if (!titleCell.getValue()) {
+      titleCell.setValue('Campaign Performance Rollup').setFontWeight('bold').setFontSize(12);
     }
     const rollupHeaders = [
       'Campaign ID',
@@ -1978,7 +2188,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
       'Outreach Drafts Created',
       'Last Run'
     ];
-    dashSheet.getRange(17, 1, 1, 7)
+    dashSheet.getRange(rollupLayout.headerRow, 1, 1, 7)
       .setValues([rollupHeaders])
       .setFontWeight('bold')
       .setBackground('#dadce0')
@@ -1986,7 +2196,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
 
     let existingRow = -1;
     const currentMax = dashSheet.getLastRow();
-    for (let r = 18; r <= currentMax; r++) {
+    for (let r = rollupLayout.dataStartRow; r <= currentMax; r++) {
       const rowId = String(dashSheet.getRange(r, 1).getValue()).trim();
       if (rowId === cid) {
         existingRow = r;
@@ -2007,7 +2217,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
     if (existingRow !== -1) {
       dashSheet.getRange(existingRow, 1, 1, 7).setValues([campaignRowData]);
     } else {
-      const insertAt = Math.max(18, currentMax + 1);
+      const insertAt = Math.max(rollupLayout.dataStartRow, currentMax + 1);
       dashSheet.getRange(insertAt, 1, 1, 7).setValues([campaignRowData]);
     }
 
@@ -2236,10 +2446,12 @@ function executeMasterPersonaMapperSync() {
   let cid = String(dict['CAMPAIGNID'] || dict['ACTIVECAMPAIGNID'] || dict['CAMPAIGN'] || '').trim();
   if (!cid) cid = getStudioActiveCampaignId_();
 
+  const savedExt = readCampaignExtendedJson_(ss, cid);
+
   const payload = {
     id: cid,
     name: String(dict['CAMPAIGNNAME'] || dict['NAME'] || cid),
-    department: String(dict['DEPARTMENT'] || 'Growth Target'),
+    department: String(dict['DEPARTMENT'] || savedExt.department || 'Growth Target'),
     country: String(dict['TARGETCOUNTRIES'] || ''),
     industry: String(dict['TARGETINDUSTRIES'] || ''),
     size: String(dict['COMPANYSIZERANGE'] || ''),
@@ -2255,6 +2467,10 @@ function executeMasterPersonaMapperSync() {
     customBusinessNeeds: String(dict['CUSTOMBUSINESSNEEDS'] || ''),
     aiProvider: String(dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER'] || 'GEMINI'),
     aiModel: String(dict['AIMODEL'] || 'gemini-3.8-flash'),
+    searchProvider: savedExt.searchProvider || 'None (AI Grounding Only)',
+    searchEndpoint: savedExt.searchEndpoint || '',
+    b2bDbProvider: savedExt.b2bDbProvider || 'None',
+    b2bDbEndpoint: savedExt.b2bDbEndpoint || '',
     emailVerifier: String(dict['EMAILVERIFICATIONPROVIDER'] || 'ZeroBounce'),
     emailEndpoint: String(dict['EMAILVERIFICATIONENDPOINT'] || ''),
     emailSenderProvider: String(dict['EMAILSENDERPROVIDER'] || dict['DISPATCHMODE'] || 'Workspace Gmail (Drafts Only)'),
@@ -2262,8 +2478,8 @@ function executeMasterPersonaMapperSync() {
     senderName: String(dict['SENDERNAME'] || ''),
     senderTitle: String(dict['SENDERTITLE'] || ''),
     senderCompany: String(dict['SENDERCOMPANY'] || ''),
-    senderEmail: String(dict['SENDEREMAIL'] || dict['SENDERMAILBOX'] || ''),
-    replyToEmail: String(dict['REPLYTOEMAIL'] || dict['REPLYTO'] || '')
+    senderEmail: String(dict['SENDEREMAIL'] || dict['SENDERMAILBOX'] || savedExt.senderEmail || ''),
+    replyToEmail: String(dict['REPLYTOEMAIL'] || dict['REPLYTO'] || savedExt.replyToEmail || '')
   };
 
   const res = studioDirectSaveCampaignPipeline(payload);
@@ -2410,19 +2626,40 @@ function runStudioSpreadsheetAudit() {
     }
   }
 
-  const localSerperInfo = resolveClientScopedSecret_(
-    ['SERPER_API_KEY'],
-    { campaignId: activeId, clientName: 'Growth Target' },
-    { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
-  );
+  const savedExt = readCampaignExtendedJson_(ss, activeId);
+  const activeSearchProv = String(savedExt.searchProvider || 'None (AI Grounding Only)').trim();
+  const activeSearchEnd = String(savedExt.searchEndpoint || '').trim();
+  const activeB2bProv = String(savedExt.b2bDbProvider || 'None').trim();
+  const activeB2bEnd = String(savedExt.b2bDbEndpoint || '').trim();
+
   const activeClientIsExternal = !isLocalAgencyClient_(activeClient);
-  const activeClientSerperInfo = activeClientIsExternal
-    ? resolveClientScopedSecret_(
-        ['SERPER_API_KEY'],
-        { campaignId: activeId, clientName: activeClient },
+  const searchStatusObj = resolveDashboardSearchStatus_(
+    ss, activeId, activeClient, !activeClientIsExternal, activeSearchProv, activeSearchEnd
+  );
+  const b2bStatusObj = resolveDashboardB2bStatus_(
+    ss, activeId, activeClient, !activeClientIsExternal, activeB2bProv, activeB2bEnd
+  );
+
+  // Detect any Search / B2B keys present for Local agency + Active external client
+  function listConfiguredKeyNames(clientLabel, isLoc) {
+    const keyProps = [
+      'SERPER_API_KEY', 'SEARCHAPI_API_KEY', 'SERPAPI_API_KEY', 'CUSTOM_SEARCH_API_KEY',
+      'APOLLO_API_KEY', 'HUNTER_API_KEY', 'PDL_API_KEY', 'CUSTOM_B2B_API_KEY'
+    ];
+    const found = [];
+    keyProps.forEach(function(prop) {
+      const info = resolveClientScopedSecret_(
+        [prop],
+        { campaignId: activeId, clientName: clientLabel },
         { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
-      )
-    : null;
+      );
+      if (info.key) found.push(info.propertyUsed || prop);
+    });
+    return found;
+  }
+
+  const localEnrichKeys = listConfiguredKeyNames('Growth Target', true);
+  const clientEnrichKeys = activeClientIsExternal ? listConfiguredKeyNames(activeClient, false) : [];
 
   let dispatchChannel = 'Workspace Gmail (Drafts Only)';
   const cfgSheet = ss.getSheetByName('Campaign Configuration');
@@ -2466,9 +2703,11 @@ function runStudioSpreadsheetAudit() {
   message += '• Hourly Deliverability Sync Trigger: ' + (hourlySyncActive ? 'Active ✅' : 'Not Installed (Enable from menu)') + '\n\n';
 
   message += '• Local Agency AI Status: ' + apiKeyInfo + '\n';
-  message += '• Local Serper Search Status: ' + (localSerperInfo.key ? ('Connected (' + localSerperInfo.propertyUsed + ') ✅') : 'Not Configured (Optional — add SERPER_API_KEY)') + '\n';
-  if (activeClientIsExternal && activeClientSerperInfo) {
-    message += '• Active Client (' + activeClient + ') Serper Status: ' + (activeClientSerperInfo.key ? ('Connected (' + activeClientSerperInfo.propertyUsed + ') ✅') : ('Optional (Add ' + activeClientSerperInfo.expectedProperty + ')')) + '\n';
+  message += '• Active Search API (' + searchStatusObj.display + '): ' + searchStatusObj.status + '\n';
+  message += '• Active B2B Contact DB (' + b2bStatusObj.display + '): ' + b2bStatusObj.status + '\n';
+  message += '• Local Search & B2B Keys Set: ' + (localEnrichKeys.length > 0 ? localEnrichKeys.join(', ') : 'None (Optional)') + '\n';
+  if (activeClientIsExternal) {
+    message += '• Active Client (' + activeClient + ') Search/B2B Keys: ' + (clientEnrichKeys.length > 0 ? clientEnrichKeys.join(', ') : 'None (Optional)') + '\n';
   }
   message += '• Client-Isolated Properties Detected: ' + detectedClientKeys.length + ' key(s)\n';
   message += '• Email Dispatch Channel: ' + dispatchChannel + '\n';

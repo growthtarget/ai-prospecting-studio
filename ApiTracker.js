@@ -6,16 +6,17 @@
  * File: ApiTracker.gs / ApiTracker.js
  *
  * PURPOSE:
- * 1. Logs every external API call (LLMs, Serper Search, Verifiers) to "API_Usage_Log" (10 canonical cols).
+ * 1. Logs every external API call (LLMs, Search APIs, B2B DBs, Verifiers)
+ *    to "API_Usage_Log" (10 canonical cols).
  * 2. Tags usage entries with Client / Owner context for effortless client spend auditing.
  * 3. Calculates accurate dollar cost via exact & longest-prefix pricing lookup.
  * 4. Enforces pre-flight daily spend hard caps isolated per Client / Owner
  *    (reading CLIENT_{NAME}_DAILY_SPEND_CAP_USD from Agent Settings or Script Properties,
  *    including strict $0.00 lockout support even on empty logs).
- * 5. Checks verifier balances & dispatches throttled low-balance alerts for
- *    ZeroBounce, MillionVerifier, and NeverBounce.
+ * 5. Checks verifier, search & B2B balances and dispatches throttled low-balance
+ *    or out-of-credits warning alerts without halting downstream fallbacks.
  * 6. Runs $0.00 read-only Connection & Budget Audits for ControlPanel.html without
- *    spending AI/search/verifier credits, sending emails, or exposing raw secrets.
+ *    spending AI/search/B2B/verifier credits, sending emails, or exposing raw secrets.
  * ============================================================================
  */
 
@@ -62,6 +63,54 @@ function getTrackerClientPrefix_(clientName) {
     .replace(/[^A-Z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
   return clean ? ('CLIENT_' + clean + '_') : '';
+}
+
+/**
+ * Rejects placeholder labels so non-secrets are never treated as live API keys.
+ */
+function isTrackerValidSecret_(val) {
+  if (typeof isStudioValidSecretValue_ === 'function') {
+    return isStudioValidSecretValue_(val);
+  }
+  const s = String(val || '').trim();
+  if (!s) return false;
+  const low = s.toLowerCase();
+  if (low.indexOf('paste_') >= 0 || low.indexOf('paste ') >= 0) return false;
+  if (low.indexOf('configured in script properties') >= 0 || low.indexOf('(protected)') >= 0) return false;
+  if (low === 'placeholder' || low === 'none' || low === 'null' || low === 'undefined') return false;
+  return true;
+}
+
+/**
+ * Resolves a client-scoped Script Property with strict zero-fallback for external clients.
+ */
+function resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss) {
+  const keys = Array.isArray(candidateKeys) ? candidateKeys : [candidateKeys];
+  if (typeof resolveClientScopedSecret_ === 'function') {
+    return resolveClientScopedSecret_(
+      keys,
+      { campaignId: campaignId, clientName: clientName },
+      { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+    );
+  }
+
+  const props = PropertiesService.getScriptProperties();
+  const prefix = isLocal ? '' : getTrackerClientPrefix_(clientName);
+  const expectedProperty = prefix + keys[0];
+
+  for (let i = 0; i < keys.length; i++) {
+    const propName = prefix + keys[i];
+    const val = props.getProperty(propName);
+    if (isTrackerValidSecret_(val)) {
+      return {
+        key: String(val).trim(),
+        propertyUsed: propName,
+        expectedProperty: expectedProperty
+      };
+    }
+  }
+
+  return { key: '', propertyUsed: '', expectedProperty: expectedProperty };
 }
 
 /**
@@ -181,7 +230,7 @@ function logApiUsage_(data) {
 
 /**
  * Calculates estimated dollar cost based on APP_CONFIG pricing (exact + longest-prefix match)
- * with conservative LLM/Serper fallback pricing so unmapped models never under-report.
+ * with conservative LLM, Search API, B2B DB & Verifier fallback pricing.
  */
 function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
   try {
@@ -230,7 +279,7 @@ function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
       }
     }
 
-    // 3. Exact or case-insensitive match on serviceName (e.g. Serper, ZeroBounce, MillionVerifier)
+    // 3. Exact or case-insensitive match on serviceName (Search, B2B DB, Verifier)
     if (serviceKey && pricing[serviceKey]) {
       const svcCost = computeFromSpec(pricing[serviceKey]);
       if (svcCost !== null) return svcCost;
@@ -243,11 +292,47 @@ function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
       if (svcCaseCost !== null) return svcCaseCost;
     }
 
+    // Search API fallbacks
+    if (serviceKeyLow.indexOf('searchapi') >= 0 || rateKeyLow.indexOf('searchapi') >= 0) {
+      const c = (pricing['SearchAPI.io'] && pricing['SearchAPI.io'].costPerUnit !== undefined) ? Number(pricing['SearchAPI.io'].costPerUnit) : 0.004;
+      return Number((inUnits * c).toFixed(4));
+    }
+    if (serviceKeyLow.indexOf('serpapi') >= 0 || rateKeyLow.indexOf('serpapi') >= 0) {
+      const c = (pricing['SerpApi'] && pricing['SerpApi'].costPerUnit !== undefined) ? Number(pricing['SerpApi'].costPerUnit) : 0.015;
+      return Number((inUnits * c).toFixed(4));
+    }
     if (serviceKeyLow.indexOf('serper') >= 0 || rateKeyLow.indexOf('serper') >= 0) {
-      const serperCostPerUnit = (pricing['Serper'] && pricing['Serper'].costPerUnit !== undefined)
-        ? Number(pricing['Serper'].costPerUnit)
-        : 0.001;
-      return Number((inUnits * serperCostPerUnit).toFixed(4));
+      const c = (pricing['Serper'] && pricing['Serper'].costPerUnit !== undefined) ? Number(pricing['Serper'].costPerUnit) : 0.001;
+      return Number((inUnits * c).toFixed(4));
+    }
+    if (serviceKeyLow.indexOf('custom search') >= 0 || rateKeyLow.indexOf('custom search') >= 0) {
+      const c = (pricing['Custom Search'] && pricing['Custom Search'].costPerUnit !== undefined) ? Number(pricing['Custom Search'].costPerUnit) : 0.002;
+      return Number((inUnits * c).toFixed(4));
+    }
+
+    // B2B Database fallbacks
+    if (serviceKeyLow.indexOf('apollo search') >= 0 || rateKeyLow.indexOf('api_search') >= 0) {
+      return 0;
+    }
+    if (serviceKeyLow.indexOf('apollo') >= 0 || rateKeyLow.indexOf('apollo') >= 0) {
+      const c = (pricing['Apollo.io'] && pricing['Apollo.io'].costPerUnit !== undefined) ? Number(pricing['Apollo.io'].costPerUnit) : 0.020;
+      return Number((inUnits * c).toFixed(4));
+    }
+    if (serviceKeyLow.indexOf('hunter verifier') >= 0 || rateKeyLow.indexOf('hunter verifier') >= 0) {
+      const c = (pricing['Hunter Verifier'] && pricing['Hunter Verifier'].costPerUnit !== undefined) ? Number(pricing['Hunter Verifier'].costPerUnit) : 0.011;
+      return Number((inUnits * c).toFixed(4));
+    }
+    if (serviceKeyLow.indexOf('hunter') >= 0 || rateKeyLow.indexOf('hunter') >= 0) {
+      const c = (pricing['Hunter.io'] && pricing['Hunter.io'].costPerUnit !== undefined) ? Number(pricing['Hunter.io'].costPerUnit) : 0.025;
+      return Number((inUnits * c).toFixed(4));
+    }
+    if (serviceKeyLow.indexOf('people data labs') >= 0 || serviceKeyLow === 'pdl' || rateKeyLow.indexOf('pdl') >= 0) {
+      const c = (pricing['People Data Labs'] && pricing['People Data Labs'].costPerUnit !== undefined) ? Number(pricing['People Data Labs'].costPerUnit) : 0.280;
+      return Number((inUnits * c).toFixed(4));
+    }
+    if (serviceKeyLow.indexOf('custom b2b') >= 0 || rateKeyLow.indexOf('custom b2b') >= 0) {
+      const c = (pricing['Custom B2B'] && pricing['Custom B2B'].costPerUnit !== undefined) ? Number(pricing['Custom B2B'].costPerUnit) : 0.025;
+      return Number((inUnits * c).toFixed(4));
     }
 
     // 4. Conservative fallback for unmapped LLM models when tokens were consumed
@@ -402,20 +487,17 @@ function checkApiBudgetGuardrails_(campaignId, explicitClientName) {
 }
 
 /**
- * Reads the configured minimum verifier credits threshold for a client.
+ * Reads a numeric threshold setting (e.g. MIN_VERIFIER_CREDITS, MIN_SEARCH_CREDITS, MIN_B2B_CREDITS)
+ * from Agent Settings or Script Properties strictly isolated per client.
  */
-function getClientMinVerifierCredits_(ss, clientName, campaignId) {
-  const targetClientName = resolveTrackerClientName_(ss, campaignId, clientName);
-  const clientKey = normalizeTrackerClientKey_(targetClientName);
-  const isExternalClient = (clientKey !== 'GROWTHTARGET');
-  const clientMinProp = isExternalClient ? (getTrackerClientPrefix_(targetClientName) + 'MIN_VERIFIER_CREDITS') : '';
-  const normClientMinKey = clientMinProp.toUpperCase().replace(/[^A-Z0-9]/g, '');
+function getClientNumericThresholdSetting_(ss, clientName, baseKey, defaultFallback) {
+  const isExternalClient = (normalizeTrackerClientKey_(clientName) !== 'GROWTHTARGET');
+  const clientProp = isExternalClient ? (getTrackerClientPrefix_(clientName) + baseKey) : '';
+  const normLocalKey = String(baseKey || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const normClientKey = clientProp.toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-  let defaultMinCredits = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.guardrails)
-    ? APP_CONFIG.guardrails.defaultMinVerifierCredits
-    : 500;
-  let clientMinCredits = null;
-  let verifierProviderFromAgent = '';
+  let localVal = Number(defaultFallback) || 0;
+  let clientVal = null;
 
   if (ss) {
     const agentSheet = ss.getSheetByName('Agent Settings');
@@ -424,12 +506,46 @@ function getClientMinVerifierCredits_(ss, clientName, campaignId) {
       for (let i = 0; i < rows.length; i++) {
         const cleanK = String(rows[i][1] || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
         const parsedVal = parseTrackerNumber_(rows[i][2]);
+        if (isNaN(parsedVal) || parsedVal < 0) continue;
 
-        if (cleanK === 'MINVERIFIERCREDITS' && !isNaN(parsedVal) && parsedVal >= 0) {
-          defaultMinCredits = Math.round(parsedVal);
-        } else if (isExternalClient && cleanK === normClientMinKey && !isNaN(parsedVal) && parsedVal >= 0) {
-          clientMinCredits = Math.round(parsedVal);
-        } else if (cleanK === 'VERIFIERPROVIDER') {
+        if (cleanK === normLocalKey) {
+          localVal = Math.round(parsedVal);
+        } else if (isExternalClient && cleanK === normClientKey) {
+          clientVal = Math.round(parsedVal);
+        }
+      }
+    }
+  }
+
+  if (isExternalClient && clientVal === null && clientProp) {
+    const propVal = PropertiesService.getScriptProperties().getProperty(clientProp);
+    const parsedProp = parseTrackerNumber_(propVal);
+    if (!isNaN(parsedProp) && parsedProp >= 0) {
+      clientVal = Math.round(parsedProp);
+    }
+  }
+
+  return (isExternalClient && clientVal !== null) ? clientVal : localVal;
+}
+
+/**
+ * Reads the configured minimum verifier credits threshold for a client.
+ */
+function getClientMinVerifierCredits_(ss, clientName, campaignId) {
+  const targetClientName = resolveTrackerClientName_(ss, campaignId, clientName);
+  const defaultMinCredits = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.guardrails)
+    ? APP_CONFIG.guardrails.defaultMinVerifierCredits
+    : 500;
+  const minCredits = getClientNumericThresholdSetting_(ss, targetClientName, 'MIN_VERIFIER_CREDITS', defaultMinCredits);
+
+  let verifierProviderFromAgent = '';
+  if (ss) {
+    const agentSheet = ss.getSheetByName('Agent Settings');
+    if (agentSheet && agentSheet.getLastRow() > 1) {
+      const rows = agentSheet.getRange(2, 1, agentSheet.getLastRow() - 1, 4).getValues();
+      for (let i = 0; i < rows.length; i++) {
+        const cleanK = String(rows[i][1] || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (cleanK === 'VERIFIERPROVIDER') {
           const val = String(rows[i][2] || '').trim();
           if (val) verifierProviderFromAgent = val;
         }
@@ -437,18 +553,73 @@ function getClientMinVerifierCredits_(ss, clientName, campaignId) {
     }
   }
 
-  if (isExternalClient && clientMinCredits === null && clientMinProp) {
-    const propVal = PropertiesService.getScriptProperties().getProperty(clientMinProp);
-    const parsedProp = parseTrackerNumber_(propVal);
-    if (!isNaN(parsedProp) && parsedProp >= 0) {
-      clientMinCredits = Math.round(parsedProp);
-    }
-  }
-
   return {
-    minCredits: (isExternalClient && clientMinCredits !== null) ? clientMinCredits : defaultMinCredits,
+    minCredits: minCredits,
     verifierProviderFromAgent: verifierProviderFromAgent
   };
+}
+
+/**
+ * Resolves the notification email recipient for a Client (CLIENT_{NAME}_ALERT_EMAIL -> active user).
+ */
+function getClientAlertEmail_(clientName) {
+  const isExternalClient = (normalizeTrackerClientKey_(clientName) !== 'GROWTHTARGET');
+  let alertEmail = '';
+  if (isExternalClient) {
+    const customAlertProp = getTrackerClientPrefix_(clientName) + 'ALERT_EMAIL';
+    alertEmail = String(PropertiesService.getScriptProperties().getProperty(customAlertProp) || '').trim();
+  }
+  if (!alertEmail) {
+    try { alertEmail = Session.getActiveUser().getEmail(); } catch (e) {}
+  }
+  if (!alertEmail) {
+    try { alertEmail = Session.getEffectiveUser().getEmail(); } catch (e) {}
+  }
+  return String(alertEmail || '').trim();
+}
+
+/**
+ * Dispatches a cooldown-protected (6 hour) email warning when any Search API, B2B DB,
+ * or Email Verifier runs out of credits so the pipeline can bypass safely without halting.
+ */
+function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail) {
+  const cleanClient = resolveTrackerClientName_(null, campaignId, clientName);
+  const cleanService = String(serviceLabel || 'External Service').trim();
+  const reason = String(reasonDetail || 'Credits or monthly quota exhausted.').trim();
+  const warningText = '⚠️ OUT OF CREDITS [' + cleanClient + ' / ' + cleanService + ']: ' +
+    reason + ' Service bypassed automatically so workflow continued using fallback.';
+
+  try {
+    const cooldownKey = 'OUT_OF_CREDITS_' +
+      normalizeTrackerClientKey_(cleanClient) + '_' +
+      cleanService.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const cache = CacheService.getScriptCache();
+    if (cache && cache.get(cooldownKey)) {
+      return { alerted: false, throttled: true, warning: warningText };
+    }
+
+    const alertEmail = getClientAlertEmail_(cleanClient);
+    if (alertEmail) {
+      const subject = '⚠️ Out of Credits Warning: ' + cleanService + ' bypassed [' + cleanClient + ']';
+      const body =
+        'Hello,\n\n' +
+        'AI Prospecting Studio detected that "' + cleanService + '" for client "' + cleanClient + '" ' +
+        '(Campaign: ' + (campaignId || 'Active') + ') has run out of credits or hit its quota limit.\n\n' +
+        'Details: ' + reason + '\n\n' +
+        'What Happened:\n' +
+        '- The workflow did NOT halt. It safely bypassed "' + cleanService + '" for this run and continued using the client\'s next available fallback method.\n' +
+        '- Unverified fallback emails (if no Email Verifier or verified B2B match was available) are safely held as "unverified" / "Needs Review" so they will never auto-send.\n\n' +
+        'Please top up "' + cleanService + '" for "' + cleanClient + '" when convenient.\n\n' +
+        '- AI Prospecting Studio System';
+      MailApp.sendEmail(alertEmail, subject, body);
+      if (cache) cache.put(cooldownKey, '1', 21600);
+      Logger.log('>>> Out-of-credits warning email sent to ' + alertEmail + ': ' + warningText);
+      return { alerted: true, throttled: false, warning: warningText };
+    }
+  } catch (err) {
+    Logger.log('>>> Warning in notifyServiceCreditsExhausted_: ' + err.toString());
+  }
+  return { alerted: false, throttled: false, warning: warningText };
 }
 
 /**
@@ -525,6 +696,200 @@ function fetchVerifierCreditBalance_(provider, apiKey) {
 }
 
 /**
+ * Performs a $0.00 read-only health & credit balance check for Search API providers
+ * (SearchAPI.io /api/v1/me, SerpApi /account.json; property-only for Serper.dev).
+ */
+function fetchSearchCreditBalance_(provider, apiKey) {
+  const p = String(provider || '').trim().toLowerCase();
+  if (!apiKey) {
+    return { supported: false, ok: false, credits: null, error: 'Missing API key.' };
+  }
+
+  if (p.indexOf('searchapi') >= 0) {
+    const acctUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.searchApiIoAccountUrl)
+      ? APP_CONFIG.searchApiIoAccountUrl
+      : 'https://www.searchapi.io/api/v1/me';
+    const res = UrlFetchApp.fetch(acctUrl, {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' },
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const text = res.getContentText() || '';
+    if (code < 200 || code >= 300) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: 'HTTP ' + code + ': ' + text.slice(0, 140) };
+    }
+    const json = JSON.parse(text || '{}');
+    if (json.error) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: String(json.error) };
+    }
+    const acct = json.account || json;
+    let remaining = parseInt(acct.remaining_searches, 10);
+    if (isNaN(remaining)) {
+      const allowance = parseInt(acct.monthly_allowance || 0, 10) || 0;
+      const used = parseInt(acct.current_month_usage || 0, 10) || 0;
+      const freeCreds = parseInt(acct.remaining_credits || 0, 10) || 0;
+      remaining = Math.max(0, (allowance - used) + freeCreds);
+    }
+    remaining = Math.max(0, remaining);
+    return {
+      supported: true,
+      ok: true,
+      httpStatus: code,
+      credits: remaining,
+      autoRenew: Boolean(acct.has_automatic_early_renewal_enabled),
+      error: ''
+    };
+  }
+
+  if (p.indexOf('serpapi') >= 0) {
+    const baseAcctUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serpApiAccountUrl)
+      ? APP_CONFIG.serpApiAccountUrl
+      : 'https://serpapi.com/account.json';
+    const res = UrlFetchApp.fetch(baseAcctUrl + '?api_key=' + encodeURIComponent(apiKey), {
+      method: 'get',
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const text = res.getContentText() || '';
+    if (code < 200 || code >= 300) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: 'HTTP ' + code + ': ' + text.slice(0, 140) };
+    }
+    const json = JSON.parse(text || '{}');
+    if (json.error) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: String(json.error) };
+    }
+    const rawLeft = json.total_searches_left !== undefined ? json.total_searches_left : json.plan_searches_left;
+    const credits = Math.max(0, parseInt(rawLeft, 10) || 0);
+    return {
+      supported: true,
+      ok: true,
+      httpStatus: code,
+      credits: credits,
+      planName: String(json.plan_name || ''),
+      error: ''
+    };
+  }
+
+  // Serper.dev and Custom Search do not expose a documented $0 balance endpoint
+  return { supported: false, ok: true, httpStatus: 200, credits: null, error: '' };
+}
+
+/**
+ * Performs a $0.00 read-only health & credit balance check for B2B Database providers
+ * (Apollo /auth/health, Hunter /v2/account, PDL /v5/company/clean).
+ */
+function fetchB2bCreditBalance_(provider, apiKey) {
+  const p = String(provider || '').trim().toLowerCase();
+  if (!apiKey) {
+    return { supported: false, ok: false, credits: null, error: 'Missing API key.' };
+  }
+
+  if (p.indexOf('apollo') >= 0) {
+    const healthUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.apolloAuthHealthUrl)
+      ? APP_CONFIG.apolloAuthHealthUrl
+      : 'https://api.apollo.io/api/v1/auth/health';
+    const res = UrlFetchApp.fetch(healthUrl, {
+      method: 'get',
+      headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json' },
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const text = res.getContentText() || '';
+    if (code < 200 || code >= 300) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: 'HTTP ' + code + ': ' + text.slice(0, 140) };
+    }
+    const json = JSON.parse(text || '{}');
+    const loggedIn = Boolean(json.is_logged_in || json.healthy);
+    if (!loggedIn) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: 'Apollo API key rejected (is_logged_in=false).' };
+    }
+    return {
+      supported: true,
+      ok: true,
+      httpStatus: code,
+      credits: null, // Apollo does not expose remaining balance in auth/health
+      note: 'Auth healthy (0 credits spent; Apollo does not expose balance via API).',
+      error: ''
+    };
+  }
+
+  if (p.indexOf('hunter') >= 0) {
+    const acctUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.hunterAccountUrl)
+      ? APP_CONFIG.hunterAccountUrl
+      : 'https://api.hunter.io/v2/account';
+    const res = UrlFetchApp.fetch(acctUrl, {
+      method: 'get',
+      headers: { 'X-API-KEY': apiKey, Accept: 'application/json' },
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const text = res.getContentText() || '';
+    if (code < 200 || code >= 300) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: 'HTTP ' + code + ': ' + text.slice(0, 140) };
+    }
+    const json = JSON.parse(text || '{}');
+    const data = json.data || {};
+    const reqs = data.requests || {};
+
+    let remaining = null;
+    if (reqs.credits && reqs.credits.remaining !== undefined) {
+      remaining = Math.floor(Number(reqs.credits.remaining) || 0);
+    } else if (reqs.searches) {
+      if (reqs.searches.remaining !== undefined) {
+        remaining = Math.floor(Number(reqs.searches.remaining) || 0);
+      } else {
+        remaining = Math.max(0, Math.floor((Number(reqs.searches.available) || 0) - (Number(reqs.searches.used) || 0)));
+      }
+    }
+
+    let verifRemaining = null;
+    if (reqs.verifications && reqs.verifications.remaining !== undefined) {
+      verifRemaining = Math.floor(Number(reqs.verifications.remaining) || 0);
+    }
+
+    return {
+      supported: true,
+      ok: true,
+      httpStatus: code,
+      credits: remaining,
+      verificationsRemaining: verifRemaining,
+      planName: String(data.plan_name || ''),
+      error: ''
+    };
+  }
+
+  if (p.indexOf('people data labs') >= 0 || p === 'pdl') {
+    const cleanUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.pdlCompanyCleanUrl)
+      ? APP_CONFIG.pdlCompanyCleanUrl
+      : 'https://api.peopledatalabs.com/v5/company/clean';
+    const res = UrlFetchApp.fetch(cleanUrl + '?website=peopledatalabs.com', {
+      method: 'get',
+      headers: { 'X-Api-Key': apiKey, Accept: 'application/json' },
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const text = res.getContentText() || '';
+    if (code === 402) {
+      return { supported: true, ok: true, httpStatus: 402, credits: 0, error: 'PDL credits/quota exhausted (HTTP 402).' };
+    }
+    if (code < 200 || code >= 300) {
+      return { supported: true, ok: false, httpStatus: code, credits: null, error: 'HTTP ' + code + ': ' + text.slice(0, 140) };
+    }
+    return {
+      supported: true,
+      ok: true,
+      httpStatus: code,
+      credits: null,
+      note: 'PDL key verified via free /company/clean (0 enrichment credits spent).',
+      error: ''
+    };
+  }
+
+  return { supported: false, ok: true, httpStatus: 200, credits: null, error: '' };
+}
+
+/**
  * Checks verifier balance strictly for the specified campaign/client,
  * honoring per-client CLIENT_{NAME}_MIN_VERIFIER_CREDITS from Agent Settings.
  */
@@ -583,19 +948,17 @@ function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
     else if (pLow.indexOf('neverbounce') >= 0) candidateKeys.push('NEVERBOUNCE_API_KEY');
     candidateKeys.push('VERIFIER_API_KEY', 'EMAIL_VERIFICATION_API_KEY');
 
-    let apiKey = '';
-    if (typeof resolveClientScopedSecret_ === 'function') {
-      const resolved = resolveClientScopedSecret_(
-        candidateKeys,
-        { campaignId: activeCampId, clientName: clientName },
-        { throwOnMissing: false, allowAgentSettingsForLocal: !isExternalClient, spreadsheet: ss }
-      );
-      apiKey = resolved.key || '';
-    }
+    const resolved = resolveTrackerSecret_(candidateKeys, activeCampId, clientName, !isExternalClient, ss);
+    const apiKey = resolved.key || '';
     if (!apiKey) return;
 
     const bal = fetchVerifierCreditBalance_(providerLabel, apiKey);
     if (!bal.supported || !bal.ok || bal.unlimited || bal.credits === null) return;
+
+    if (bal.credits <= 0) {
+      notifyServiceCreditsExhausted_(providerLabel, clientName, activeCampId, '0 credits remaining.');
+      return;
+    }
 
     if (bal.credits < minCredits) {
       // Prevent duplicate alert spam within 6 hours for the same client + verifier
@@ -606,21 +969,10 @@ function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
         }
       } catch (e) {}
 
-      let alertEmail = '';
-      if (isExternalClient) {
-        const customAlertProp = getTrackerClientPrefix_(clientName) + 'ALERT_EMAIL';
-        alertEmail = String(PropertiesService.getScriptProperties().getProperty(customAlertProp) || '').trim();
-      }
-      if (!alertEmail) {
-        try { alertEmail = Session.getActiveUser().getEmail(); } catch (e) {}
-      }
-      if (!alertEmail) {
-        try { alertEmail = Session.getEffectiveUser().getEmail(); } catch (e) {}
-      }
-
+      const alertEmail = getClientAlertEmail_(clientName);
       if (alertEmail) {
         const subject = '⚠️ Low ' + providerLabel + ' Credits Alert [' + clientName + '] (' + bal.credits + ' remaining)';
-        const body = 'Hello,\n\nYour AI Prospecting Studio automated check detected that the ' + providerLabel + ' email verification balance for client "' + clientName + '" (Campaign: ' + (activeCampId || 'Active') + ') has dropped to ' + bal.credits + ' credits (Threshold: ' + minCredits + ').\n\nPlease top up this account to prevent enrichment runs from pausing or failing mid-batch.\n\n- AI Prospecting Studio System';
+        const body = 'Hello,\n\nYour AI Prospecting Studio automated check detected that the ' + providerLabel + ' email verification balance for client "' + clientName + '" (Campaign: ' + (activeCampId || 'Active') + ') has dropped to ' + bal.credits + ' credits (Threshold: ' + minCredits + ').\n\nPlease top up this account to prevent enrichment runs from bypassing verification.\n\n- AI Prospecting Studio System';
         MailApp.sendEmail(alertEmail, subject, body);
         try { CacheService.getScriptCache().put(alertCooldownKey, '1', 21600); } catch (e) {}
         Logger.log('>>> Low balance email alert sent to ' + alertEmail + ' for client ' + clientName + ' (' + providerLabel + ': ' + bal.credits + ' / Min: ' + minCredits + ')');
@@ -642,7 +994,8 @@ function getClientBudgetSnapshot(clientName, campaignId) {
 
 /**
  * Performs a $0.00 read-only Connection & Budget Audit for the active Client & Campaign.
- * Never spends AI tokens, search queries, or verification credits, never sends email, and never returns raw secrets.
+ * Never spends AI tokens, search queries, B2B credits, or verification credits,
+ * never sends email, and never returns raw secrets.
  */
 function runClientConnectionAndBudgetAudit(auditInput) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -673,6 +1026,10 @@ function runClientConnectionAndBudgetAudit(auditInput) {
 
   const aiProvider = String(input.aiProvider || savedCfg.aiProvider || 'GEMINI').trim().toUpperCase();
   const aiModel = String(input.aiModel || savedCfg.aiModel || (aiProvider.indexOf('OPENAI') >= 0 ? 'gpt-4o' : 'gemini-3.8-flash')).trim();
+  const searchProvider = String(input.searchProvider !== undefined ? input.searchProvider : (savedCfg.searchProvider || 'None (AI Grounding Only)')).trim();
+  const searchEndpoint = String(input.searchEndpoint !== undefined ? input.searchEndpoint : (savedCfg.searchEndpoint || '')).trim();
+  const b2bDbProvider = String(input.b2bDbProvider !== undefined ? input.b2bDbProvider : (savedCfg.b2bDbProvider || 'None')).trim();
+  const b2bDbEndpoint = String(input.b2bDbEndpoint !== undefined ? input.b2bDbEndpoint : (savedCfg.b2bDbEndpoint || '')).trim();
   const emailVerifier = String(input.emailVerifier || savedCfg.emailVerifier || 'ZeroBounce').trim();
   const emailEndpoint = String(input.emailEndpoint !== undefined ? input.emailEndpoint : (savedCfg.emailEndpoint || '')).trim();
   const senderProvider = String(input.emailSenderProvider || savedCfg.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
@@ -696,16 +1053,26 @@ function runClientConnectionAndBudgetAudit(auditInput) {
   // 2. AI Provider Check ($0.00 /models GET)
   const aiCheck = auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiModel);
 
-  // 3. Email Verifier Check ($0.00 credit GET)
+  // 3. Search API Check ($0.00 account GET or property presence)
+  const searchCheck = auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvider, searchEndpoint);
+
+  // 4. B2B Database Check ($0.00 health / account GET or property presence)
+  const b2bCheck = auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvider, b2bDbEndpoint);
+
+  // 5. Email Verifier Check ($0.00 credit GET)
   const verifierCheck = auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVerifier, emailEndpoint);
 
-  // 4. Email Dispatch Channel Check (Read-only auth/ping)
+  // 6. Email Dispatch Channel Check (Read-only auth/ping)
   const senderCheck = auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, senderProvider, senderEndpoint, senderEmail);
 
-  // 5. Optional Serper Search Check ($0.00 Script Property presence check only)
-  const serperCheck = auditSerperConnection_(ss, clientName, campaignId, isLocal);
-
-  const allStatuses = [budgetCheck.status, aiCheck.status, verifierCheck.status, senderCheck.status];
+  const allStatuses = [
+    budgetCheck.status,
+    aiCheck.status,
+    searchCheck.status,
+    b2bCheck.status,
+    verifierCheck.status,
+    senderCheck.status
+  ];
   let overallStatus = 'PASS';
   if (allStatuses.indexOf('FAIL') >= 0) overallStatus = 'FAIL';
   else if (allStatuses.indexOf('WARN') >= 0) overallStatus = 'WARN';
@@ -717,40 +1084,334 @@ function runClientConnectionAndBudgetAudit(auditInput) {
     campaignId: campaignId || '(Unsaved)',
     budget: budgetCheck,
     ai: aiCheck,
+    search: searchCheck,
+    b2bDb: b2bCheck,
     verifier: verifierCheck,
     sender: senderCheck,
-    serper: serperCheck,
+    serper: searchCheck, // Backwards-compatible alias for legacy callers
     checkedAt: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'HH:mm:ss')
   };
 }
 
-function auditSerperConnection_(ss, clientName, campaignId, isLocal) {
-  const baseProp = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serperApiKeyProperty)
-    ? APP_CONFIG.serperApiKeyProperty
-    : 'SERPER_API_KEY';
+/**
+ * $0.00 Search API audit supporting Serper.dev, SearchAPI.io, SerpApi, Custom HTTPS, and None.
+ */
+function auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvider, searchEndpoint) {
+  const provider = String(searchProvider || 'None (AI Grounding Only)').trim();
+  const pLow = provider.toLowerCase();
   const prefix = isLocal ? '' : getTrackerClientPrefix_(clientName);
-  let resolved = { key: '', propertyUsed: '', expectedProperty: prefix + baseProp };
 
-  if (typeof resolveClientScopedSecret_ === 'function') {
-    resolved = resolveClientScopedSecret_(
-      [baseProp],
-      { campaignId: campaignId, clientName: clientName },
-      { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
-    );
-  } else if (isLocal) {
-    const val = PropertiesService.getScriptProperties().getProperty(baseProp);
-    if (val) resolved = { key: val, propertyUsed: baseProp, expectedProperty: baseProp };
+  if (!provider || pLow === 'none' || pLow.indexOf('ai grounding') >= 0) {
+    return {
+      status: 'INFO',
+      provider: 'None (AI Grounding Only)',
+      configured: false,
+      credits: null,
+      propertyUsed: '',
+      expectedProperty: '',
+      message: 'None selected — AI Grounding (or Apollo 0-credit Search if configured) will handle persona discovery.'
+    };
   }
 
-  return {
-    status: resolved.key ? 'PASS' : 'INFO',
-    configured: Boolean(resolved.key),
-    propertyUsed: resolved.propertyUsed || '',
-    expectedProperty: resolved.expectedProperty || (prefix + baseProp),
-    message: resolved.key
-      ? ('Configured (' + resolved.propertyUsed + ') — Google Search LinkedIn/Leadership pre-search enabled ($0.00 property check).')
-      : ('Optional: Add ' + (resolved.expectedProperty || (prefix + baseProp)) + ' in Script Properties for live Google Search persona verification.')
-  };
+  let candidateKeys = [];
+  if (pLow.indexOf('searchapi') >= 0) {
+    candidateKeys = ['SEARCHAPI_API_KEY', 'SEARCH_API_KEY'];
+  } else if (pLow.indexOf('serpapi') >= 0) {
+    candidateKeys = ['SERPAPI_API_KEY', 'SEARCH_API_KEY'];
+  } else if (pLow.indexOf('custom') >= 0) {
+    candidateKeys = ['CUSTOM_SEARCH_API_KEY', 'SEARCH_API_KEY'];
+  } else {
+    const serperProp = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serperApiKeyProperty)
+      ? APP_CONFIG.serperApiKeyProperty
+      : 'SERPER_API_KEY';
+    candidateKeys = [serperProp];
+  }
+
+  const resolved = resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss);
+  const expectedProp = resolved.expectedProperty || (prefix + candidateKeys[0]);
+
+  if (!resolved.key) {
+    return {
+      status: 'WARN',
+      provider: provider,
+      configured: false,
+      credits: null,
+      propertyUsed: '',
+      expectedProperty: expectedProp,
+      message: 'Missing ' + expectedProp + ' in Script Properties — pipeline will bypass ' + provider + ' and use fallback discovery.'
+    };
+  }
+
+  if (pLow.indexOf('custom') >= 0) {
+    const validEndpoint = Boolean(searchEndpoint && /^https:\/\//i.test(searchEndpoint));
+    return {
+      status: validEndpoint ? 'PASS' : 'FAIL',
+      provider: provider,
+      configured: validEndpoint,
+      credits: null,
+      propertyUsed: resolved.propertyUsed,
+      expectedProperty: expectedProp,
+      message: validEndpoint
+        ? ('Configured (' + resolved.propertyUsed + ') & HTTPS Search endpoint ready.')
+        : 'Custom Search HTTPS requires a valid https:// endpoint URL.'
+    };
+  }
+
+  try {
+    const bal = fetchSearchCreditBalance_(provider, resolved.key);
+    if (!bal.supported) {
+      return {
+        status: 'PASS',
+        provider: provider,
+        configured: true,
+        credits: null,
+        propertyUsed: resolved.propertyUsed,
+        expectedProperty: expectedProp,
+        message: 'Configured (' + resolved.propertyUsed + ') — Google Search pre-search enabled ($0.00 property check).'
+      };
+    }
+
+    if (!bal.ok) {
+      return {
+        status: 'FAIL',
+        provider: provider,
+        configured: false,
+        credits: null,
+        propertyUsed: resolved.propertyUsed,
+        expectedProperty: expectedProp,
+        message: provider + ' check failed: ' + bal.error
+      };
+    }
+
+    const minSearch = getClientNumericThresholdSetting_(
+      ss,
+      clientName,
+      'MIN_SEARCH_CREDITS',
+      (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.guardrails) ? APP_CONFIG.guardrails.defaultMinSearchCredits : 100
+    );
+
+    if (bal.credits !== null && bal.credits <= 0 && !bal.autoRenew) {
+      return {
+        status: 'WARN',
+        provider: provider,
+        configured: true,
+        credits: 0,
+        propertyUsed: resolved.propertyUsed,
+        expectedProperty: expectedProp,
+        message: '0 searches left (' + resolved.propertyUsed + ') — pipeline will bypass ' + provider + ' & warn.'
+      };
+    }
+
+    const isLow = (bal.credits !== null && bal.credits < minSearch);
+    return {
+      status: isLow ? 'WARN' : 'PASS',
+      provider: provider,
+      configured: true,
+      credits: bal.credits,
+      propertyUsed: resolved.propertyUsed,
+      expectedProperty: expectedProp,
+      message: (isLow ? 'Low searches: ' : 'Connected (' + resolved.propertyUsed + ') — ') +
+        bal.credits + ' search(es) left ($0.00 check).'
+    };
+  } catch (err) {
+    return {
+      status: 'FAIL',
+      provider: provider,
+      configured: false,
+      credits: null,
+      propertyUsed: resolved.propertyUsed,
+      expectedProperty: expectedProp,
+      message: provider + ' error: ' + err.message
+    };
+  }
+}
+
+/**
+ * Legacy wrapper retained for backward compatibility with older checks.
+ */
+function auditSerperConnection_(ss, clientName, campaignId, isLocal) {
+  return auditSearchConnection_(ss, clientName, campaignId, isLocal, 'Serper.dev (Google Search)', '');
+}
+
+/**
+ * Audits a single B2B Database provider at $0.00.
+ */
+function auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, providerName, customEndpoint) {
+  const pLow = String(providerName || '').toLowerCase();
+  const prefix = isLocal ? '' : getTrackerClientPrefix_(clientName);
+
+  let candidateKeys = [];
+  if (pLow.indexOf('apollo') >= 0) candidateKeys = ['APOLLO_API_KEY'];
+  else if (pLow.indexOf('hunter') >= 0) candidateKeys = ['HUNTER_API_KEY'];
+  else if (pLow.indexOf('people data labs') >= 0 || pLow === 'pdl') candidateKeys = ['PDL_API_KEY'];
+  else candidateKeys = ['CUSTOM_B2B_API_KEY', 'B2B_DB_API_KEY'];
+
+  const resolved = resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss);
+  const expectedProp = resolved.expectedProperty || (prefix + candidateKeys[0]);
+
+  if (!resolved.key) {
+    return {
+      status: 'WARN',
+      provider: providerName,
+      configured: false,
+      credits: null,
+      propertyUsed: '',
+      expectedProperty: expectedProp,
+      message: 'Missing ' + expectedProp + ' in Script Properties — pipeline will bypass ' + providerName + '.'
+    };
+  }
+
+  if (pLow.indexOf('custom') >= 0) {
+    const validEndpoint = Boolean(customEndpoint && /^https:\/\//i.test(customEndpoint));
+    return {
+      status: validEndpoint ? 'PASS' : 'FAIL',
+      provider: providerName,
+      configured: validEndpoint,
+      credits: null,
+      propertyUsed: resolved.propertyUsed,
+      expectedProperty: expectedProp,
+      message: validEndpoint
+        ? ('Configured (' + resolved.propertyUsed + ') & HTTPS B2B endpoint ready.')
+        : 'Custom B2B HTTPS requires a valid https:// endpoint URL.'
+    };
+  }
+
+  try {
+    const bal = fetchB2bCreditBalance_(providerName, resolved.key);
+    if (!bal.ok) {
+      return {
+        status: 'FAIL',
+        provider: providerName,
+        configured: false,
+        credits: null,
+        propertyUsed: resolved.propertyUsed,
+        expectedProperty: expectedProp,
+        message: providerName + ' auth failed: ' + bal.error
+      };
+    }
+
+    const minB2b = getClientNumericThresholdSetting_(
+      ss,
+      clientName,
+      'MIN_B2B_CREDITS',
+      (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.guardrails) ? APP_CONFIG.guardrails.defaultMinB2bCredits : 50
+    );
+
+    if (bal.credits !== null && bal.credits <= 0) {
+      return {
+        status: 'WARN',
+        provider: providerName,
+        configured: true,
+        credits: 0,
+        propertyUsed: resolved.propertyUsed,
+        expectedProperty: expectedProp,
+        message: '0 credits remaining (' + resolved.propertyUsed + ') — pipeline will bypass ' + providerName + ' & warn.'
+      };
+    }
+
+    if (bal.credits !== null) {
+      const isLow = bal.credits < minB2b;
+      return {
+        status: isLow ? 'WARN' : 'PASS',
+        provider: providerName,
+        configured: true,
+        credits: bal.credits,
+        propertyUsed: resolved.propertyUsed,
+        expectedProperty: expectedProp,
+        message: (isLow ? 'Low credits: ' : 'Connected (' + resolved.propertyUsed + ') — ') +
+          bal.credits + ' search credit(s) left' +
+          (bal.verificationsRemaining !== null && bal.verificationsRemaining !== undefined
+            ? (' (' + bal.verificationsRemaining + ' verif)')
+            : '') +
+          ' ($0.00 check).'
+      };
+    }
+
+    return {
+      status: 'PASS',
+      provider: providerName,
+      configured: true,
+      credits: null,
+      propertyUsed: resolved.propertyUsed,
+      expectedProperty: expectedProp,
+      message: 'Connected (' + resolved.propertyUsed + ') — ' + (bal.note || 'API key verified ($0.00 check).')
+    };
+  } catch (err) {
+    return {
+      status: 'FAIL',
+      provider: providerName,
+      configured: false,
+      credits: null,
+      propertyUsed: resolved.propertyUsed,
+      expectedProperty: expectedProp,
+      message: providerName + ' error: ' + err.message
+    };
+  }
+}
+
+/**
+ * $0.00 B2B Database audit supporting single providers, Auto Waterfall, Custom HTTPS, and None.
+ */
+function auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvider, b2bDbEndpoint) {
+  const provider = String(b2bDbProvider || 'None').trim();
+  const pLow = provider.toLowerCase();
+
+  if (!provider || pLow === 'none') {
+    return {
+      status: 'INFO',
+      provider: 'None',
+      configured: false,
+      credits: null,
+      propertyUsed: '',
+      expectedProperty: '',
+      message: 'None selected — using Search, Domain-Pattern Memory & Email Verifier workflow.'
+    };
+  }
+
+  if (pLow.indexOf('waterfall') >= 0) {
+    const order = (typeof APP_CONFIG !== 'undefined' && Array.isArray(APP_CONFIG.b2bAutoWaterfallOrder))
+      ? APP_CONFIG.b2bAutoWaterfallOrder
+      : ['Apollo.io', 'Hunter.io', 'People Data Labs'];
+    const checks = order.map(function(name) {
+      return auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, name, '');
+    });
+
+    const configuredChecks = checks.filter(function(c) { return c.propertyUsed; });
+    const passCount = checks.filter(function(c) { return c.status === 'PASS'; }).length;
+    const failCount = checks.filter(function(c) { return c.status === 'FAIL'; }).length;
+    const warnConfigured = checks.filter(function(c) { return c.propertyUsed && c.status === 'WARN'; }).length;
+
+    const summaryParts = checks.map(function(c) {
+      if (!c.propertyUsed) return c.provider + ': Not set';
+      if (c.status === 'PASS') return c.provider + (c.credits !== null ? ' (' + c.credits + ' cr)' : ' (OK)');
+      if (c.status === 'WARN') return c.provider + ' (WARN: ' + (c.credits === 0 ? '0 cr' : 'low') + ')';
+      return c.provider + ' (FAIL)';
+    });
+
+    let status = 'PASS';
+    if (configuredChecks.length === 0) {
+      status = 'WARN';
+    } else if (failCount > 0 && passCount === 0) {
+      status = 'FAIL';
+    } else if (failCount > 0 || warnConfigured > 0) {
+      status = 'WARN';
+    }
+
+    return {
+      status: status,
+      provider: provider,
+      configured: configuredChecks.length > 0 && passCount > 0,
+      credits: null,
+      propertyUsed: configuredChecks.map(function(c) { return c.propertyUsed; }).join(', '),
+      expectedProperty: checks.map(function(c) { return c.expectedProperty; }).join(' / '),
+      message: configuredChecks.length === 0
+        ? ('No Apollo, Hunter, or PDL keys set for "' + clientName + '" — pipeline will use Search/Pattern fallback.')
+        : ('Waterfall [' + summaryParts.join(' | ') + ']'),
+      subChecks: checks
+    };
+  }
+
+  return auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, provider, b2bDbEndpoint);
 }
 
 function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiModel) {
@@ -855,12 +1516,12 @@ function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVeri
 
   if (pLow === 'none') {
     return {
-      status: 'WARN',
+      status: 'INFO',
       provider: 'None',
       credits: null,
       minCredits: 0,
       propertyUsed: '',
-      message: 'Verification disabled (None) — emails will not be verified before queuing.'
+      message: 'None selected — will use B2B verification if available, or hold inferred emails as unverified / Needs Review.'
     };
   }
 
@@ -885,14 +1546,12 @@ function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVeri
 
   if (!resolved.key) {
     return {
-      status: isLocal ? 'WARN' : 'FAIL',
+      status: 'WARN',
       provider: provider,
       credits: null,
       minCredits: minCredits,
       propertyUsed: '',
-      message: isLocal
-        ? ('No ' + provider + ' key configured — local runs pass emails as unverified.')
-        : ('Missing ' + resolved.expectedProperty + ' (or _VERIFIER_API_KEY) in Script Properties.')
+      message: 'Missing ' + resolved.expectedProperty + ' (or _VERIFIER_API_KEY) — pipeline will bypass verifier & queue fallback as unverified.'
     };
   }
 
@@ -930,6 +1589,16 @@ function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVeri
         minCredits: minCredits,
         propertyUsed: resolved.propertyUsed,
         message: 'Connected (' + resolved.propertyUsed + ') — Unlimited plan'
+      };
+    }
+    if (bal.credits === 0) {
+      return {
+        status: 'WARN',
+        provider: provider,
+        credits: 0,
+        minCredits: minCredits,
+        propertyUsed: resolved.propertyUsed,
+        message: '0 credits left (' + resolved.propertyUsed + ') — pipeline will bypass ' + provider + ' & warn.'
       };
     }
     const low = (bal.credits !== null && bal.credits < minCredits);

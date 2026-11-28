@@ -15,10 +15,11 @@
  * 5. Ensures "Prospect Review Queue" includes trailing tracking columns (Dispatch Mode,
  *    Thread / Message ID, Draft Created At) in AT:AV without shifting existing cols A:AS.
  * 6. Pre-populates "Agent Settings" with Growth Target defaults + per-client status
- *    (including protected SERPER_API_KEY / CLIENT_{NAME}_SERPER_API_KEY badges),
+ *    (including protected Search API & B2B Contact DB Script Property indicators),
  *    spend caps, verifier thresholds, and daily send limits.
  * 7. Filters "Agent Settings" cleanly to the active Client / Owner.
- * 8. Initializes and formats "API_Usage_Log" (Tab 2) plus "EmailEvents" & "Email Deliverability".
+ * 8. Initializes and formats "API_Usage_Log" plus "EmailEvents" & "Email Deliverability",
+ *    and ensures Dashboard includes Search API Configured (Row 15) & B2B Contact DB Configured (Row 16).
  * ============================================================================
  */
 
@@ -26,7 +27,7 @@ function setupAllSheetsAndDropdowns() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) return;
 
-  // 1. Setup Dashboard if brand new (or upgrade standard KPI/Rollup labels non-destructively)
+  // 1. Setup Dashboard if brand new (or upgrade/repair KPI & Rollup labels non-destructively)
   setupDashboardTabIfEmpty_(ss);
 
   // 2. Setup Lists & Settings first so active "Client - Account" rows are seeded, sorted & ready
@@ -35,7 +36,7 @@ function setupAllSheetsAndDropdowns() {
   // 3. Migrate legacy department strings (e.g. "ESG Advisory") to real Client names before strict validations
   migrateLegacyClientNames_(ss);
 
-  // 4. Setup API Usage Log Tab (Tab 2)
+  // 4. Setup API Usage Log Tab
   setupApiUsageLogTab(ss);
 
   // 5. Setup Campaigns Tab with 28 Canonical Headers, Number Formats & Dynamic Client Dropdown
@@ -101,7 +102,7 @@ function setupAllSheetsAndDropdowns() {
     setupEmailDeliverabilityDashboardTab_(ss);
   }
 
-  // Refresh live Dashboard KPIs (including Email Verifier row) if an active campaign exists
+  // Refresh live Dashboard KPIs if an active campaign exists
   const dashSheet = ss.getSheetByName('Dashboard');
   const activeIdInB2 = dashSheet ? String(dashSheet.getRange('B2').getValue() || '').trim() : '';
   if (activeIdInB2 && activeIdInB2 !== 'No Active Campaign' && activeIdInB2 !== 'Select Campaign' &&
@@ -114,7 +115,7 @@ function setupAllSheetsAndDropdowns() {
   }
 
   SpreadsheetApp.flush();
-  ss.toast('All tabs formatted (including Prospect Review Queue tracking cols, EmailEvents & Email Deliverability), and dropdowns applied!', '✅ Setup Complete', 10);
+  ss.toast('All tabs formatted (including Search API & B2B DB settings, tracking cols, EmailEvents & Email Deliverability), and dropdowns applied!', '✅ Setup Complete', 10);
   Logger.log('>>> ALL TABS & DROPDOWNS CONFIGURED SUCCESSFULLY <<<');
 }
 
@@ -426,8 +427,17 @@ function migrateLegacyClientNames_(ss) {
       dashSheet.getRange('B6').setValue(mapLegacyClient(activeId, b6));
     }
     const lastDashRow = dashSheet.getLastRow();
-    if (lastDashRow >= 18) {
-      for (let r = 18; r <= lastDashRow; r++) {
+    const dashCols = dashSheet.getRange(1, 1, lastDashRow, 2).getValues();
+    let rollupDataStart = -1;
+    for (let r = 13; r < dashCols.length; r++) {
+      if (String(dashCols[r][0] || '').trim() === 'Campaign ID' &&
+          String(dashCols[r][1] || '').trim() === 'Campaign Name') {
+        rollupDataStart = r + 2;
+        break;
+      }
+    }
+    if (rollupDataStart > 0 && lastDashRow >= rollupDataStart) {
+      for (let r = rollupDataStart; r <= lastDashRow; r++) {
         const rId = String(dashSheet.getRange(r, 1).getValue() || '').trim();
         const rDept = String(dashSheet.getRange(r, 3).getValue() || '').trim();
         if (rId && legacySet[rDept.toLowerCase()]) {
@@ -440,50 +450,131 @@ function migrateLegacyClientNames_(ss) {
 }
 
 /**
- * Non-destructively updates legacy "Gmail" KPI/Rollup labels to provider-neutral
- * "Outreach Drafts Created" and seeds Row 14 ("Email Verifier Configured") if blank.
+ * Non-destructively updates & repairs Dashboard KPI/Rollup layout:
+ * - Removes any active filter safely before cleaning accidental blank KPI rows (e.g. Rows 5-8)
+ * - Never mistakes KPI Row 5 ("Campaign ID") for the Rollup header ("Campaign ID" | "Campaign Name")
+ * - Ensures Row 14 = "Email Verifier Configured", Row 15 = "Search API Configured",
+ *   Row 16 = "B2B Contact DB Configured", Row 17 = "Campaign Performance Rollup", Row 18 = Rollup Header
  */
 function syncDashboardStandardLabels_(sheet) {
   if (!sheet || sheet.getLastRow() < 4) return;
   const now = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
-  const maxKpiScan = Math.min(sheet.getLastRow(), 15);
-  const kpiLabels = sheet.getRange(4, 1, maxKpiScan - 3, 1).getValues();
-  let hasVerifierRow = false;
 
-  for (let i = 0; i < kpiLabels.length; i++) {
-    const rowNum = 4 + i;
-    const rawLabel = String(kpiLabels[i][0] || '').trim();
-    const normLabel = rawLabel.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  // Remove any active filter on Dashboard before scanning/cleaning/inserting rows
+  const existingFilter = sheet.getFilter();
+  if (existingFilter) {
+    try { existingFilter.remove(); } catch (e) {}
+  }
 
-    if (rawLabel === 'Gmail Outreach Drafts Created' || normLabel === 'GMAILOUTREACHDRAFTSCREATED') {
-      sheet.getRange(rowNum, 1).setValue('Outreach Drafts Created');
-      const currStatus = String(sheet.getRange(rowNum, 3).getValue() || '').trim();
-      if (currStatus === 'Ready in Gmail Drafts') {
-        sheet.getRange(rowNum, 3).setValue('Outreach Ready');
+  function findRollupAnchorRow() {
+    const lastR = Math.max(sheet.getLastRow(), 25);
+    const colsAB = sheet.getRange(1, 1, lastR, 2).getValues();
+    for (let r = 0; r < colsAB.length; r++) {
+      const a = String(colsAB[r][0] || '').trim();
+      const b = String(colsAB[r][1] || '').trim();
+      if (a === 'Campaign Performance Rollup') {
+        return r + 1;
+      }
+      if (a === 'Campaign ID' && b === 'Campaign Name') {
+        return r + 1;
       }
     }
-    if (normLabel.indexOf('EMAILVERIFIER') >= 0 || normLabel.indexOf('VERIFIERCONFIGURED') >= 0) {
-      hasVerifierRow = true;
+    return -1;
+  }
+
+  // 1. Clean out any accidental blank KPI rows between Row 4 and Rollup anchor
+  let rollupAnchor = findRollupAnchorRow();
+  if (rollupAnchor > 5) {
+    for (let r = rollupAnchor - 1; r >= 5; r--) {
+      const rowVals = sheet.getRange(r, 1, 1, 4).getValues()[0];
+      const isBlankRow = rowVals.every(function(cell) {
+        return String(cell === null || cell === undefined ? '' : cell).trim() === '';
+      });
+      if (isBlankRow) {
+        sheet.deleteRow(r);
+      }
     }
+  }
+
+  // 2. Scan existing KPI section (Row 4 up to just before Rollup anchor)
+  rollupAnchor = findRollupAnchorRow();
+  const kpiEndRow = rollupAnchor > 4 ? (rollupAnchor - 1) : Math.min(sheet.getLastRow(), 20);
+  let hasVerifierRow = false;
+  let hasSearchRow = false;
+  let hasB2bRow = false;
+
+  if (kpiEndRow >= 4) {
+    const kpiLabels = sheet.getRange(4, 1, kpiEndRow - 3, 1).getValues();
+    for (let i = 0; i < kpiLabels.length; i++) {
+      const rowNum = 4 + i;
+      const rawLabel = String(kpiLabels[i][0] || '').trim();
+      const normLabel = rawLabel.toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+      if (rawLabel === 'Gmail Outreach Drafts Created' || normLabel === 'GMAILOUTREACHDRAFTSCREATED') {
+        sheet.getRange(rowNum, 1).setValue('Outreach Drafts Created');
+        const currStatus = String(sheet.getRange(rowNum, 3).getValue() || '').trim();
+        if (currStatus === 'Ready in Gmail Drafts') {
+          sheet.getRange(rowNum, 3).setValue('Outreach Ready');
+        }
+      }
+      if (normLabel.indexOf('EMAILVERIFIER') >= 0 || normLabel.indexOf('VERIFIERCONFIGURED') >= 0) {
+        hasVerifierRow = true;
+      }
+      if (normLabel === 'SERPERSEARCHCONFIGURED' || normLabel === 'SEARCHAPICONFIGURED') {
+        if (rawLabel !== 'Search API Configured') {
+          sheet.getRange(rowNum, 1).setValue('Search API Configured');
+        }
+        hasSearchRow = true;
+      }
+      if (normLabel.indexOf('B2BCONTACTDB') >= 0 || normLabel.indexOf('B2BDATABASE') >= 0) {
+        hasB2bRow = true;
+      }
+    }
+  }
+
+  // Helper to append a missing KPI row right before Rollup without touching earlier rows
+  function appendKpiBeforeRollup(label, defaultVal, defaultStatus) {
+    const anchor = findRollupAnchorRow();
+    let targetRow;
+    if (anchor > 4) {
+      sheet.insertRowBefore(anchor);
+      targetRow = anchor;
+    } else {
+      targetRow = Math.max(4, sheet.getLastRow() + 1);
+    }
+    const formatSrcRow = Math.max(4, targetRow - 1);
+    sheet.getRange(formatSrcRow, 1, 1, 4).copyTo(
+      sheet.getRange(targetRow, 1, 1, 4),
+      SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
+      false
+    );
+    sheet.getRange(targetRow, 1, 1, 4).setValues([[label, defaultVal, defaultStatus, now]]);
   }
 
   if (!hasVerifierRow) {
-    const a14 = String(sheet.getRange(14, 1).getValue() || '').trim();
-    if (!a14) {
-      sheet.getRange('A13:D13').copyTo(
-        sheet.getRange('A14:D14'),
-        SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
-        false
-      );
-      sheet.getRange(14, 1, 1, 4).setValues([['Email Verifier Configured', 'ZeroBounce', 'Standby', now]]);
-    }
+    appendKpiBeforeRollup('Email Verifier Configured', 'ZeroBounce', 'Standby');
+  }
+  if (!hasSearchRow) {
+    appendKpiBeforeRollup('Search API Configured', 'None (AI Grounding Only)', 'AI Grounding Active');
+  }
+  if (!hasB2bRow) {
+    appendKpiBeforeRollup('B2B Contact DB Configured', 'None', 'Optional');
   }
 
-  if (sheet.getLastRow() >= 17) {
-    const a17 = String(sheet.getRange('A17').getValue() || '').trim();
-    const f17 = String(sheet.getRange('F17').getValue() || '').trim();
-    if (a17 === 'Campaign ID' && f17 === 'Gmail Drafts') {
-      sheet.getRange('F17').setValue('Outreach Drafts Created');
+  // 3. Normalize Rollup Header ("Outreach Drafts Created")
+  const finalLastR = sheet.getLastRow();
+  if (finalLastR >= 16) {
+    const colsAB = sheet.getRange(1, 1, finalLastR, 2).getValues();
+    for (let r = 13; r < colsAB.length; r++) {
+      if (String(colsAB[r][0] || '').trim() === 'Campaign ID' &&
+          String(colsAB[r][1] || '').trim() === 'Campaign Name') {
+        const hdrRow = r + 1;
+        const fVal = String(sheet.getRange(hdrRow, 6).getValue() || '').trim();
+        if (fVal === 'Gmail Drafts') {
+          sheet.getRange(hdrRow, 6).setValue('Outreach Drafts Created');
+        }
+        break;
+      }
     }
   }
 }
@@ -516,11 +607,13 @@ function setupDashboardTabIfEmpty_(ss) {
     ['Suppressed / Blocked Records', 0, 'Standby', now],
     ['Email Dispatch Channel', 'Workspace Gmail (Drafts Only)', 0, now],
     ['Primary AI Model Configured', 'Gemini gemini-3.8-flash + Search Grounding', 'Connected', now],
-    ['Email Verifier Configured', 'ZeroBounce', 'Standby', now]
+    ['Email Verifier Configured', 'ZeroBounce', 'Standby', now],
+    ['Search API Configured', 'None (AI Grounding Only)', 'AI Grounding Active', now],
+    ['B2B Contact DB Configured', 'None', 'Optional', now]
   ];
   sheet.getRange(4, 1, kpis.length, 4).setValues(kpis);
-  sheet.getRange('A16').setValue('Campaign Performance Rollup').setFontWeight('bold').setFontSize(12);
-  sheet.getRange(17, 1, 1, 7)
+  sheet.getRange('A17').setValue('Campaign Performance Rollup').setFontWeight('bold').setFontSize(12);
+  sheet.getRange(18, 1, 1, 7)
     .setValues([['Campaign ID', 'Campaign Name', 'Department', 'Status', 'Companies Found', 'Outreach Drafts Created', 'Last Run']])
     .setFontWeight('bold').setBackground('#dadce0').setFontColor('#202124');
 }
@@ -757,7 +850,6 @@ function setupReviewQueueTabDropdowns(ss) {
   applyDropdownToRange(sheet.getRange('AP2:AP1000'), ['Passed', 'Failed - Suppressed', 'Failed - Role Based', 'Failed - Invalid Syntax'], false);
   applyDropdownToRange(sheet.getRange('AQ2:AQ1000'), ['Clear', 'Blocked: Email in Lists & Settings', 'Blocked: Domain in Lists & Settings', 'Blocked: Role-Based Account', 'Blocked: Bad Email Syntax'], false);
 
-  // Format and validate trailing tracking columns dynamically by header name
   const finalHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
     return String(h || '').trim();
   });
@@ -887,7 +979,7 @@ function setupListsAndSettingsTabDropdowns(ss) {
  * Formats, Populates & Dynamically Refreshes "Agent Settings"
  * Layout: Category | Setting Key | Value | Status / Description
  * Includes Growth Target (Local Default) rows AND per-client rows for every external client,
- * including protected SERPER_API_KEY / CLIENT_{NAME}_SERPER_API_KEY indicators,
+ * including protected Search API & B2B Contact DB Script Property indicators,
  * spend caps, verifier thresholds, and daily send limits.
  */
 function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
@@ -895,6 +987,11 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
   if (!spreadsheet) return;
 
   const sheet = getOrCreateSheet(spreadsheet, 'Agent Settings');
+
+  const preFilter = sheet.getFilter();
+  if (preFilter) {
+    try { preFilter.remove(); } catch (e) {}
+  }
 
   const headers = ['Category', 'Setting Key', 'Value', 'Status / Description'];
   sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
@@ -906,9 +1003,10 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
     const s = String(val || '').trim();
     if (!s) return false;
     const upper = s.toUpperCase();
-    if (upper.indexOf('PASTE_') >= 0) return false;
+    if (upper.indexOf('PASTE_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
     if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
-    if (upper.indexOf('PROTECTED') >= 0 && s.length < 35) return false;
+    if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
+    if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
     return true;
   }
 
@@ -942,6 +1040,13 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
   const hasGemini = checkLocalPropertyConfigured('GEMINI_API_KEY');
   const hasOpenAi = checkLocalPropertyConfigured('OPENAI_API_KEY');
   const hasSerper = checkLocalPropertyConfigured('SERPER_API_KEY');
+  const hasSearchApiIo = checkLocalPropertyConfigured('SEARCHAPI_API_KEY');
+  const hasSerpApi = checkLocalPropertyConfigured('SERPAPI_API_KEY');
+  const hasCustomSearch = checkLocalPropertyConfigured('CUSTOM_SEARCH_API_KEY');
+  const hasApollo = checkLocalPropertyConfigured('APOLLO_API_KEY');
+  const hasHunter = checkLocalPropertyConfigured('HUNTER_API_KEY');
+  const hasPdl = checkLocalPropertyConfigured('PDL_API_KEY');
+  const hasCustomB2b = checkLocalPropertyConfigured('CUSTOM_B2B_API_KEY');
   const hasSmartlead = checkLocalPropertyConfigured('SMARTLEAD_API_KEY');
   const hasInstantly = checkLocalPropertyConfigured('INSTANTLY_API_KEY');
   const hasMsTenantId = checkLocalPropertyConfigured('MS_TENANT_ID');
@@ -951,7 +1056,8 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
     'EMAIL_VERIFICATION_API_KEY',
     'ZEROBOUNCE_API_KEY',
     'MILLIONVERIFIER_API_KEY',
-    'NEVERBOUNCE_API_KEY'
+    'NEVERBOUNCE_API_KEY',
+    'CUSTOM_VERIFIER_API_KEY'
   ]);
 
   const protectedMsg = 'Configured in Script Properties (Protected)';
@@ -964,6 +1070,13 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
     ['API Credentials', 'OPENAI_API_KEY', hasOpenAi ? protectedMsg : '', 'Growth Target OpenAI API key (encrypted in Script Properties)'],
     ['Search Grounding', 'GOOGLE_SEARCH_GROUNDING', 'TRUE', 'Enable live Google Search Grounding for Growth Target'],
     ['Search Grounding', 'SERPER_API_KEY', hasSerper ? protectedMsg : '', 'Growth Target Serper.dev Google Search key (optional; encrypted in Script Properties)'],
+    ['Search Grounding', 'SEARCHAPI_API_KEY', hasSearchApiIo ? protectedMsg : '', 'Growth Target SearchAPI.io Google Search key (optional; encrypted in Script Properties)'],
+    ['Search Grounding', 'SERPAPI_API_KEY', hasSerpApi ? protectedMsg : '', 'Growth Target SerpApi Google Search key (optional; encrypted in Script Properties)'],
+    ['Search Grounding', 'CUSTOM_SEARCH_API_KEY', hasCustomSearch ? protectedMsg : '', 'Growth Target Custom HTTPS Search key (optional; encrypted in Script Properties)'],
+    ['B2B Contact DB', 'APOLLO_API_KEY', hasApollo ? protectedMsg : '', 'Growth Target Apollo.io API key (optional; encrypted in Script Properties)'],
+    ['B2B Contact DB', 'HUNTER_API_KEY', hasHunter ? protectedMsg : '', 'Growth Target Hunter.io API key (optional; encrypted in Script Properties)'],
+    ['B2B Contact DB', 'PDL_API_KEY', hasPdl ? protectedMsg : '', 'Growth Target People Data Labs API key (optional; encrypted in Script Properties)'],
+    ['B2B Contact DB', 'CUSTOM_B2B_API_KEY', hasCustomB2b ? protectedMsg : '', 'Growth Target Custom HTTPS B2B DB key (optional; encrypted in Script Properties)'],
     ['Email Verification', 'VERIFIER_PROVIDER', 'ZeroBounce', 'Default email verification vendor for Growth Target'],
     ['API Credentials', 'VERIFIER_API_KEY', hasVerifier ? protectedMsg : '', 'Growth Target verifier API key (encrypted in Script Properties)'],
     ['Outreach Sequencers', 'SMARTLEAD_API_KEY', hasSmartlead ? protectedMsg : '', 'Growth Target Smartlead key (encrypted in Script Properties)'],
@@ -980,6 +1093,13 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
     'GEMINIAPIKEY': hasGemini ? protectedMsg : '',
     'OPENAIAPIKEY': hasOpenAi ? protectedMsg : '',
     'SERPERAPIKEY': hasSerper ? protectedMsg : '',
+    'SEARCHAPIAPIKEY': hasSearchApiIo ? protectedMsg : '',
+    'SERPAPIAPIKEY': hasSerpApi ? protectedMsg : '',
+    'CUSTOMSEARCHAPIKEY': hasCustomSearch ? protectedMsg : '',
+    'APOLLOAPIKEY': hasApollo ? protectedMsg : '',
+    'HUNTERAPIKEY': hasHunter ? protectedMsg : '',
+    'PDLAPIKEY': hasPdl ? protectedMsg : '',
+    'CUSTOMB2BAPIKEY': hasCustomB2b ? protectedMsg : '',
     'VERIFIERAPIKEY': hasVerifier ? protectedMsg : '',
     'EMAILVERIFICATIONAPIKEY': hasVerifier ? protectedMsg : '',
     'SMARTLEADAPIKEY': hasSmartlead ? protectedMsg : '',
@@ -998,6 +1118,7 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
 
   localRows.forEach(function(r) {
     const cleanKey = r[1].toUpperCase().replace(/[^A-Z0-9]/g, '');
+    categorySyncByKey[cleanKey] = r[0];
     descriptionSyncByKey[cleanKey] = r[3];
   });
 
@@ -1013,6 +1134,13 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
     const cGemini = checkClientPropertyConfigured(prefix, ['GEMINI_API_KEY']);
     const cOpenAi = checkClientPropertyConfigured(prefix, ['OPENAI_API_KEY']);
     const cSerper = checkClientPropertyConfigured(prefix, ['SERPER_API_KEY']);
+    const cSearchApiIo = checkClientPropertyConfigured(prefix, ['SEARCHAPI_API_KEY']);
+    const cSerpApi = checkClientPropertyConfigured(prefix, ['SERPAPI_API_KEY']);
+    const cCustomSearch = checkClientPropertyConfigured(prefix, ['CUSTOM_SEARCH_API_KEY']);
+    const cApollo = checkClientPropertyConfigured(prefix, ['APOLLO_API_KEY']);
+    const cHunter = checkClientPropertyConfigured(prefix, ['HUNTER_API_KEY']);
+    const cPdl = checkClientPropertyConfigured(prefix, ['PDL_API_KEY']);
+    const cCustomB2b = checkClientPropertyConfigured(prefix, ['CUSTOM_B2B_API_KEY']);
     const cVerifier = checkClientPropertyConfigured(prefix, [
       'ZEROBOUNCE_API_KEY',
       'MILLIONVERIFIER_API_KEY',
@@ -1037,6 +1165,13 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
       [catLabel, prefix + 'OPENAI_API_KEY', cOpenAi ? protectedMsg : '', clientName + ' OpenAI API key (add in Project Settings > Script Properties)'],
       [catLabel, prefix + 'GOOGLE_SEARCH_GROUNDING', 'TRUE', 'Enable live Search Grounding for ' + clientName + ' (optional Script Property override)'],
       [catLabel, prefix + 'SERPER_API_KEY', cSerper ? protectedMsg : '', clientName + ' Serper.dev Google Search key (optional; add in Script Properties)'],
+      [catLabel, prefix + 'SEARCHAPI_API_KEY', cSearchApiIo ? protectedMsg : '', clientName + ' SearchAPI.io Google Search key (optional; add in Script Properties)'],
+      [catLabel, prefix + 'SERPAPI_API_KEY', cSerpApi ? protectedMsg : '', clientName + ' SerpApi Google Search key (optional; add in Script Properties)'],
+      [catLabel, prefix + 'CUSTOM_SEARCH_API_KEY', cCustomSearch ? protectedMsg : '', clientName + ' Custom HTTPS Search key (optional; add in Script Properties)'],
+      [catLabel, prefix + 'APOLLO_API_KEY', cApollo ? protectedMsg : '', clientName + ' Apollo.io API key (optional; add in Script Properties)'],
+      [catLabel, prefix + 'HUNTER_API_KEY', cHunter ? protectedMsg : '', clientName + ' Hunter.io API key (optional; add in Script Properties)'],
+      [catLabel, prefix + 'PDL_API_KEY', cPdl ? protectedMsg : '', clientName + ' People Data Labs API key (optional; add in Script Properties)'],
+      [catLabel, prefix + 'CUSTOM_B2B_API_KEY', cCustomB2b ? protectedMsg : '', clientName + ' Custom HTTPS B2B DB key (optional; add in Script Properties)'],
       [catLabel, prefix + 'VERIFIER_API_KEY', cVerifier ? protectedMsg : '', clientName + ' verifier key (ZeroBounce / MillionVerifier / NeverBounce in Script Properties)'],
       [catLabel, prefix + 'SMARTLEAD_API_KEY', cSmartlead ? protectedMsg : '', clientName + ' Smartlead API key (add in Script Properties)'],
       [catLabel, prefix + 'INSTANTLY_API_KEY', cInstantly ? protectedMsg : '', clientName + ' Instantly API key (add in Script Properties)'],
