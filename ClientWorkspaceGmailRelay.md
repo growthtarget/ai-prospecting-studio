@@ -1,16 +1,14 @@
-How to Apply (For Each External Google Workspace Client Using Gmail Relay)
+How to Apply (For Any External Google Workspace Client Using Gmail Relay)
 
-1. Open the client's standalone Relay project at https://script.google.com (inside the client's Google Workspace account).
+1. Open the client's standalone Relay project at https://script.google.com inside the client's Google Workspace account (and store the updated template in your repo as ClientGmailRelay.gs).
 
 2\. Replace all code in Code.gs with the complete script above and click Save.
 
 3\. Run authorizeRelayPermissions once from the top toolbar if Apps Script asks to verify scopes.
 
-4\. Click Deploy → Manage deployments → Edit (pencil icon) → Version: New version → Deploy (this preserves the exact same /exec Web App URL stored in your master Script Properties).
+4\. Click Deploy → Manage deployments → Edit (pencil icon) → Version: New version → Deploy (keeps the exact same /exec URL in your master Script Properties).
 
-5\. (Security Reminder) Keep RELAY\_SECRET strictly inside Script Properties (never in spreadsheet cells), and ensure Editor access on your master Google Sheet is restricted strictly to trusted agency admins.
-
-
+5\. (Security Reminder) Keep RELAY\_SECRET strictly in Script Properties (never in Google Sheets cells), and restrict Editor access on your master Google Sheet strictly to trusted agency admins.
 
 
 
@@ -18,7 +16,7 @@ How to Apply (For Each External Google Workspace Client Using Gmail Relay)
 
 &#x20;\* ============================================================================
 
-&#x20;\* CLIENT GOOGLE WORKSPACE GMAIL RELAY (STANDALONE WEB APP v2.3)
+&#x20;\* CLIENT GOOGLE WORKSPACE GMAIL RELAY (STANDALONE WEB APP v2.4)
 
 &#x20;\* ============================================================================
 
@@ -52,7 +50,11 @@ How to Apply (For Each External Google Workspace Client Using Gmail Relay)
 
 &#x20;\*   promotions, verified SMTP DSN bounces (Hard/Soft), and replies strictly
 
-&#x20;\*   from tracked campaign recipients (authenticated via RELAY\_SECRET).
+&#x20;\*   from tracked campaign recipients (authenticated via RELAY\_SECRET),
+
+&#x20;\*   including a safe `bodySnippet` (new reply text only, stripped of quoted
+
+&#x20;\*   threads and CASL footers, max 500 chars) for Opt-Out Reply Guard support.
 
 &#x20;\*
 
@@ -106,7 +108,7 @@ function doGet() {
 
 &#x20;     ok: true,
 
-&#x20;     service: 'Client Gmail Relay (v2.3)',
+&#x20;     service: 'Client Gmail Relay (v2.4)',
 
 &#x20;     mailbox: getRelayMailboxEmail\_(),
 
@@ -176,7 +178,7 @@ function doPost(e) {
 
 
 
-&#x20;   // Deliverability Event Polling (v2.3)
+&#x20;   // Deliverability Event Polling (v2.4)
 
 &#x20;   if (action === 'pollEvents') {
 
@@ -566,7 +568,9 @@ function resolveRelayMailOptions\_(senderName, senderEmail, replyTo, primaryMail
 
 &#x20;\* 2. Verified DSN/NDR bounce notices (skipping outbound messages in the same thread).
 
-&#x20;\* 3. Replies strictly from tracked campaign recipient addresses.
+&#x20;\* 3. Replies strictly from tracked campaign recipient addresses, returning a privacy-safe
+
+&#x20;\*    `bodySnippet` (new reply text only, stripped of quoted threads and CASL footers).
 
 &#x20;\*/
 
@@ -856,9 +860,17 @@ function handleRelayPollEvents\_(payload, primaryMailbox, ownInfo) {
 
 &#x20;       let rfcId = '';
 
+&#x20;       let inReplyTo = '';
+
 &#x20;       try { rfcId = msg.getHeader('Message-ID') || ''; } catch (e) {}
 
+&#x20;       try { inReplyTo = msg.getHeader('In-Reply-To') || ''; } catch (e) {}
+
+
+
 &#x20;       const cleanSubj = subj.slice(0, 120);
+
+&#x20;       const bodySnippet = extractRelayNewReplySnippet\_(msg, plainBody);
 
 
 
@@ -866,9 +878,13 @@ function handleRelayPollEvents\_(payload, primaryMailbox, ownInfo) {
 
 &#x20;         messageId: rfcId || msg.getId() || '',
 
+&#x20;         inReplyTo: inReplyTo,
+
 &#x20;         recipient: sender,
 
 &#x20;         subject: cleanSubj,
+
+&#x20;         bodySnippet: bodySnippet,
 
 &#x20;         reason: 'Reply received: ' + cleanSubj,
 
@@ -899,6 +915,180 @@ function handleRelayPollEvents\_(payload, primaryMailbox, ownInfo) {
 &#x20;   replies: replies
 
 &#x20; };
+
+}
+
+
+
+/\*\*
+
+&#x20;\* Extracts ONLY the prospect's newly written reply text (max 500 chars),
+
+&#x20;\* stripping HTML quote containers, reply headers, '>' quoted lines, mobile
+
+&#x20;\* signature boilerplate, and standard CASL / opt-out footers so quoted
+
+&#x20;\* original messages never leak or trigger false opt-out suppressions.
+
+&#x20;\*/
+
+function extractRelayNewReplySnippet\_(msg, preloadedPlainBody) {
+
+&#x20; let htmlBody = '';
+
+&#x20; try {
+
+&#x20;   htmlBody = String(msg.getBody() || '');
+
+&#x20; } catch (e) {}
+
+
+
+&#x20; let cleaned = '';
+
+&#x20; if (htmlBody) {
+
+&#x20;   cleaned = cleanRelayReplyText\_(htmlBody);
+
+&#x20; }
+
+&#x20; if (!cleaned) {
+
+&#x20;   const plain = preloadedPlainBody !== undefined
+
+&#x20;     ? String(preloadedPlainBody || '')
+
+&#x20;     : String((msg \&\& msg.getPlainBody \&\& msg.getPlainBody()) || '');
+
+&#x20;   if (plain) {
+
+&#x20;     cleaned = cleanRelayReplyText\_(plain);
+
+&#x20;   }
+
+&#x20; }
+
+
+
+&#x20; return cleaned ? cleaned.slice(0, 500) : '';
+
+}
+
+
+
+function cleanRelayReplyText\_(rawReplyBody) {
+
+&#x20; let text = String(rawReplyBody || '');
+
+&#x20; if (!text) return '';
+
+
+
+&#x20; // Remove HTML quote containers (Gmail / Outlook / Apple Mail) before stripping tags
+
+&#x20; text = text
+
+&#x20;   .replace(/<style\[^>]\*>\[\\s\\S]\*?<\\/style>/gi, ' ')
+
+&#x20;   .replace(/<script\[^>]\*>\[\\s\\S]\*?<\\/script>/gi, ' ')
+
+&#x20;   .replace(/<div\[^>]\*class\\s\*=\\s\*\["']?\[^"'>]\*gmail\_quote\[^"'>]\*\["']?\[^>]\*>\[\\s\\S]\*/gi, '\\n')
+
+&#x20;   .replace(/<div\[^>]\*id\\s\*=\\s\*\["']?divRplyFwdMsg\["']?\[^>]\*>\[\\s\\S]\*/gi, '\\n')
+
+&#x20;   .replace(/<blockquote\\b\[\\s\\S]\*?<\\/blockquote>/gi, '\\n')
+
+&#x20;   .replace(/<hr\\b\[^>]\*>\[\\s\\S]\*(?=<b\\b\[^>]\*>\\s\*From:|\\bFrom:\\s)/gi, '\\n')
+
+&#x20;   .replace(/<br\\s\*\\/?>/gi, '\\n')
+
+&#x20;   .replace(/<\\/(?:p|div|tr|li|h\[1-6])>/gi, '\\n')
+
+&#x20;   .replace(/<\[^>]+>/g, ' ')
+
+&#x20;   .replace(/\&nbsp;/gi, ' ')
+
+&#x20;   .replace(/\&quot;/gi, '"')
+
+&#x20;   .replace(/\&apos;|\&#39;/gi, "'")
+
+&#x20;   .replace(/\&lt;/gi, '<')
+
+&#x20;   .replace(/\&gt;/gi, '>')
+
+&#x20;   .replace(/\&amp;/gi, '\&')
+
+&#x20;   .replace(/\\r\\n?/g, '\\n');
+
+
+
+&#x20; // Remove standard CASL / B2B opt-out footer if quoted without '>' markers
+
+&#x20; text = text.replace(
+
+&#x20;   /If this isn't relevant or you'd prefer not to receive future emails from us,?\\s\*simply reply\\s\*"?Unsubscribe"?\\s\*or\\s\*"?Opt out"?\[\\s\\S]{0,220}?(?:promptly\\.?|$)/gi,
+
+&#x20;   ''
+
+&#x20; );
+
+
+
+&#x20; // Truncate at standard reply / forward thread boundaries (including day-first \& wrapped headers)
+
+&#x20; const threadSplitPatterns = \[
+
+&#x20;   /(?:^|\\n)\\s\*On\\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|\\d{1,4}\[\\/.-]\\d{1,2}|\\d{1,2}\\s+\[A-Z]\[a-z]{2,8}|\[A-Z]\[a-z]{2,8}\\s+\\d{1,2})\[\\s\\S]{0,240}?\\bwrote:\\s\*(?:\\n|$)/i,
+
+&#x20;   /(?:^|\\n)\\s\*-{2,}\\s\*Original Message\\s\*-{2,}/i,
+
+&#x20;   /(?:^|\\n)\\s\*\_{5,}\\s\*(?:\\n|$)/,
+
+&#x20;   /(?:^|\\n)\\s\*Begin forwarded message:/i,
+
+&#x20;   /(?:^|\\n)\\s\*From:\\s+\[^\\n]+\\n\\s\*(?:Sent|Date):\\s+/i
+
+&#x20; ];
+
+
+
+&#x20; for (let i = 0; i < threadSplitPatterns.length; i++) {
+
+&#x20;   const m = text.match(threadSplitPatterns\[i]);
+
+&#x20;   if (m \&\& typeof m.index === 'number') {
+
+&#x20;     text = text.slice(0, m.index);
+
+&#x20;   }
+
+&#x20; }
+
+
+
+&#x20; // Drop quoted lines ('>') and common mobile client footers
+
+&#x20; const keptLines = text.split('\\n').filter(function(line) {
+
+&#x20;   const trimmed = line.trim();
+
+&#x20;   if (!trimmed) return false;
+
+&#x20;   if (/^>+/.test(trimmed)) return false;
+
+&#x20;   if (/^(?:Sent from my (?:iPhone|iPad|Galaxy|Android|Pixel)|Get Outlook for (?:iOS|Android))\\b/i.test(trimmed)) {
+
+&#x20;     return false;
+
+&#x20;   }
+
+&#x20;   return true;
+
+&#x20; });
+
+
+
+&#x20; return keptLines.join(' ').replace(/\\s+/g, ' ').trim();
 
 }
 

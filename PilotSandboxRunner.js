@@ -6,22 +6,23 @@
  * File: PilotSandboxRunner.gs / PilotSandboxRunner.js
  *
  * CAPABILITIES:
- * 1. Generates & Synchronizes ALL Project Tabs for the Pilot Run (Client: "Pilot Acme"):
+ * 1. Generates & Synchronizes ALL 15 Project Tabs for the Pilot Run (Client: "Pilot Acme"):
  *    - Cold-start safe: Automatically seeds canonical headers across all 13 core tabs
- *      plus EmailEvents & Email Deliverability.
+ *      plus EmailEvents & Email Deliverability (including Queue AT:AV tracking cols).
  *    - Updates "Campaign Configuration" strictly preserving the locked 38 parameters.
  *    - Generates 39-column row in "Persona Mapper Settings" for PILOT-CMP-001.
- *    - Restores and populates "Dashboard" with the complete 11-row KPI table.
- *    - Populates "Campaigns" (28 master cols), "Company Database" (Col J Campaign ID),
+ *    - Populates "Dashboard" with the complete 13-row KPI table (Rows 4-16 including
+ *      Search API Configured & B2B Contact DB Configured) and Row 17/18/19+ Rollup.
+ *    - Populates "Campaigns" (28 master cols w/ Col AA JSON), "Company Database" (Col J Campaign ID),
  *      "Company Intelligence" (25 cols), "Persona Leads" (29 cols),
- *      "Research Evidence" (9 canonical cols), "Prospect Review Queue" (45 cols),
+ *      "Research Evidence" (9 canonical cols), "Prospect Review Queue" (48 cols A:AV),
  *      "EmailEvents" (11 cols), and logs client-tagged token/credit usage to "API_Usage_Log".
  * 2. Creates Safe Gmail Drafts (via Pilot Acme Relay if configured, or local sandbox Gmail).
  * 3. Enforces real-time suppression rules and pins "Lists & Settings" client rows cleanly.
  * 4. Option A Full Wipe Purge: Removes all pilot records (PILOT-* and Pilot Acme)
- *    across all tabs including EmailEvents, Dashboard Rollup, Agent Settings,
- *    Lists & Settings, Campaign Configuration, API_Usage_Log, and Execution Logs,
- *    then restores active state.
+ *    across all 15 tabs including EmailEvents, Email Deliverability, Dashboard Rollup,
+ *    Agent Settings, Lists & Settings, Campaign Configuration, API_Usage_Log, and Execution Logs,
+ *    then restores the exact previous active real campaign (or Standby if none exist).
  * ============================================================================
  */
 
@@ -35,10 +36,15 @@ const PILOT_CONFIG = {
   MIN_PERSONA_SCORE: 85,
   SENDER_NAME: 'Alex Mercer',
   SENDER_TITLE: 'Solutions Consultant',
-  SENDER_COMPANY: 'eValuater Solutions',
+  SENDER_COMPANY: 'Pilot Acme Solutions',
   SENDER_EMAIL: 'outreach@pilotacme.com',
   REPLY_TO_EMAIL: 'outreach@pilotacme.com',
+  SEARCH_PROVIDER: 'None (AI Grounding Only)',
+  SEARCH_ENDPOINT: '',
+  B2B_DB_PROVIDER: 'None',
+  B2B_DB_ENDPOINT: '',
   CUSTOM_BUSINESS_NEEDS: 'Automated Scope 3 emissions reporting, supplier audit evidence collection, and CSRD compliance readiness',
+  PREV_CAMPAIGN_PROP: 'PILOT_PREVIOUS_ACTIVE_CAMPAIGN_ID',
   TABS: {
     DASHBOARD: 'Dashboard',
     API_USAGE_LOG: 'API_Usage_Log',
@@ -58,7 +64,8 @@ const PILOT_CONFIG = {
 
 /**
  * MAIN ENTRY POINT: Runs the full pilot for client "Pilot Acme", logs API usage,
- * seeds EmailEvents deliverability samples, and updates Dashboard.
+ * seeds EmailEvents deliverability samples, updates Dashboard (Rows 4-16 & Rollup 17/18/19+),
+ * and filters workspace views to the pilot sandbox.
  */
 function runPilotOnRealSheets() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -67,17 +74,39 @@ function runPilotOnRealSheets() {
   Logger.log('===============================================================');
 
   try {
-    // Step 0: Ensure all core tabs + EmailEvents & Email Deliverability tabs exist with canonical headers
+    // Remember current non-pilot active campaign so Option A cleanup restores it cleanly
+    try {
+      const currentActive = (typeof getStudioActiveCampaignId_ === 'function')
+        ? String(getStudioActiveCampaignId_() || '').trim()
+        : '';
+      const pilotDeptLow = PILOT_CONFIG.DEPARTMENT.toLowerCase();
+      if (currentActive &&
+          currentActive !== 'Select Campaign' &&
+          currentActive !== 'No Active Campaign' &&
+          currentActive.toUpperCase().indexOf('PILOT-') !== 0) {
+        const currentClient = (typeof resolveCampaignClientName_ === 'function')
+          ? String(resolveCampaignClientName_(currentActive, '', ss) || '').trim().toLowerCase()
+          : '';
+        if (currentClient !== pilotDeptLow) {
+          PropertiesService.getDocumentProperties().setProperty(PILOT_CONFIG.PREV_CAMPAIGN_PROP, currentActive);
+        }
+      }
+    } catch (prevErr) {}
+
+    // Step 0: Ensure all 13 core tabs + EmailEvents & Email Deliverability tabs exist with canonical headers
     validateRequiredTabs(ss);
 
     // Step 1: Clean previous pilot test rows from all operational tabs (including EmailEvents)
     purgeExistingPilotRows(ss, PILOT_CONFIG.CAMPAIGN_ID);
     Logger.log('Step 1: Purged previous pilot records.');
 
-    // Step 2: Ensure client entries, sort Lists & Settings, and load suppression rules
+    // Step 2: Ensure client entries, sort Lists & Settings, update Agent Settings & load suppression rules
     ensureSuppressionRulesInSettings(ss);
     if (typeof refreshClientDropdownValidations_ === 'function') {
       refreshClientDropdownValidations_(ss);
+    }
+    if (typeof setupAgentSettingsTabDropdowns === 'function') {
+      setupAgentSettingsTabDropdowns(ss, PILOT_CONFIG.DEPARTMENT);
     }
     const suppressionRules = loadSuppressionRulesFromSettings(ss);
     Logger.log('Step 2: Loaded suppression rules (' + suppressionRules.domains.length + ' domains, ' + suppressionRules.emails.length + ' emails).');
@@ -158,11 +187,15 @@ function runPilotOnRealSheets() {
     // Step 12: Log Execution in "Execution Logs"
     logPilotExecution(ss, processedQueue);
 
-    // Step 13: Generate and Update Master Dashboard
+    // Step 13: Generate and Update Master Dashboard (Rows 4-16 KPIs + Row 17/18/19+ Rollup) & Apply Filters
     const draftsCreated = processedQueue.filter(function(p) { return p['Send Status'] === 'Draft Created in Gmail'; }).length;
     const blockedCount = processedQueue.filter(function(p) { return p['Compliance Status'] !== 'Passed'; }).length;
     updatePilotDashboard(ss, PILOT_CONFIG, enrichedCompanies.length, pilotPersonas.length, draftsCreated, blockedCount);
-    Logger.log('Step 13: Master Dashboard updated with live KPIs for client ' + PILOT_CONFIG.DEPARTMENT + '.');
+
+    if (typeof filterOperationalSheetsByCampaign_ === 'function') {
+      filterOperationalSheetsByCampaign_(PILOT_CONFIG.CAMPAIGN_ID, PILOT_CONFIG.DEPARTMENT);
+    }
+    Logger.log('Step 13: Master Dashboard & tab filters updated for client ' + PILOT_CONFIG.DEPARTMENT + '.');
 
     ss.toast(
       'Pilot for "' + PILOT_CONFIG.DEPARTMENT + '" completed! ' + draftsCreated + ' Gmail drafts created & sample EmailEvents seeded. Check Dashboard, Email Deliverability & Gmail.',
@@ -171,7 +204,7 @@ function runPilotOnRealSheets() {
     );
 
     Logger.log('===============================================================');
-    Logger.log('>>> PILOT RUN COMPLETED: ALL TABS, DELIVERABILITY & API TRACKER SYNCHRONIZED <<<');
+    Logger.log('>>> PILOT RUN COMPLETED: ALL 15 TABS, DELIVERABILITY & API TRACKER SYNCHRONIZED <<<');
     Logger.log('===============================================================');
   } catch (err) {
     Logger.log('❌ Pilot Execution Error: ' + err.stack);
@@ -189,6 +222,7 @@ function validateRequiredTabs(ss) {
 
   Object.values(PILOT_CONFIG.TABS).forEach(function(name) {
     let sheet = ss.getSheetByName(name);
+    const isNewSheet = !sheet;
     if (!sheet) {
       sheet = ss.insertSheet(name);
     }
@@ -200,6 +234,25 @@ function validateRequiredTabs(ss) {
     if (name === PILOT_CONFIG.TABS.AGENT_SETTINGS) {
       if (sheet.getLastRow() === 0) {
         sheet.appendRow(['Category', 'Setting Key', 'Value', 'Status / Description']);
+      }
+    } else if (name === PILOT_CONFIG.TABS.REVIEW_QUEUE) {
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 48) &&
+          typeof setupReviewQueueTabDropdowns === 'function') {
+        setupReviewQueueTabDropdowns(ss);
+      } else {
+        const def = definitions.find(function(d) { return d.name === name; });
+        if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
+          sheet.appendRow(def.headers);
+        }
+      }
+    } else if (name === PILOT_CONFIG.TABS.CAMPAIGNS) {
+      if ((isNewSheet || sheet.getLastRow() === 0) && typeof setupCampaignsTabDropdowns === 'function') {
+        setupCampaignsTabDropdowns(ss);
+      } else {
+        const def = definitions.find(function(d) { return d.name === name; });
+        if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
+          sheet.appendRow(def.headers);
+        }
       }
     } else {
       const def = definitions.find(function(d) { return d.name === name; });
@@ -235,7 +288,7 @@ function validateRequiredTabs(ss) {
  * so all Email Deliverability tiles, rates, SMTP error charts & daily volume charts can be verified.
  */
 function writePilotDeliverabilityEvents_(ss, config) {
-  let eventsSheet = (typeof setupEmailEventsTab_ === 'function')
+  const eventsSheet = (typeof setupEmailEventsTab_ === 'function')
     ? setupEmailEventsTab_(ss)
     : ss.getSheetByName('EmailEvents');
   if (!eventsSheet) return;
@@ -315,6 +368,8 @@ function updateCampaignConfigurationTab(ss, config) {
     'AUTO_SEND_ENABLED': 'FALSE'
   };
 
+  const integerKeys = ['MAX_COMPANIES', 'EVIDENCE_PERIOD_MONTHS', 'MIN_COMPANY_SCORE', 'MIN_PERSONA_SCORE', 'MIN_EMAIL_PRIORITY_SCORE'];
+
   if (sheet.getLastRow() <= 1) {
     const rows = [['Parameter', 'Configured Value', 'Description']];
     Object.keys(updates).forEach(function(key) {
@@ -327,12 +382,22 @@ function updateCampaignConfigurationTab(ss, config) {
       .setBackground('#e8f0fe')
       .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
     sheet.setFrozenRows(1);
+
+    for (let r = 1; r < rows.length; r++) {
+      if (integerKeys.indexOf(rows[r][0]) >= 0) {
+        sheet.getRange(r + 1, 2).setNumberFormat('0');
+      }
+    }
   } else {
     const data = sheet.getDataRange().getValues();
     for (let r = 1; r < data.length; r++) {
       const key = String(data[r][0] || '').trim().toUpperCase();
       if (Object.prototype.hasOwnProperty.call(updates, key)) {
-        sheet.getRange(r + 1, 2).setValue(updates[key]);
+        const cell = sheet.getRange(r + 1, 2);
+        if (integerKeys.indexOf(key) >= 0) {
+          cell.setNumberFormat('0');
+        }
+        cell.setValue(updates[key]);
       }
     }
   }
@@ -431,8 +496,13 @@ function writePilotCampaign(ss, config) {
     campaignFocus: 'Scope 3 vendor compliance and operational resilience',
     searchKeywords: 'Scope 3, CSRD, AWS Cloud, compliance automation, supplier audits',
     customBusinessNeeds: config.CUSTOM_BUSINESS_NEEDS,
+    presetNeed: '',
     aiProvider: 'GEMINI',
     aiModel: 'gemini-3.8-flash',
+    searchProvider: config.SEARCH_PROVIDER || 'None (AI Grounding Only)',
+    searchEndpoint: config.SEARCH_ENDPOINT || '',
+    b2bDbProvider: config.B2B_DB_PROVIDER || 'None',
+    b2bDbEndpoint: config.B2B_DB_ENDPOINT || '',
     emailVerifier: 'ZeroBounce',
     emailEndpoint: 'https://api.zerobounce.net/v2/validate',
     emailSenderProvider: 'Workspace Gmail (Drafts Only)',
@@ -1049,9 +1119,23 @@ function logPilotExecution(ss, processedQueue) {
   sheet.getRange(sheet.getLastRow() + 1, 1, logs.length, logs[0].length).setValues(logs);
 }
 
+/**
+ * Updates Master Dashboard cleanly to match the 13-row KPI schema (Rows 4-16)
+ * and dynamic Rollup layout (Row 17 Title, Row 18 Headers, Row 19+ Data),
+ * safely removing active filters before modifying rows.
+ */
 function updatePilotDashboard(ss, config, companiesCount, leadsCount, draftsCount, blockedCount) {
   const sheet = ss.getSheetByName(PILOT_CONFIG.TABS.DASHBOARD);
   if (!sheet) return;
+
+  const existingFilter = sheet.getFilter();
+  if (existingFilter) {
+    try { existingFilter.remove(); } catch (e) {}
+  }
+
+  if (sheet.getLastRow() >= 4 && typeof syncDashboardStandardLabels_ === 'function') {
+    syncDashboardStandardLabels_(sheet);
+  }
 
   const now = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
 
@@ -1066,6 +1150,14 @@ function updatePilotDashboard(ss, config, companiesCount, leadsCount, draftsCoun
       ? 'Connected'
       : ('Missing: ' + verifKeyInfo.expectedProperty);
   }
+
+  const searchDisplayObj = (typeof resolveDashboardSearchStatus_ === 'function')
+    ? resolveDashboardSearchStatus_(ss, config.CAMPAIGN_ID, config.DEPARTMENT, false, config.SEARCH_PROVIDER, config.SEARCH_ENDPOINT)
+    : { display: config.SEARCH_PROVIDER || 'None (AI Grounding Only)', status: 'AI Grounding Active' };
+
+  const b2bDisplayObj = (typeof resolveDashboardB2bStatus_ === 'function')
+    ? resolveDashboardB2bStatus_(ss, config.CAMPAIGN_ID, config.DEPARTMENT, false, config.B2B_DB_PROVIDER, config.B2B_DB_ENDPOINT)
+    : { display: config.B2B_DB_PROVIDER || 'None', status: 'Optional' };
 
   sheet.getRange('A1').setValue('🎯 AI PROSPECTING STUDIO – MASTER DASHBOARD');
   sheet.getRange('B1').setValue('Campaign');
@@ -1090,20 +1182,31 @@ function updatePilotDashboard(ss, config, companiesCount, leadsCount, draftsCoun
     ['Suppressed / Blocked Records', blockedCount, 'Suppression Active', now],
     ['Email Dispatch Channel', 'Workspace Gmail (Drafts Only)', draftsCount, now],
     ['Primary AI Model Configured', 'Gemini gemini-3.8-flash + Search Grounding', 'Connected', now],
-    ['Email Verifier Configured', 'ZeroBounce', verifierStatus, now]
+    ['Email Verifier Configured', 'ZeroBounce', verifierStatus, now],
+    ['Search API Configured', searchDisplayObj.display, searchDisplayObj.status, now],
+    ['B2B Contact DB Configured', b2bDisplayObj.display, b2bDisplayObj.status, now]
   ];
-  if (!String(sheet.getRange('A14').getValue() || '').trim()) {
-    sheet.getRange('A13:D13').copyTo(
-      sheet.getRange('A14:D14'),
-      SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
-      false
-    );
+
+  for (let rowIdx = 14; rowIdx <= 16; rowIdx++) {
+    if (!String(sheet.getRange(rowIdx, 1).getValue() || '').trim()) {
+      sheet.getRange('A13:D13').copyTo(
+        sheet.getRange(rowIdx, 1, 1, 4),
+        SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
+        false
+      );
+    }
   }
+
   sheet.getRange(4, 1, kpiData.length, 4).setValues(kpiData);
 
-  sheet.getRange('A15:D15').clearContent();
+  const rollupLayout = (typeof findDashboardRollupLayout_ === 'function')
+    ? findDashboardRollupLayout_(sheet)
+    : { titleRow: 17, headerRow: 18, dataStartRow: 19 };
 
-  sheet.getRange('A16').setValue('Campaign Performance Rollup').setFontWeight('bold').setFontSize(12);
+  sheet.getRange(rollupLayout.titleRow, 1)
+    .setValue('Campaign Performance Rollup')
+    .setFontWeight('bold')
+    .setFontSize(12);
 
   const rollupHeaders = [
     'Campaign ID',
@@ -1114,7 +1217,7 @@ function updatePilotDashboard(ss, config, companiesCount, leadsCount, draftsCoun
     'Outreach Drafts Created',
     'Last Run'
   ];
-  sheet.getRange(17, 1, 1, 7)
+  sheet.getRange(rollupLayout.headerRow, 1, 1, 7)
     .setValues([rollupHeaders])
     .setFontWeight('bold')
     .setBackground('#dadce0')
@@ -1130,20 +1233,19 @@ function updatePilotDashboard(ss, config, companiesCount, leadsCount, draftsCoun
     now
   ];
 
-  // Update existing pilot rollup row if present, otherwise append without overwriting real campaigns
   let targetRollupRow = -1;
   const maxRow = sheet.getLastRow();
-  if (maxRow >= 18) {
-    const existingIds = sheet.getRange(18, 1, maxRow - 17, 1).getValues();
+  if (maxRow >= rollupLayout.dataStartRow) {
+    const existingIds = sheet.getRange(rollupLayout.dataStartRow, 1, maxRow - rollupLayout.dataStartRow + 1, 1).getValues();
     for (let i = 0; i < existingIds.length; i++) {
       if (String(existingIds[i][0] || '').trim() === config.CAMPAIGN_ID) {
-        targetRollupRow = 18 + i;
+        targetRollupRow = rollupLayout.dataStartRow + i;
         break;
       }
     }
   }
   if (targetRollupRow === -1) {
-    targetRollupRow = Math.max(18, maxRow + 1);
+    targetRollupRow = Math.max(rollupLayout.dataStartRow, maxRow + 1);
   }
   sheet.getRange(targetRollupRow, 1, 1, 7).setValues([pilotRollupRow]);
 
@@ -1283,7 +1385,7 @@ function collectPilotCampaignIds_(ss, primaryCampaignId) {
     }
   }
 
-  // 3. Scan Dashboard B2/B6 and Campaign Performance Rollup (rows 18+)
+  // 3. Scan Dashboard B2/B6 and Campaign Performance Rollup dynamically
   const dashSheet = ss.getSheetByName(PILOT_CONFIG.TABS.DASHBOARD);
   if (dashSheet) {
     const b2 = String(dashSheet.getRange('B2').getValue() || '').trim();
@@ -1291,9 +1393,12 @@ function collectPilotCampaignIds_(ss, primaryCampaignId) {
     if (b2 && (b2.toUpperCase().indexOf('PILOT-') === 0 || b6 === pilotClientLower)) {
       ids[b2] = true;
     }
+    const rollupLayout = (typeof findDashboardRollupLayout_ === 'function')
+      ? findDashboardRollupLayout_(dashSheet)
+      : { titleRow: 17, headerRow: 18, dataStartRow: 19 };
     const maxRow = dashSheet.getLastRow();
-    if (maxRow >= 18) {
-      const rollup = dashSheet.getRange(18, 1, maxRow - 17, 3).getValues();
+    if (maxRow >= rollupLayout.dataStartRow) {
+      const rollup = dashSheet.getRange(rollupLayout.dataStartRow, 1, maxRow - rollupLayout.dataStartRow + 1, 3).getValues();
       for (let r = 0; r < rollup.length; r++) {
         const cid = String(rollup[r][0] || '').trim();
         const dept = String(rollup[r][2] || '').trim().toLowerCase();
@@ -1466,7 +1571,7 @@ function cleanupPilotEntriesFromDeliverability_(ss, pilotIdsMap) {
 
 /**
  * Option A Cleanup Helper: Removes all "Client: Pilot Acme" / CLIENT_PILOT_ACME_* rows
- * from Tab 11 ("Agent Settings") and clears any stale filter.
+ * from Tab 13 ("Agent Settings") and clears any stale filter.
  */
 function cleanupPilotEntriesFromAgentSettings_(ss) {
   const sheet = ss.getSheetByName(PILOT_CONFIG.TABS.AGENT_SETTINGS);
@@ -1491,18 +1596,32 @@ function cleanupPilotEntriesFromAgentSettings_(ss) {
 }
 
 /**
- * Option A Cleanup Helper: Deletes only pilot rows from "Dashboard" Campaign Performance Rollup (Row 18+)
- * without wiping real production campaigns.
+ * Option A Cleanup Helper: Removes active filter on "Dashboard" safely and deletes only
+ * pilot rows from Campaign Performance Rollup without touching real production campaigns.
  */
 function cleanupPilotEntriesFromDashboardRollup_(ss, pilotIdsMap) {
   const dashSheet = ss.getSheetByName(PILOT_CONFIG.TABS.DASHBOARD);
   if (!dashSheet) return;
 
+  const existingFilter = dashSheet.getFilter();
+  if (existingFilter) {
+    try { existingFilter.remove(); } catch (e) {}
+  }
+
+  const rollupLayout = (typeof findDashboardRollupLayout_ === 'function')
+    ? findDashboardRollupLayout_(dashSheet)
+    : { titleRow: 17, headerRow: 18, dataStartRow: 19 };
+
   const lastRow = dashSheet.getLastRow();
-  if (lastRow < 18) return;
+  if (lastRow < rollupLayout.dataStartRow) return;
 
   const pilotClientLower = PILOT_CONFIG.DEPARTMENT.toLowerCase();
-  const rollupData = dashSheet.getRange(18, 1, lastRow - 17, 4).getValues();
+  const rollupData = dashSheet.getRange(
+    rollupLayout.dataStartRow,
+    1,
+    lastRow - rollupLayout.dataStartRow + 1,
+    4
+  ).getValues();
 
   for (let i = rollupData.length - 1; i >= 0; i--) {
     const cid = String(rollupData[i][0] || '').trim();
@@ -1512,7 +1631,7 @@ function cleanupPilotEntriesFromDashboardRollup_(ss, pilotIdsMap) {
                     dept === pilotClientLower;
 
     if (isPilot) {
-      dashSheet.deleteRow(18 + i);
+      dashSheet.deleteRow(rollupLayout.dataStartRow + i);
     }
   }
 }
@@ -1583,8 +1702,8 @@ function resetCampaignConfigurationToStandby_(cfgSheet) {
 /**
  * OPTION A FULL WIPE CLEANUP:
  * Removes zero-trace of all Pilot test data (PILOT-CMP-001, PILOT-*, and Pilot Acme)
- * across all tabs including EmailEvents, preserves/restores active real campaigns,
- * and resets to Standby only if none exist.
+ * across all 15 tabs including EmailEvents & Email Deliverability, restores the exact
+ * pre-pilot active real campaign (or Standby with 13-row KPI / Row 17-18 Rollup if none exist).
  */
 function cleanupPilotDataFromRealSheets() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1596,9 +1715,12 @@ function cleanupPilotDataFromRealSheets() {
   // Step 2: Purge all pilot rows from operational, EmailEvents & log tabs and remove stale filters
   purgeExistingPilotRows(ss, pilotIdsMap);
 
-  // Step 3: Clean stored DocumentProperties cursors for all purged pilot campaigns
+  // Step 3: Clean stored DocumentProperties cursors for all purged pilot campaigns & read previous active campaign
+  let previousRealId = '';
   try {
     const docProps = PropertiesService.getDocumentProperties();
+    previousRealId = String(docProps.getProperty(PILOT_CONFIG.PREV_CAMPAIGN_PROP) || '').trim();
+    docProps.deleteProperty(PILOT_CONFIG.PREV_CAMPAIGN_PROP);
     Object.keys(pilotIdsMap).forEach(function(pid) {
       docProps.deleteProperty('PERSONA_MAPPER_CURSOR_' + pid);
     });
@@ -1638,20 +1760,31 @@ function cleanupPilotDataFromRealSheets() {
 
   // Step 8: Collect remaining real Campaign IDs from Campaigns tab
   const realCampaignIds = [];
+  let firstActiveRealId = '';
   const campSheet = ss.getSheetByName(PILOT_CONFIG.TABS.CAMPAIGNS);
   if (campSheet && campSheet.getLastRow() > 1) {
     const campRows = campSheet.getDataRange().getValues();
     for (let r = 1; r < campRows.length; r++) {
       const cid = String(campRows[r][0] || '').trim();
       const dept = String(campRows[r][2] || '').trim().toLowerCase();
+      const rowStatus = String(campRows[r][3] || '').trim().toLowerCase();
       if (cid && !pilotIdsMap[cid] && cid.toUpperCase().indexOf('PILOT-') !== 0 && dept !== PILOT_CONFIG.DEPARTMENT.toLowerCase()) {
         realCampaignIds.push(cid);
+        if (!firstActiveRealId && rowStatus === 'active') {
+          firstActiveRealId = cid;
+        }
       }
     }
   }
 
-  // Step 9: Restore active real campaign cleanly (or reset to Standby if 0 real campaigns exist)
+  // Step 9: Restore pre-pilot active real campaign cleanly (or reset to Standby if 0 real campaigns exist)
   const pilotLower = PILOT_CONFIG.DEPARTMENT.toLowerCase();
+  const prevPointsToValidReal = Boolean(
+    previousRealId &&
+    !pilotIdsMap[previousRealId] &&
+    previousRealId.toUpperCase().indexOf('PILOT-') !== 0 &&
+    realCampaignIds.indexOf(previousRealId) >= 0
+  );
   const cfgPointsToValidReal = Boolean(
     activeCfgId &&
     !pilotIdsMap[activeCfgId] &&
@@ -1660,9 +1793,11 @@ function cleanupPilotDataFromRealSheets() {
     realCampaignIds.indexOf(activeCfgId) >= 0
   );
 
-  const targetRealId = cfgPointsToValidReal
-    ? activeCfgId
-    : (realCampaignIds.length > 0 ? realCampaignIds[0] : '');
+  const targetRealId = prevPointsToValidReal
+    ? previousRealId
+    : (cfgPointsToValidReal
+      ? activeCfgId
+      : (firstActiveRealId || (realCampaignIds.length > 0 ? realCampaignIds[0] : '')));
 
   if (targetRealId) {
     if (typeof selectAndActivateCampaign === 'function') {
@@ -1673,6 +1808,15 @@ function cleanupPilotDataFromRealSheets() {
 
     const dashSheet = ss.getSheetByName(PILOT_CONFIG.TABS.DASHBOARD);
     if (dashSheet) {
+      const existingDashFilter = dashSheet.getFilter();
+      if (existingDashFilter) {
+        try { existingDashFilter.remove(); } catch (e) {}
+      }
+
+      if (dashSheet.getLastRow() >= 4 && typeof syncDashboardStandardLabels_ === 'function') {
+        syncDashboardStandardLabels_(dashSheet);
+      }
+
       const now = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
 
       dashSheet.getRange('A1').setValue('🎯 AI PROSPECTING STUDIO – MASTER DASHBOARD');
@@ -1701,19 +1845,30 @@ function cleanupPilotDataFromRealSheets() {
         ['Suppressed / Blocked Records', 0, 'Standby', now],
         ['Email Dispatch Channel', 'Workspace Gmail (Drafts Only)', 0, now],
         ['Primary AI Model Configured', 'Gemini gemini-3.8-flash + Search Grounding', 'Connected', now],
-        ['Email Verifier Configured', 'ZeroBounce', 'Standby', now]
+        ['Email Verifier Configured', 'ZeroBounce', 'Standby', now],
+        ['Search API Configured', 'None (AI Grounding Only)', 'Standby', now],
+        ['B2B Contact DB Configured', 'None', 'Optional', now]
       ];
-      if (!String(dashSheet.getRange('A14').getValue() || '').trim()) {
-        dashSheet.getRange('A13:D13').copyTo(
-          dashSheet.getRange('A14:D14'),
-          SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
-          false
-        );
+
+      for (let rowIdx = 14; rowIdx <= 16; rowIdx++) {
+        if (!String(dashSheet.getRange(rowIdx, 1).getValue() || '').trim()) {
+          dashSheet.getRange('A13:D13').copyTo(
+            dashSheet.getRange(rowIdx, 1, 1, 4),
+            SpreadsheetApp.CopyPasteType.PASTE_FORMAT,
+            false
+          );
+        }
       }
       dashSheet.getRange(4, 1, standbyData.length, 4).setValues(standbyData);
-      dashSheet.getRange('A15:D15').clearContent();
 
-      dashSheet.getRange('A16').setValue('Campaign Performance Rollup').setFontWeight('bold').setFontSize(12);
+      const rollupLayout = (typeof findDashboardRollupLayout_ === 'function')
+        ? findDashboardRollupLayout_(dashSheet)
+        : { titleRow: 17, headerRow: 18, dataStartRow: 19 };
+
+      dashSheet.getRange(rollupLayout.titleRow, 1)
+        .setValue('Campaign Performance Rollup')
+        .setFontWeight('bold')
+        .setFontSize(12);
       const rollupHeaders = [
         'Campaign ID',
         'Campaign Name',
@@ -1723,19 +1878,27 @@ function cleanupPilotDataFromRealSheets() {
         'Outreach Drafts Created',
         'Last Run'
       ];
-      dashSheet.getRange(17, 1, 1, 7)
+      dashSheet.getRange(rollupLayout.headerRow, 1, 1, 7)
         .setValues([rollupHeaders])
         .setFontWeight('bold')
         .setBackground('#dadce0')
         .setFontColor('#202124');
 
-      if (dashSheet.getLastRow() >= 18) {
-        dashSheet.getRange(18, 1, dashSheet.getLastRow() - 17, 7).clearContent();
+      if (dashSheet.getLastRow() >= rollupLayout.dataStartRow) {
+        dashSheet.getRange(
+          rollupLayout.dataStartRow,
+          1,
+          dashSheet.getLastRow() - rollupLayout.dataStartRow + 1,
+          7
+        ).clearContent();
       }
     }
 
     if (typeof setupAgentSettingsTabDropdowns === 'function') {
       setupAgentSettingsTabDropdowns(ss, 'Growth Target');
+    }
+    if (typeof refreshDeliverabilityFilterDropdowns_ === 'function') {
+      refreshDeliverabilityFilterDropdowns_(ss);
     }
   }
 
