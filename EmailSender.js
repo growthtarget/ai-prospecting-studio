@@ -16,8 +16,9 @@
  * 4. Runtime Suppression, Duplicate-Send & Daily Send-Limit Guardrails + Pacing.
  * 5. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
  *    sender identification and an opt-out instruction when not already present.
- * 6. Deliverability Event Capture: Captures Draft / Message IDs in Prospect Review Queue
- *    (AT:AV) and records inline "Sent" events to EmailEvents.
+ * 6. Deliverability & Execution Audit Capture: Captures Draft / Message IDs in
+ *    Prospect Review Queue (AT:AV), records inline "Sent" events to EmailEvents,
+ *    and logs batch summaries, daily-limit pauses & failures to "Execution Logs".
  * 7. Headless Safe: Gracefully executes in both UI dialog and silent background/sidebar modes.
  * ============================================================================
  */
@@ -35,6 +36,70 @@ function sendApprovedOutreachEmails() {
  */
 function createGmailDraftsForApprovedProspects() {
   processOutreachQueue_(true);
+}
+
+/**
+ * Safely writes an audit row to "Execution Logs" (delegating to appendExecutionLogRow_ when loaded,
+ * with a standalone filter-safe fallback).
+ */
+function logSenderExecutionEvent_(ss, campaignId, action, target, status, details) {
+  if (!ss) return;
+  if (typeof appendExecutionLogRow_ === 'function') {
+    appendExecutionLogRow_(ss, campaignId, action, target, status, details);
+    return;
+  }
+
+  try {
+    let logSheet = ss.getSheetByName('Execution Logs');
+    if (!logSheet) {
+      logSheet = ss.insertSheet('Execution Logs');
+    }
+    const headers = ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'];
+    if (logSheet.getLastRow() === 0 || logSheet.getLastColumn() < headers.length) {
+      logSheet.getRange(1, 1, 1, headers.length).setValues([headers])
+        .setFontWeight('bold')
+        .setFontColor('#174ea6')
+        .setBackground('#e8f0fe')
+        .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+      logSheet.setFrozenRows(1);
+    }
+
+    const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
+    logSheet.appendRow([
+      new Date(),
+      activeCamp,
+      String(action || 'OUTREACH_DISPATCH'),
+      String(target || ''),
+      String(status || 'INFO'),
+      String(details || '').slice(0, 500)
+    ]);
+
+    const existingFilter = logSheet.getFilter();
+    if (existingFilter) {
+      const fRange = existingFilter.getRange();
+      const lastRow = logSheet.getLastRow();
+      const lastCol = logSheet.getLastColumn();
+      if (fRange.getLastRow() < lastRow && lastRow > 1) {
+        existingFilter.remove();
+        const newFilter = logSheet.getRange(1, 1, lastRow, lastCol).createFilter();
+        const colVals = logSheet.getRange(2, 2, lastRow - 1, 1).getValues();
+        const hidden = [];
+        const seen = {};
+        for (let i = 0; i < colVals.length; i++) {
+          const val = String(colVals[i][0] || '').trim();
+          if (val && val !== activeCamp && !seen[val]) {
+            hidden.push(val);
+            seen[val] = true;
+          }
+        }
+        if (hidden.length > 0) {
+          newFilter.setColumnFilterCriteria(2, SpreadsheetApp.newFilterCriteria().setHiddenValues(hidden).build());
+        }
+      }
+    }
+  } catch (e) {
+    Logger.log('Sender Execution Logs notice: ' + e.message);
+  }
 }
 
 /**
@@ -365,7 +430,7 @@ function appendCaslOptOutFooter_(bodyText, config, spreadsheet) {
 /**
  * Core outreach processor.
  * Enforces Active Campaign scoping, runtime suppression checks, duplicate-send protection,
- * daily send limits, CASL/opt-out footer compliance, and pacing between dispatches.
+ * daily send limits, CASL/opt-out footer compliance, pacing, and Execution Logs auditing.
  *
  * @param {boolean} forceDrafts When true, routes all approved prospects to Drafts Only mode
  */
@@ -529,6 +594,21 @@ function processOutreachQueue_(forceDrafts) {
   }
 
   if (queueToProcess.length === 0) {
+    if (blockedSuppressedCount > 0 || duplicateBlockedCount > 0) {
+      const blockedClient = (typeof resolveCampaignClientName_ === 'function')
+        ? resolveCampaignClientName_(activeCampaignId, '', spreadsheet)
+        : 'Growth Target';
+      logSenderExecutionEvent_(
+        spreadsheet,
+        activeCampaignId || 'CMP-DEFAULT',
+        'OUTREACH_SUPPRESSION_BLOCKED',
+        forceDrafts ? 'Drafts Only' : 'Outreach Dispatch',
+        'WARN',
+        '[' + blockedClient + '] 0 dispatched — Blocked by Suppression/Invalid: ' + blockedSuppressedCount +
+          ', Blocked Duplicates: ' + duplicateBlockedCount
+      );
+    }
+
     let msg = 'No approved prospects are pending outreach for active campaign "' + (activeCampaignId || 'Active') + '".\n\n';
     if (otherCampaignReadyCount > 0) {
       msg += '• Note: ' + otherCampaignReadyCount + ' approved prospect(s) exist in other campaigns and were safely excluded. Switch campaigns in the Control Panel to process them.\n';
@@ -621,6 +701,7 @@ function processOutreachQueue_(forceDrafts) {
   let pausedByLimitCount = 0;
   let liveSendsInBatch = 0;
   let draftsInBatch = 0;
+  const dailyLimitLoggedClients = {};
   const nowStr = new Date().toLocaleString();
   const msTokenCache = {};
 
@@ -658,6 +739,17 @@ function processOutreachQueue_(forceDrafts) {
         if (sendErrorCol >= 0) {
           sheet.getRange(item.rowIndex, sendErrorCol + 1).setValue(
             'Paused: Daily Send Limit (' + dailyLimit + '/day) reached for ' + clientName
+          );
+        }
+        if (!dailyLimitLoggedClients[clientName]) {
+          dailyLimitLoggedClients[clientName] = true;
+          logSenderExecutionEvent_(
+            spreadsheet,
+            cId,
+            'DAILY_SEND_LIMIT_PAUSED',
+            rawProvider,
+            'WARN',
+            '[' + clientName + '] Daily Send Limit (' + dailyLimit + '/day) reached — remaining approved row(s) stay Queued for tomorrow.'
           );
         }
         return;
@@ -747,11 +839,51 @@ function processOutreachQueue_(forceDrafts) {
       successCount++;
     } catch (err) {
       failCount++;
-      Logger.log('Dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + err.message);
-      if (sendErrorCol >= 0) sheet.getRange(item.rowIndex, sendErrorCol + 1).setValue(err.message);
+      const errMsg = String(err && err.message ? err.message : err);
+      Logger.log('Dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
+      if (sendErrorCol >= 0) sheet.getRange(item.rowIndex, sendErrorCol + 1).setValue(errMsg);
       if (sendStatusCol >= 0) sheet.getRange(item.rowIndex, sendStatusCol + 1).setValue('Draft Failed');
+
+      const errLow = errMsg.toLowerCase();
+      const isMissingOrAuth = (
+        errLow.indexOf('missing') >= 0 ||
+        errLow.indexOf('not found in project settings') >= 0 ||
+        errLow.indexOf('requires a valid') >= 0 ||
+        errLow.indexOf('oauth authentication failed') >= 0
+      );
+      logSenderExecutionEvent_(
+        spreadsheet,
+        cId,
+        isMissingOrAuth ? 'SERVICE_BYPASSED' : 'DISPATCH_FAILED',
+        rawProvider,
+        'ERROR',
+        '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg.slice(0, 360)
+      );
     }
   });
+
+  // Record a clean summary entry in Execution Logs for Drafts Only or Direct Send runs
+  const summaryAction = forceDrafts
+    ? 'OUTREACH_DRAFTS_CREATED'
+    : (isLiveSendRun ? 'OUTREACH_EMAILS_SENT' : 'OUTREACH_DRAFTS_CREATED');
+  const summaryStatus = (failCount > 0 && successCount === 0)
+    ? 'ERROR'
+    : ((failCount > 0 || pausedByLimitCount > 0 || blockedSuppressedCount > 0 || duplicateBlockedCount > 0) ? 'WARN' : 'SUCCESS');
+  const summaryDetails = '[' + primaryClient + '] Processed: ' + successCount +
+    ', Failed: ' + failCount +
+    (pausedByLimitCount > 0 ? (', Paused(Limit): ' + pausedByLimitCount) : '') +
+    (blockedSuppressedCount > 0 ? (', Blocked(Suppressed): ' + blockedSuppressedCount) : '') +
+    (duplicateBlockedCount > 0 ? (', Blocked(Duplicates): ' + duplicateBlockedCount) : '') +
+    (otherCampaignReadyCount > 0 ? (', Excluded(Other Campaigns): ' + otherCampaignReadyCount) : '');
+
+  logSenderExecutionEvent_(
+    spreadsheet,
+    activeCampaignId || primaryCamp,
+    summaryAction,
+    effectiveMode,
+    summaryStatus,
+    summaryDetails
+  );
 
   SpreadsheetApp.flush();
 

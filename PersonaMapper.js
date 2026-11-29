@@ -11,7 +11,8 @@ const PERSONA_MAPPER_HEADERS_ = {
   companies: ['Campaign ID','Campaign Name','Company ID','Company Name','Country','Industry','Company Size','ESG Frameworks','Reporting Obligations','ESG Reporting Maturity','Supply Chain Profile','Scope 3 Exposure','Sustainability Data Needs','Digital Transformation Signals','ESG Governance','Business Triggers','eValuater Solution Fit','Company Opportunity Score','Company Opportunity','Evidence URLs','Evidence Checked Date','Verification Status','Human Review Status','Last Enriched At','Company Score Rationale'],
   personas: ['Campaign ID','Campaign Name','Company ID','Company Name','Industry','Persona ID','Name','Title','Persona Type','LinkedIn URL','Signal','Signal Date','Evidence URL','Buying Signal','Verification Status','Confidence','Persona Fit Score','Personalized Hook','Review Status','Last Verified At','Business Email','Email Domain','Email Source URL','Email Discovery Method','Email Verification Status','Email Verification Date','Email Verification Provider','Email Identity Confidence','Email Verification Notes'],
   settings: ['Campaign ID','Campaign Name','Persona Mapper Enabled','AI Provider','AI Model','Persona Titles','Search Keywords','Campaign Focus','Evidence Period Months','Research Depth','Include ESG Reporting Obligations','Include ESG Reporting Maturity','Include Supply Chain Complexity','Include Scope 3 Exposure','Include Sustainability Data Challenges','Include Digital Transformation','Include ESG Governance','Include Business Triggers','Include eValuater Solution Fit','Weight ESG Reporting Relevance','Weight Supply Chain Complexity','Weight Sustainability Data Needs','Weight Digital Transformation Relevance','Weight Business Triggers','Weight eValuater Solution Fit','Minimum Company Opportunity Score','Minimum Persona Confidence','Minimum Email Priority Score','Human Approval Required','Auto Send Enabled','Email Priority Weight Company Score','Email Priority Weight Persona Fit','Email Priority Weight Buying Signal','Notes','Max Companies Per Run','Email Verification Provider','Email Verification Endpoint','Email Sender Provider','Email Sender Endpoint'],
-  queue: ['Campaign ID','Campaign Name','Company ID','Company Name','Persona ID','Name','Title','Business Email','Company Opportunity Score','Persona Fit Score','Buying Signal','Priority Score','Priority Tier','Priority Score Rationale','Draft Subject','Draft Email','Evidence URLs','Review Status','Reviewer','Reviewer Notes','Reviewed At','Human Approval Status','Approved By','Approved At','Send Status','Sent At','Send Error','Country','Industry','Company Opportunity','Persona Type','LinkedIn URL','Email Domain','Email Source URL','Email Discovery Method','Email Verification Status','Email Verification Date','Email Verification Provider','Email Identity Confidence','Email Verification Notes','Queue Status','Compliance Status','Suppression Check','Date Added','Personalized Hook']
+  queue: ['Campaign ID','Campaign Name','Company ID','Company Name','Persona ID','Name','Title','Business Email','Company Opportunity Score','Persona Fit Score','Buying Signal','Priority Score','Priority Tier','Priority Score Rationale','Draft Subject','Draft Email','Evidence URLs','Review Status','Reviewer','Reviewer Notes','Reviewed At','Human Approval Status','Approved By','Approved At','Send Status','Sent At','Send Error','Country','Industry','Company Opportunity','Persona Type','LinkedIn URL','Email Domain','Email Source URL','Email Discovery Method','Email Verification Status','Email Verification Date','Email Verification Provider','Email Identity Confidence','Email Verification Notes','Queue Status','Compliance Status','Suppression Check','Date Added','Personalized Hook'],
+  logs: ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details']
 };
 
 const PERSONA_MAPPER_SHEETS_ = {
@@ -19,7 +20,8 @@ const PERSONA_MAPPER_SHEETS_ = {
   personas: 'Persona Leads',
   settings: 'Persona Mapper Settings',
   queue: 'Prospect Review Queue',
-  evidence: 'Research Evidence'
+  evidence: 'Research Evidence',
+  logs: 'Execution Logs'
 };
 
 /**
@@ -72,13 +74,72 @@ function validatePersonaPreRunGuardrails_(spreadsheet, campaignId, settings, opt
 function isCreditExhaustedResponse_(httpCode, responseText, parsedErrorText) {
   if (httpCode === 402) return true;
   const msg = (String(responseText || '') + ' ' + String(parsedErrorText || '')).toLowerCase();
-  return /(out of credits|no credits|insufficient credits|credit limit|credits exhausted|quota exceeded|out of searches|plan limit|monthly limit|exceeded your|balance is 0|not enough credits|payment required|insufficient balance|upgrade your plan)/i.test(msg);
+  return /(out of credits|no credits|0 credits|credits remaining[:\s]*0|no remaining credits|insufficient credits|credit limit|credits exhausted|quota exceeded|out of searches|plan limit|monthly limit|monthly quota|daily limit|limit reached|exceeded your|balance is 0|not enough credits|payment required|insufficient balance|upgrade your plan)/i.test(msg);
 }
 
-function handleServiceBypassWarning_(runtimeState, serviceLabel, clientName, campaignId, reasonDetail, isExhaustedCredits) {
+/**
+ * Ensures "Execution Logs" exists with canonical headers and safely appends an audit row
+ * while keeping any active Campaign ID filter covering the new row.
+ */
+function appendExecutionLogRow_(ss, campaignId, action, target, status, details) {
+  if (!ss) return;
+  try {
+    let logSheet = ss.getSheetByName(PERSONA_MAPPER_SHEETS_.logs);
+    if (!logSheet) {
+      logSheet = ss.insertSheet(PERSONA_MAPPER_SHEETS_.logs);
+    }
+    if (logSheet.getLastRow() === 0 || logSheet.getLastColumn() < PERSONA_MAPPER_HEADERS_.logs.length) {
+      logSheet.getRange(1, 1, 1, PERSONA_MAPPER_HEADERS_.logs.length).setValues([PERSONA_MAPPER_HEADERS_.logs])
+        .setFontWeight('bold')
+        .setFontColor('#174ea6')
+        .setBackground('#e8f0fe')
+        .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+      logSheet.setFrozenRows(1);
+    }
+
+    const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
+    logSheet.appendRow([
+      new Date(),
+      activeCamp,
+      String(action || 'SERVICE_BYPASSED'),
+      String(target || ''),
+      String(status || 'WARN'),
+      String(details || '').slice(0, 500)
+    ]);
+
+    const existingFilter = logSheet.getFilter();
+    if (existingFilter) {
+      const fRange = existingFilter.getRange();
+      const lastRow = logSheet.getLastRow();
+      const lastCol = logSheet.getLastColumn();
+      if (fRange.getLastRow() < lastRow && lastRow > 1) {
+        existingFilter.remove();
+        const newFilter = logSheet.getRange(1, 1, lastRow, lastCol).createFilter();
+        const colVals = logSheet.getRange(2, 2, lastRow - 1, 1).getValues();
+        const hidden = [];
+        const seen = {};
+        for (let i = 0; i < colVals.length; i++) {
+          const val = String(colVals[i][0] || '').trim();
+          if (val && val !== activeCamp && !seen[val]) {
+            hidden.push(val);
+            seen[val] = true;
+          }
+        }
+        if (hidden.length > 0) {
+          newFilter.setColumnFilterCriteria(2, SpreadsheetApp.newFilterCriteria().setHiddenValues(hidden).build());
+        }
+      }
+    }
+  } catch (e) {
+    Logger.log('Execution Logs write notice: ' + e.message);
+  }
+}
+
+function handleServiceBypassWarning_(runtimeState, serviceLabel, clientName, campaignId, reasonDetail, isExhaustedCredits, customAction) {
   if (!runtimeState) return;
   if (!runtimeState.warnedServices) runtimeState.warnedServices = {};
-  const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + (isExhaustedCredits ? 'exhausted' : 'missing');
+  const actionType = customAction || (isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED');
+  const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + actionType;
   if (runtimeState.warnedServices[dedupKey]) return;
   runtimeState.warnedServices[dedupKey] = true;
 
@@ -86,6 +147,8 @@ function handleServiceBypassWarning_(runtimeState, serviceLabel, clientName, cam
   if (isExhaustedCredits && typeof notifyServiceCreditsExhausted_ === 'function') {
     const res = notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail);
     warningText = (res && res.warning) ? res.warning : ('⚠️ ' + serviceLabel + ' out of credits — bypassed cleanly.');
+  } else if (actionType === 'LOW_CREDITS_WARNING') {
+    warningText = '⚠️ LOW CREDITS [' + clientName + ' / ' + serviceLabel + ']: ' + reasonDetail;
   } else {
     warningText = (isExhaustedCredits ? '⚠️ OUT OF CREDITS [' : '⚠️ ') + serviceLabel +
       (isExhaustedCredits ? (' / ' + clientName + ']: ') : (' bypassed for "' + clientName + '": ')) + reasonDetail;
@@ -93,20 +156,95 @@ function handleServiceBypassWarning_(runtimeState, serviceLabel, clientName, cam
 
   if (Array.isArray(runtimeState.warnings)) runtimeState.warnings.push(warningText);
 
-  try {
-    const ss = runtimeState.spreadsheet;
-    const logSheet = ss ? ss.getSheetByName('Execution Logs') : null;
-    if (logSheet) {
-      logSheet.appendRow([
-        new Date(),
-        campaignId || 'CMP-DEFAULT',
-        isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED',
-        serviceLabel,
-        'WARN',
-        '[' + clientName + '] ' + reasonDetail
-      ]);
+  appendExecutionLogRow_(
+    runtimeState.spreadsheet,
+    campaignId || 'CMP-DEFAULT',
+    actionType,
+    serviceLabel,
+    'WARN',
+    '[' + clientName + '] ' + reasonDetail
+  );
+}
+
+/**
+ * Runs $0.00 read-only credit balance checks for SearchAPI.io, SerpApi, Hunter.io,
+ * ZeroBounce, MillionVerifier, and NeverBounce before spending batch tokens,
+ * logging OUT_OF_CREDITS_BYPASS, SERVICE_BYPASSED, or LOW_CREDITS_WARNING to Execution Logs.
+ */
+function runPreRunServiceCreditChecks_(spreadsheet, settings, runtimeState, b2bPlan, activeId, clientName) {
+  // 1. Search API ($0.00 balance check when supported)
+  const searchProv = String((settings && settings['Search Provider']) || 'None (AI Grounding Only)').trim();
+  if (!runtimeState.searchExhausted && searchProv && searchProv.toLowerCase().indexOf('none') < 0 && searchProv.toLowerCase().indexOf('ai grounding') < 0) {
+    const sKeyRes = resolveSearchProviderSecret_(spreadsheet, settings, searchProv);
+    if (sKeyRes.key && typeof fetchSearchCreditBalance_ === 'function') {
+      try {
+        const sBal = fetchSearchCreditBalance_(searchProv, sKeyRes.key);
+        if (sBal && sBal.supported) {
+          if (!sBal.ok) {
+            runtimeState.searchExhausted = true;
+            handleServiceBypassWarning_(runtimeState, searchProv, clientName, activeId, 'Auth/account check failed (' + sBal.error + ') — bypassed to fallback.', false);
+          } else if (sBal.credits !== null && sBal.credits <= 0 && !sBal.autoRenew) {
+            runtimeState.searchExhausted = true;
+            handleServiceBypassWarning_(runtimeState, searchProv, clientName, activeId, '0 search credits remaining ($0.00 pre-check) — bypassed to fallback.', true);
+          }
+        }
+      } catch (e) {}
     }
-  } catch (e) {}
+  }
+
+  // 2. B2B Database ($0.00 balance/auth check when supported)
+  if (b2bPlan && Array.isArray(b2bPlan.providers) && typeof fetchB2bCreditBalance_ === 'function') {
+    b2bPlan.providers.forEach(function(prov) {
+      if (!prov || !prov.key || runtimeState.b2bExhausted[prov.name]) return;
+      try {
+        const bBal = fetchB2bCreditBalance_(prov.name, prov.key);
+        if (bBal && bBal.supported) {
+          if (!bBal.ok) {
+            runtimeState.b2bExhausted[prov.name] = true;
+            handleServiceBypassWarning_(runtimeState, prov.name, clientName, activeId, 'Auth/account check failed (' + bBal.error + ') — bypassed.', false);
+          } else if (bBal.credits !== null && bBal.credits <= 0) {
+            runtimeState.b2bExhausted[prov.name] = true;
+            handleServiceBypassWarning_(runtimeState, prov.name, clientName, activeId, '0 credits remaining ($0.00 pre-check) — bypassed.', true);
+          }
+        }
+      } catch (e) {}
+    });
+  }
+
+  // 3. Email Verifier ($0.00 balance check when supported)
+  const verifierProv = String((settings && settings['Email Verification Provider']) || 'ZeroBounce').trim();
+  if (!runtimeState.verifierExhausted && verifierProv && verifierProv.toLowerCase() !== 'none') {
+    const vKey = resolveVerifierApiKey_(spreadsheet, settings, { throwOnMissing: false });
+    if (vKey && typeof fetchVerifierCreditBalance_ === 'function') {
+      try {
+        const vBal = fetchVerifierCreditBalance_(verifierProv, vKey);
+        if (vBal && vBal.supported) {
+          if (!vBal.ok) {
+            runtimeState.verifierExhausted = true;
+            handleServiceBypassWarning_(runtimeState, verifierProv, clientName, activeId, 'Auth/account check failed (' + vBal.error + ') — bypassed.', false);
+          } else if (!vBal.unlimited && vBal.credits !== null) {
+            if (vBal.credits <= 0) {
+              runtimeState.verifierExhausted = true;
+              handleServiceBypassWarning_(runtimeState, verifierProv, clientName, activeId, '0 verification credits remaining ($0.00 pre-check) — bypassed.', true);
+            } else if (typeof getClientMinVerifierCredits_ === 'function') {
+              const minInfo = getClientMinVerifierCredits_(spreadsheet, clientName, activeId);
+              if (minInfo && vBal.credits < minInfo.minCredits) {
+                handleServiceBypassWarning_(
+                  runtimeState,
+                  verifierProv,
+                  clientName,
+                  activeId,
+                  vBal.credits + ' credit(s) remaining (below alert threshold of ' + minInfo.minCredits + ').',
+                  false,
+                  'LOW_CREDITS_WARNING'
+                );
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    }
+  }
 }
 
 /**
@@ -222,6 +360,9 @@ function verifySelectedProspectEmails() {
       validatePersonaPreRunGuardrails_(ss, cid, st, { requireAi: false, strictVerifier: true });
     });
   } catch (preErr) {
+    const preCid = uniqueCampaignIds[0] || fallbackActiveCid || 'DEFAULT';
+    const preClient = (settingsCache[preCid] && settingsCache[preCid]['Department']) || 'Growth Target';
+    appendExecutionLogRow_(ss, preCid, 'SERVICE_BYPASSED', 'Email Verifier', 'WARN', '[' + preClient + '] ' + preErr.message);
     if (ui) ui.alert('Verification Pre-Check Blocked', preErr.message, ui.ButtonSet.OK);
     else Logger.log('Verification Pre-Check Blocked: ' + preErr.message);
     return;
@@ -304,7 +445,7 @@ function verifySelectedProspectEmails() {
       normStatus = normalizeEmailVerificationStatus_(verif.configured ? verif.status : 'unverified');
       notesText = verif.notes || '';
       const nLow = notesText.toLowerCase();
-      if ((!verif.configured || nLow.indexOf('verification request error') >= 0 || nLow.indexOf(' status ') >= 0 || nLow.indexOf(' http ') >= 0 || verif.outOfCredits) && normStatus === 'unverified') {
+      if ((!verif.configured || nLow.indexOf('verification request error') >= 0 || nLow.indexOf('bypassed') >= 0 || nLow.indexOf(' status ') >= 0 || nLow.indexOf(' http ') >= 0 || verif.outOfCredits) && normStatus === 'unverified') {
         isApiError = true;
       }
     }
@@ -635,6 +776,10 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   }
 
   const b2bPlan = resolveActiveB2bProvidersPlan_(spreadsheet, settings, runtimeState, activeId, clientName);
+
+  // Run $0.00 pre-run balance checks to detect exhausted/low credits BEFORE spending tokens
+  runPreRunServiceCreditChecks_(spreadsheet, settings, runtimeState, b2bPlan, activeId, clientName);
+
   const suppressionRules = loadSuppressionRulesFromSettings_(spreadsheet);
   const existingPersonaTracker = getExistingCampaignPersonas_(spreadsheet, activeId);
   const mappedTracker = getMappedCompanyTracker_(spreadsheet, activeId);
@@ -689,6 +834,22 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
       json: true,
       operation: 'PersonaMapping'
     });
+
+    if (providerChoice === 'GEMINI' && aiResponse && aiResponse.usedSearchGrounding === false) {
+      const groundingEnabled = (typeof isGeminiSearchGroundingEnabled_ === 'function')
+        ? isGeminiSearchGroundingEnabled_({ campaignId: activeId, clientName: clientName })
+        : true;
+      if (groundingEnabled) {
+        handleServiceBypassWarning_(
+          runtimeState,
+          'Gemini Search Grounding',
+          clientName,
+          activeId,
+          'Google Search Grounding unavailable or quota/429 exhausted — bypassed to Standard JSON.',
+          false
+        );
+      }
+    }
 
     const result = aiResponse.json || {};
     const citations = aiResponse.citations || [];
@@ -1129,6 +1290,7 @@ function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, qu
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: 500, inputUnits: 0, outputUnits: 0, status: 'ERROR', details: 'Network error: ' + netErr.toString().slice(0, 160), modelName: serviceLogName });
     }
+    handleServiceBypassWarning_(runtimeState, serviceLogName, clientName, campaignId, (operationLabel || 'GoogleSearch') + ' bypassed (Network error: ' + netErr.toString().slice(0, 120) + ')', false);
     return [];
   }
 
@@ -1136,14 +1298,23 @@ function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, qu
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
 
   if (code < 200 || code >= 300 || parsed.error) {
-    const errText = parsed.error ? String(parsed.error) : text.slice(0, 180);
+    const errText = parsed.error ? String(parsed.error) : (parsed.message ? String(parsed.message) : text.slice(0, 180));
     const exhausted = isCreditExhaustedResponse_(code, text, errText);
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: code, inputUnits: 0, outputUnits: 0, status: exhausted ? 'OUT_OF_CREDITS' : 'ERROR', details: 'Query: ' + queryText.slice(0, 100) + ' | HTTP ' + code + ': ' + errText.slice(0, 130), modelName: serviceLogName });
     }
-    if (exhausted && runtimeState) {
-      runtimeState.searchExhausted = true;
-      handleServiceBypassWarning_(runtimeState, serviceLogName, clientName, campaignId, 'HTTP ' + code + ': ' + errText.slice(0, 140), true);
+    if (runtimeState) {
+      if (exhausted || code === 401 || code === 403) {
+        runtimeState.searchExhausted = true;
+      }
+      handleServiceBypassWarning_(
+        runtimeState,
+        serviceLogName,
+        clientName,
+        campaignId,
+        (operationLabel || 'GoogleSearch') + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')',
+        exhausted
+      );
     }
     return [];
   }
@@ -1341,9 +1512,18 @@ function handleB2bHttpFailure_(providerName, op, code, text, errRaw, targetLabel
   const errText = String(errRaw || text || '').slice(0, 180);
   const exhausted = isCreditExhaustedResponse_(code, text, errText);
   logB2bUsage_(campaignId, clientName, providerName, op, code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'Target: ' + targetLabel + ' | HTTP ' + code + ': ' + errText.slice(0, 130));
-  if (exhausted && runtimeState) {
-    runtimeState.b2bExhausted[providerName] = true;
-    handleServiceBypassWarning_(runtimeState, providerName, clientName, campaignId, 'HTTP ' + code + ': ' + errText.slice(0, 140), true);
+  if (runtimeState) {
+    if (exhausted || code === 401 || code === 403) {
+      runtimeState.b2bExhausted[providerName] = true;
+    }
+    handleServiceBypassWarning_(
+      runtimeState,
+      providerName,
+      clientName,
+      campaignId,
+      op + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 140) + ')',
+      exhausted
+    );
   }
 }
 
@@ -1375,7 +1555,10 @@ function callApolloPeopleSearch_(apiKey, companyDomain, targetTitlesStr, campaig
   try {
     res = UrlFetchApp.fetch(searchUrl, { method: 'post', contentType: 'application/json', headers: { 'x-api-key': apiKey, Accept: 'application/json' }, payload: JSON.stringify(payload), muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
-  } catch (e) { return []; }
+  } catch (e) {
+    handleServiceBypassWarning_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloPeopleSearch network error: ' + e.message, false);
+    return [];
+  }
 
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
@@ -1408,7 +1591,10 @@ function callApolloPeopleMatch_(apiKey, params, companyDomain, companyName, camp
   try {
     res = UrlFetchApp.fetch(matchUrl, { method: 'post', contentType: 'application/json', headers: { 'x-api-key': apiKey, Accept: 'application/json' }, payload: JSON.stringify(body), muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
-  } catch (e) { return null; }
+  } catch (e) {
+    handleServiceBypassWarning_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloPeopleMatch network error: ' + e.message, false);
+    return null;
+  }
 
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
@@ -1456,7 +1642,10 @@ function callHunterEmailFinder_(apiKey, params, companyDomain, companyName, camp
   try {
     res = UrlFetchApp.fetch(baseUrl + '?' + queryParts.join('&'), { method: 'get', headers: { 'X-API-KEY': apiKey, Accept: 'application/json' }, muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
-  } catch (e) { return null; }
+  } catch (e) {
+    handleServiceBypassWarning_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterEmailFinder network error: ' + e.message, false);
+    return null;
+  }
 
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
@@ -1503,7 +1692,10 @@ function callHunterDomainSearch_(apiKey, companyDomain, companyName, campaignId,
   try {
     res = UrlFetchApp.fetch(baseUrl + '?domain=' + encodeURIComponent(companyDomain) + '&limit=5&type=personal', { method: 'get', headers: { 'X-API-KEY': apiKey, Accept: 'application/json' }, muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
-  } catch (e) { return null; }
+  } catch (e) {
+    handleServiceBypassWarning_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDomainSearch network error: ' + e.message, false);
+    return null;
+  }
 
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
@@ -1553,7 +1745,10 @@ function callPdlPersonEnrich_(apiKey, params, companyDomain, companyName, campai
   try {
     res = UrlFetchApp.fetch(enrichUrl, { method: 'post', contentType: 'application/json', headers: { 'X-Api-Key': apiKey, Accept: 'application/json' }, payload: JSON.stringify(body), muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
-  } catch (e) { return null; }
+  } catch (e) {
+    handleServiceBypassWarning_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlPersonEnrich network error: ' + e.message, false);
+    return null;
+  }
 
   if (code === 404) {
     logB2bUsage_(campaignId, clientName, 'People Data Labs', 'PdlPersonEnrich', 404, 0, 0, 'MISS', 'No PDL match (0 credits)');
@@ -1605,7 +1800,10 @@ function callCustomB2bEnrich_(apiKey, endpointUrl, params, companyDomain, compan
       muteHttpExceptions: true
     });
     code = res.getResponseCode(); text = res.getContentText() || '';
-  } catch (e) { return null; }
+  } catch (e) {
+    handleServiceBypassWarning_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bEnrich network error: ' + e.message, false);
+    return null;
+  }
 
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
@@ -2554,17 +2752,20 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
   if (provider === 'None') {
     return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Email verification set to None.' };
   }
+  const campaignId = settings['Campaign ID'] || 'CMP-DEFAULT';
+  const clientName = settings['Department'] || 'Growth Target';
+
   if (runtimeState && runtimeState.verifierExhausted) {
-    return { configured: false, outOfCredits: true, status: 'unverified', subStatus: '', provider: provider, notes: provider + ' bypassed (out of credits).' };
+    return { configured: false, outOfCredits: true, status: 'unverified', subStatus: '', provider: provider, notes: provider + ' bypassed (out of credits or unavailable).' };
   }
 
   const apiKey = resolveVerifierApiKey_(spreadsheet, settings, { throwOnMissing: false });
   if (!apiKey) {
+    handleServiceBypassWarning_(runtimeState, provider, clientName, campaignId, 'No verifier API key configured — held as unverified.', false);
+    if (runtimeState) runtimeState.verifierExhausted = true;
     return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Verifier key not set; held as unverified.' };
   }
 
-  const campaignId = settings['Campaign ID'] || 'CMP-DEFAULT';
-  const clientName = settings['Department'] || 'Growth Target';
   if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
 
   function logVerif(svcName, code, statusStr, detailsText) {
@@ -2589,11 +2790,14 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
       svcLabel = 'Custom HTTPS';
       const customEp = String(settings['Email Verification Endpoint'] || '').trim();
       if (!customEp || !/^https:\/\//i.test(customEp)) {
+        handleServiceBypassWarning_(runtimeState, svcLabel, clientName, campaignId, 'Custom HTTPS endpoint missing or invalid — held as unverified.', false);
+        if (runtimeState) runtimeState.verifierExhausted = true;
         return { configured: false, status: 'unverified', subStatus: '', provider: 'Custom HTTPS', notes: 'Custom HTTPS endpoint missing; queued unverified.' };
       }
       url = customEp + (customEp.indexOf('?') >= 0 ? '&' : '?') + 'email=' + encodeURIComponent(email);
       reqOpts = { method: 'get', headers: { Authorization: 'Bearer ' + apiKey }, muteHttpExceptions: true };
     } else {
+      handleServiceBypassWarning_(runtimeState, provider, clientName, campaignId, 'Verifier not mapped — held as unverified.', false);
       return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Verifier not mapped; queued unverified.' };
     }
 
@@ -2603,15 +2807,32 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
     let body = {};
     try { body = JSON.parse(text || '{}'); } catch (e) {}
 
-    const errMsg = body.error || body.message || (svcLabel === 'NeverBounce' && body.status && body.status !== 'success' ? body.status : '');
-    if (code >= 300 || body.error || (svcLabel === 'NeverBounce' && String(body.status || '').toLowerCase() !== 'success')) {
+    const errMsg = body.error || body.message ||
+      (svcLabel === 'NeverBounce' && body.status && body.status !== 'success' ? body.status : '') ||
+      (svcLabel === 'MillionVerifier' && String(body.result || '').toLowerCase() === 'error' ? (body.errorcode || 'MillionVerifier error') : '');
+
+    const isErr = code >= 300 ||
+      Boolean(body.error) ||
+      (svcLabel === 'NeverBounce' && String(body.status || '').toLowerCase() !== 'success') ||
+      (svcLabel === 'MillionVerifier' && String(body.result || '').toLowerCase() === 'error');
+
+    if (isErr) {
       const exhausted = isCreditExhaustedResponse_(code, text, errMsg);
       logVerif(svcLabel, code, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', String(errMsg || text).slice(0, 180));
-      if (exhausted && runtimeState) {
-        runtimeState.verifierExhausted = true;
-        handleServiceBypassWarning_(runtimeState, svcLabel, clientName, campaignId, 'HTTP ' + code + ': ' + String(errMsg || text).slice(0, 130), true);
+      if (runtimeState) {
+        if (exhausted || code === 401 || code === 403) {
+          runtimeState.verifierExhausted = true;
+        }
+        handleServiceBypassWarning_(
+          runtimeState,
+          svcLabel,
+          clientName,
+          campaignId,
+          'HTTP ' + code + ': ' + String(errMsg || text).slice(0, 130),
+          exhausted
+        );
       }
-      return { configured: !exhausted, outOfCredits: exhausted, status: 'unverified', subStatus: '', provider: svcLabel, notes: exhausted ? (svcLabel + ' out of credits — bypassed.') : (svcLabel + ' status ' + code) };
+      return { configured: !exhausted, outOfCredits: exhausted, status: 'unverified', subStatus: '', provider: svcLabel, notes: exhausted ? (svcLabel + ' out of credits — bypassed.') : (svcLabel + ' bypassed (HTTP ' + code + ')') };
     }
 
     const rawSt = String(body.status || body.result || 'unverified').toLowerCase();
@@ -2625,6 +2846,7 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
   } catch (err) {
     if (String(err && err.message ? err.message : err).indexOf('RUNAWAY LOOP ABORTED') >= 0) throw err;
     logVerif(provider, 500, 'ERROR', err.toString().slice(0, 180));
+    handleServiceBypassWarning_(runtimeState, provider, clientName, campaignId, 'Verification request error: ' + err.message, false);
     return { configured: true, status: 'unverified', subStatus: '', provider: provider, notes: 'Verification request error: ' + err.message };
   }
 }
@@ -2742,7 +2964,8 @@ function ensurePersonaMapperSheets_(spreadsheet) {
     [PERSONA_MAPPER_SHEETS_.companies, PERSONA_MAPPER_HEADERS_.companies],
     [PERSONA_MAPPER_SHEETS_.personas, PERSONA_MAPPER_HEADERS_.personas],
     [PERSONA_MAPPER_SHEETS_.settings, PERSONA_MAPPER_HEADERS_.settings],
-    [PERSONA_MAPPER_SHEETS_.queue, PERSONA_MAPPER_HEADERS_.queue]
+    [PERSONA_MAPPER_SHEETS_.queue, PERSONA_MAPPER_HEADERS_.queue],
+    [PERSONA_MAPPER_SHEETS_.logs, PERSONA_MAPPER_HEADERS_.logs]
   ].forEach(function(d) {
     let sh = spreadsheet.getSheetByName(d[0]);
     if (!sh) sh = spreadsheet.insertSheet(d[0]);

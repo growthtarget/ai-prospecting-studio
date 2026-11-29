@@ -18,9 +18,128 @@
  *    normalizing parentheticals, legal/regional suffixes, slash aliases, and parent/subsidiary
  *    brand+domain variants (e.g., "Enbridge Gas Inc." vs "Enbridge Gas Inc. (Affiliated...)").
  * 6. Grounding Evidence Logging: Stores audit citation URLs in "Research Evidence" (9 canonical columns).
- * 7. API Usage Tracking: Passes campaign ID, client context, and operation to ApiTracker.
+ * 7. Execution & API Usage Tracking: Logs grounding/service bypasses, budget/key blocks,
+ *    and discovery errors to "Execution Logs", and passes usage context to ApiTracker.
  * ============================================================================
  */
+
+/**
+ * Safely writes an event row to "Execution Logs" (delegating to appendExecutionLogRow_ when loaded,
+ * with a standalone filter-safe fallback).
+ */
+function logDiscoveryExecutionEvent_(ss, campaignId, action, target, status, details) {
+  if (!ss) return;
+  if (typeof appendExecutionLogRow_ === 'function') {
+    appendExecutionLogRow_(ss, campaignId, action, target, status, details);
+    return;
+  }
+
+  try {
+    let logSheet = ss.getSheetByName('Execution Logs');
+    if (!logSheet) {
+      logSheet = ss.insertSheet('Execution Logs');
+    }
+    const headers = ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'];
+    if (logSheet.getLastRow() === 0 || logSheet.getLastColumn() < headers.length) {
+      logSheet.getRange(1, 1, 1, headers.length).setValues([headers])
+        .setFontWeight('bold')
+        .setFontColor('#174ea6')
+        .setBackground('#e8f0fe')
+        .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+      logSheet.setFrozenRows(1);
+    }
+
+    const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
+    logSheet.appendRow([
+      new Date(),
+      activeCamp,
+      String(action || 'COMPANY_DISCOVERY'),
+      String(target || ''),
+      String(status || 'WARN'),
+      String(details || '').slice(0, 500)
+    ]);
+
+    const existingFilter = logSheet.getFilter();
+    if (existingFilter) {
+      const fRange = existingFilter.getRange();
+      const lastRow = logSheet.getLastRow();
+      const lastCol = logSheet.getLastColumn();
+      if (fRange.getLastRow() < lastRow && lastRow > 1) {
+        existingFilter.remove();
+        const newFilter = logSheet.getRange(1, 1, lastRow, lastCol).createFilter();
+        const colVals = logSheet.getRange(2, 2, lastRow - 1, 1).getValues();
+        const hidden = [];
+        const seen = {};
+        for (let i = 0; i < colVals.length; i++) {
+          const val = String(colVals[i][0] || '').trim();
+          if (val && val !== activeCamp && !seen[val]) {
+            hidden.push(val);
+            seen[val] = true;
+          }
+        }
+        if (hidden.length > 0) {
+          newFilter.setColumnFilterCriteria(2, SpreadsheetApp.newFilterCriteria().setHiddenValues(hidden).build());
+        }
+      }
+    }
+  } catch (e) {
+    Logger.log('Discovery Execution Logs notice: ' + e.message);
+  }
+}
+
+/**
+ * Checks if Gemini fell back from Google Search Grounding to Standard JSON and logs SERVICE_BYPASSED.
+ */
+function checkAndLogDiscoveryGroundingBypass_(ss, config, provider, aiResponse) {
+  if (provider !== 'GEMINI' || !aiResponse || aiResponse.usedSearchGrounding !== false) {
+    return '';
+  }
+
+  const groundingEnabled = (typeof isGeminiSearchGroundingEnabled_ === 'function')
+    ? isGeminiSearchGroundingEnabled_({ campaignId: config.id, clientName: config.department })
+    : true;
+
+  if (!groundingEnabled) return '';
+
+  const reasonDetail = 'Google Search Grounding unavailable or quota/429 exhausted — bypassed to Standard JSON.';
+  logDiscoveryExecutionEvent_(
+    ss,
+    config.id,
+    'SERVICE_BYPASSED',
+    'Gemini Search Grounding',
+    'WARN',
+    '[' + config.department + '] ' + reasonDetail
+  );
+
+  return '⚠️ Gemini Search Grounding bypassed for "' + config.department + '": ' + reasonDetail;
+}
+
+/**
+ * Classifies and logs Company Discovery exceptions cleanly to "Execution Logs".
+ */
+function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
+  const errMsg = String((error && error.message) ? error.message : error || 'Unknown error');
+  const low = errMsg.toLowerCase();
+
+  let action = 'COMPANY_DISCOVERY_ERROR';
+  let target = 'Company Discovery';
+  if (low.indexOf('runaway loop aborted') >= 0 || low.indexOf('daily api spend') >= 0) {
+    action = 'BUDGET_CAP_REACHED';
+    target = 'Daily Spend Cap';
+  } else if (low.indexOf('missing') >= 0 && (low.indexOf('api_key') >= 0 || low.indexOf('credential') >= 0)) {
+    action = 'SERVICE_BYPASSED';
+    target = low.indexOf('openai') >= 0 ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY';
+  }
+
+  logDiscoveryExecutionEvent_(
+    ss,
+    campaignId || 'CMP-DEFAULT',
+    action,
+    target,
+    'ERROR',
+    '[' + (clientName || 'Growth Target') + '] ' + errMsg.slice(0, 420)
+  );
+}
 
 /**
  * Called directly from the Sidebar Control Panel (Resolves active campaign if parameter is blank)
@@ -33,13 +152,20 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     return { success: false, message: 'A research run is already in progress. Please wait.' };
   }
 
+  let resolvedCampaignId = campaignId || '';
+  let resolvedClientName = '';
+
   try {
     const activeCampaignId = campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : 'CMP-005');
+    resolvedCampaignId = activeCampaignId;
     const config = getCampaignConfigurationRecord_(spreadsheet, activeCampaignId);
 
     if (!config || !config.id) {
       return { success: false, message: 'No configuration found for Campaign ID: ' + activeCampaignId };
     }
+
+    resolvedCampaignId = config.id;
+    resolvedClientName = config.department || 'Growth Target';
 
     const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
@@ -57,8 +183,6 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       };
     }
 
-    // Request a small candidate buffer on incremental runs in case an AI result deduplicates out,
-    // while strictly capping saved rows at remainingNeeded.
     const promptCandidateCount = existingCount > 0
       ? Math.min(25, remainingNeeded + 2)
       : remainingNeeded;
@@ -87,15 +211,29 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       operation: 'CompanyDiscovery'
     });
 
+    const groundingWarning = checkAndLogDiscoveryGroundingBypass_(spreadsheet, config, provider, aiResponse);
+    const warnings = groundingWarning ? [groundingWarning] : [];
+
     const discoveredCompanies = extractDiscoveredCompaniesList_(aiResponse);
 
     if (!discoveredCompanies.length) {
       const preview = String(aiResponse && aiResponse.text ? aiResponse.text : '').replace(/\s+/g, ' ').slice(0, 160);
       Logger.log('Agent 1 returned 0 companies. Raw response preview: ' + preview);
+      logDiscoveryExecutionEvent_(
+        spreadsheet,
+        config.id,
+        'COMPANY_DISCOVERY_EMPTY',
+        providerLabel,
+        'WARN',
+        '[' + config.department + '] Returned 0 matching companies.' + (preview ? (' Preview: ' + preview) : '')
+      );
       return {
         success: false,
+        hasWarnings: warnings.length > 0,
+        warnings: warnings,
         message: providerLabel + ' found no matching companies. Broaden your criteria or custom business needs in the sidebar.' +
-          (preview ? (' (Response: ' + preview + ')') : '')
+          (preview ? (' (Response: ' + preview + ')') : '') +
+          (groundingWarning ? ('\n\n' + groundingWarning) : '')
       };
     }
 
@@ -120,20 +258,27 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       return {
         success: false,
         count: 0,
+        hasWarnings: warnings.length > 0,
+        warnings: warnings,
         message: providerLabel + ' returned only duplicate/already-discovered companies for ' + config.id +
-          '. Try running Discovery again or broadening your criteria.'
+          '. Try running Discovery again or broadening your criteria.' +
+          (groundingWarning ? ('\n\n' + groundingWarning) : '')
       };
     }
 
     return {
       success: true,
       count: addedCount,
+      hasWarnings: warnings.length > 0,
+      warnings: warnings,
       message: 'Discovered ' + addedCount + ' net-new company record(s) (Campaign total: ' +
         (existingCount + addedCount) + ' / ' + companyLimit + ') using ' + providerLabel +
-        ' for ' + config.department + '! Populated in "Company Database", "Company Intelligence", and "Research Evidence".'
+        ' for ' + config.department + '! Populated in "Company Database", "Company Intelligence", and "Research Evidence".' +
+        (groundingWarning ? ('\n\n' + groundingWarning) : '')
     };
   } catch (error) {
     Logger.log('Discovery Error: ' + error.stack);
+    logDiscoveryFailureEvent_(spreadsheet, resolvedCampaignId, resolvedClientName, error);
     return { success: false, message: 'Discovery failed: ' + error.message };
   } finally {
     lock.releaseLock();
@@ -158,8 +303,12 @@ function runCompanyDiscoveryForSelectedCampaign() {
     return;
   }
 
+  let resolvedCampaignId = '';
+  let resolvedClientName = '';
+
   try {
     const activeCampaignId = getActiveCampaignId_(spreadsheet, ui) || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : 'CMP-005');
+    resolvedCampaignId = activeCampaignId;
     const config = getCampaignConfigurationRecord_(spreadsheet, activeCampaignId);
 
     if (!config || !config.id) {
@@ -167,6 +316,9 @@ function runCompanyDiscoveryForSelectedCampaign() {
       else Logger.log('No configuration found for Campaign ID: ' + activeCampaignId);
       return;
     }
+
+    resolvedCampaignId = config.id;
+    resolvedClientName = config.department || 'Growth Target';
 
     const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
@@ -216,12 +368,21 @@ function runCompanyDiscoveryForSelectedCampaign() {
       operation: 'CompanyDiscovery'
     });
 
+    const groundingWarning = checkAndLogDiscoveryGroundingBypass_(spreadsheet, config, provider, aiResponse);
     const discoveredCompanies = extractDiscoveredCompaniesList_(aiResponse);
 
     if (!discoveredCompanies.length) {
       const preview = String(aiResponse && aiResponse.text ? aiResponse.text : '').replace(/\s+/g, ' ').slice(0, 160);
       Logger.log('Agent 1 returned 0 companies. Raw response preview: ' + preview);
-      if (ui) ui.alert(providerLabel + ' did not return any companies matching the given criteria. Try broadening your criteria.');
+      logDiscoveryExecutionEvent_(
+        spreadsheet,
+        config.id,
+        'COMPANY_DISCOVERY_EMPTY',
+        providerLabel,
+        'WARN',
+        '[' + config.department + '] Returned 0 matching companies.' + (preview ? (' Preview: ' + preview) : '')
+      );
+      if (ui) ui.alert(providerLabel + ' did not return any companies matching the given criteria. Try broadening your criteria.' + (groundingWarning ? ('\n\n' + groundingWarning) : ''));
       else Logger.log(providerLabel + ' did not return any companies.');
       return;
     }
@@ -247,7 +408,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
       if (addedCount === 0) {
         ui.alert(
           'No Net-New Companies Added',
-          providerLabel + ' returned only duplicate/already-discovered companies for ' + config.id + '.\nTry running Discovery again or broadening your criteria.',
+          providerLabel + ' returned only duplicate/already-discovered companies for ' + config.id + '.\nTry running Discovery again or broadening your criteria.' +
+          (groundingWarning ? ('\n\n' + groundingWarning) : ''),
           ui.ButtonSet.OK
         );
       } else {
@@ -256,7 +418,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
           'Discovered and added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
           (existingCount + addedCount) + ' / ' + companyLimit + ') to "Company Database", "Company Intelligence", and "Research Evidence" using ' +
           providerLabel + ' for ' + config.department + '.\n\n' +
-          'Next Step: Run "Agent 2: Persona Mapping" from the sidebar to find decision-makers and draft outreach.',
+          'Next Step: Run "Agent 2: Persona Mapping" from the sidebar to find decision-makers and draft outreach.' +
+          (groundingWarning ? ('\n\n' + groundingWarning) : ''),
           ui.ButtonSet.OK
         );
       }
@@ -264,6 +427,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
       Logger.log('Company Discovery Complete: Added ' + addedCount + ' companies.');
     }
   } catch (error) {
+    logDiscoveryFailureEvent_(spreadsheet, resolvedCampaignId, resolvedClientName, error);
     if (ui) ui.alert('Error during Company Discovery: ' + error.message);
     else Logger.log('Error during Company Discovery: ' + error.message);
   } finally {
