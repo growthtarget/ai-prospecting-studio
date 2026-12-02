@@ -11,10 +11,10 @@
  * 2. Creates and formats the "Email Deliverability" dashboard tab with Client
  *    and Campaign filter dropdowns, KPI tiles, rate formulas, comparison/error/
  *    daily-volume tables, and 3 native Google Sheets charts.
- * 3. Ingests events from Local Gmail, External Client Gmail Relays (v2.2+),
- *    and Microsoft 365 / Exchange Online (Graph API v1.0) using strict
- *    CLIENT_{NAME}_* Script Properties isolation with zero fallback and optional
- *    Client/Campaign scoping for Control Panel syncs.
+ * 3. Non-contending Sync Lease + Short Sheet-Write Lock: Claims a lightweight
+ *    sync lease under a sub-second ScriptLock, runs all Gmail, Client Relay,
+ *    and Microsoft 365 Graph polling OUTSIDE ScriptLock, and reacquires
+ *    ScriptLock only for shared sheet writes + flush before releasing.
  * 4. Automatically promotes sent Gmail/M365 drafts to "Sent" safely, filters
  *    DSN bounce messages strictly by sender/subject, auto-suppresses Hard
  *    bounces ("Suppression - Email") and Opt-Out / Unsubscribe replies
@@ -29,6 +29,8 @@ const EMAIL_EVENTS_SHEET_NAME = 'EmailEvents';
 const DELIVERABILITY_DASHBOARD_SHEET_NAME = 'Email Deliverability';
 const DELIVERABILITY_DELIVERY_GRACE_HOURS = 4;
 const DELIVERABILITY_LOOKBACK_DAYS = 7;
+const DELIVERABILITY_SYNC_LEASE_PROP = 'DELIVERABILITY_SYNC_LEASE';
+const DELIVERABILITY_SYNC_LEASE_TTL_MS = 6 * 60 * 1000; // 6 minutes (matches Apps Script max execution)
 
 const EMAIL_EVENTS_HEADERS = [
   'event_id',
@@ -56,6 +58,71 @@ function isDeliverabilityLocalClient_(clientName) {
   }
   const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
   return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
+}
+
+/**
+ * Claims an exclusive deliverability sync lease using a short ScriptLock (~50ms),
+ * then releases ScriptLock immediately so network polling never blocks other scripts.
+ */
+function acquireDeliverabilitySyncLease_() {
+  const lock = LockService.getScriptLock();
+  const alreadyHeld = lock.hasLock();
+  if (!alreadyHeld && !lock.tryLock(5000)) {
+    return { acquired: false, reason: 'lock_busy', ownerId: '' };
+  }
+
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const now = Date.now();
+    const raw = props.getProperty(DELIVERABILITY_SYNC_LEASE_PROP);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.ownerId && Number(parsed.expiresAt) > now) {
+          return { acquired: false, reason: 'lease_active', ownerId: '' };
+        }
+      } catch (e) {}
+    }
+
+    const ownerId = Utilities.getUuid();
+    props.setProperty(DELIVERABILITY_SYNC_LEASE_PROP, JSON.stringify({
+      ownerId: ownerId,
+      acquiredAt: now,
+      expiresAt: now + DELIVERABILITY_SYNC_LEASE_TTL_MS
+    }));
+    return { acquired: true, reason: '', ownerId: ownerId };
+  } finally {
+    if (!alreadyHeld) {
+      try { lock.releaseLock(); } catch (eUnlock) {}
+    }
+  }
+}
+
+/**
+ * Releases the deliverability sync lease under a short ScriptLock only if still owned by ownerId.
+ */
+function releaseDeliverabilitySyncLease_(ownerId) {
+  if (!ownerId) return;
+  const lock = LockService.getScriptLock();
+  const alreadyHeld = lock.hasLock();
+  const gotLock = alreadyHeld || lock.tryLock(5000);
+
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const raw = props.getProperty(DELIVERABILITY_SYNC_LEASE_PROP);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.ownerId === ownerId) {
+        props.deleteProperty(DELIVERABILITY_SYNC_LEASE_PROP);
+      }
+    }
+  } catch (e) {
+    Logger.log('Deliverability lease release notice: ' + e.message);
+  } finally {
+    if (gotLock && !alreadyHeld) {
+      try { lock.releaseLock(); } catch (eUnlock) {}
+    }
+  }
 }
 
 /**
@@ -743,7 +810,6 @@ function extractNewReplyTextOnly_(rawReplyBody) {
   let text = String(rawReplyBody || '');
   if (!text) return '';
 
-  // Remove HTML quote blocks (Gmail / Outlook / Exchange) before stripping tags
   text = text
     .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
@@ -762,13 +828,11 @@ function extractNewReplyTextOnly_(rawReplyBody) {
     .replace(/&amp;/gi, '&')
     .replace(/\r\n?/g, '\n');
 
-  // Remove our own standard CASL opt-out footer if quoted without '>' markers
   text = text.replace(
     /If this isn't relevant or you'd prefer not to receive future emails from us,?\s*simply reply\s*"?Unsubscribe"?\s*or\s*"?Opt out"?[\s\S]{0,160}?promptly\.?/gi,
     ''
   );
 
-  // Truncate at standard reply/forward thread boundaries
   const threadSplitPatterns = [
     /\n\s*On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,4}[\/.-]\d{1,2}|[A-Z][a-z]{2,8}\s+\d{1,2})[\s\S]{0,220}?\bwrote:\s*(?:\n|$)/i,
     /\n\s*-{2,}\s*Original Message\s*-{2,}/i,
@@ -784,7 +848,6 @@ function extractNewReplyTextOnly_(rawReplyBody) {
     }
   }
 
-  // Drop individual quoted lines (starting with '>')
   const keptLines = text.split('\n').filter(function(line) {
     return !/^\s*>+/.test(line);
   });
@@ -983,7 +1046,6 @@ function syncQueueWithHardBounceSuppressions_(ss, hardBounceMap) {
       rowChanged = true;
     }
 
-    // Only reject/suppress Send Status if this row has NOT already been Sent / Pushed
     if (currSendStatus !== 'sent' && currSendStatus !== 'pushed to sequencer' && currSendStatus !== 'suppressed - not sent') {
       if (reviewCol) qSheet.getRange(rowNum, reviewCol).setValue('Rejected');
       if (approvalCol) qSheet.getRange(rowNum, approvalCol).setValue('Rejected (Suppression Guard)');
@@ -1085,6 +1147,7 @@ function syncQueueWithOptOutSuppressions_(ss, optOutMap) {
 
 /**
  * Writes a single EmailEvent atomically (used inline by EmailSender.js on Sent).
+ * Respects any already-held outer ScriptLock via lock.hasLock() and flushes before unlocking.
  */
 function recordEmailEvent_(eventObj, spreadsheet) {
   if (!eventObj) return false;
@@ -1092,7 +1155,8 @@ function recordEmailEvent_(eventObj, spreadsheet) {
   if (!ss) return false;
 
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) {
+  const alreadyHeld = lock.hasLock();
+  if (!alreadyHeld && !lock.tryLock(10000)) {
     Logger.log('recordEmailEvent_ skipped: could not acquire lock.');
     return false;
   }
@@ -1152,9 +1216,14 @@ function recordEmailEvent_(eventObj, spreadsheet) {
     sheet.getRange(targetRow, 7).setNumberFormat('yyyy-mm-dd hh:mm:ss');
     sheet.getRange(targetRow, 9).setNumberFormat('@');
     sheet.getRange(targetRow, 1, 1, EMAIL_EVENTS_HEADERS.length).setValues([row]);
+    if (!alreadyHeld) {
+      SpreadsheetApp.flush();
+    }
     return true;
   } finally {
-    lock.releaseLock();
+    if (!alreadyHeld) {
+      try { lock.releaseLock(); } catch (eUnlock) {}
+    }
   }
 }
 
@@ -1234,6 +1303,9 @@ function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
 
 /**
  * MASTER INGESTION RUNNER
+ * Phase 1: Claims short lease under brief ScriptLock (immediately released).
+ * Phase 2: Performs all Gmail, Client Relay, and Microsoft 365 polling OUTSIDE ScriptLock.
+ * Phase 3: Re-acquires ScriptLock ONLY for deduplicated shared sheet writes, flushes, and releases.
  */
 function runEmailDeliverabilitySync_(silentMode, options) {
   let ui = null;
@@ -1244,9 +1316,12 @@ function runEmailDeliverabilitySync_(silentMode, options) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) return { success: false, message: 'No active spreadsheet found.' };
 
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(15000)) {
-    const busyMsg = 'Another deliverability sync is currently running. Please wait a moment.';
+  // PHASE 1: Acquire lightweight sync lease under sub-second ScriptLock
+  const lease = acquireDeliverabilitySyncLease_();
+  if (!lease.acquired) {
+    const busyMsg = (lease.reason === 'lock_busy')
+      ? 'Another spreadsheet write operation is currently running. Please retry deliverability sync in a moment.'
+      : 'Another deliverability sync is currently running. Please wait a moment.';
     if (ui) ui.alert(busyMsg);
     return { success: false, message: busyMsg };
   }
@@ -1274,23 +1349,42 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       inactiveClientsMap: inactiveClientsMap
     };
 
-    const eventsSheet = setupEmailEventsTab_(ss);
-    if (!ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME)) {
-      setupEmailDeliverabilityDashboardTab_(ss);
+    // Initialize deliverability sheets under short lock ONLY if missing/uninitialized
+    const existingEventsSheet = ss.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
+    const needsEventsInit = !existingEventsSheet || existingEventsSheet.getLastRow() === 0;
+    const needsDashInit = !ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
+    if (needsEventsInit || needsDashInit) {
+      const initLock = LockService.getScriptLock();
+      const initAlreadyHeld = initLock.hasLock();
+      if (!initAlreadyHeld && !initLock.tryLock(10000)) {
+        const initBusyMsg = 'Could not acquire lock to initialize deliverability tabs. Please retry.';
+        if (ui) ui.alert(initBusyMsg);
+        return { success: false, message: initBusyMsg };
+      }
+      try {
+        if (needsEventsInit) setupEmailEventsTab_(ss);
+        if (needsDashInit) setupEmailDeliverabilityDashboardTab_(ss);
+        SpreadsheetApp.flush();
+      } finally {
+        if (!initAlreadyHeld) {
+          try { initLock.releaseLock(); } catch (eInitUnlock) {}
+        }
+      }
     }
 
-    // Load existing EmailEvents into fast lookup indexes
+    // PHASE 2 (OUTSIDE ScriptLock): Read snapshot & run all external mailbox network polling
+    const eventsSheet = ss.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
     const existingEventIds = {};
     const sentEvents = [];
     const bouncedByMsgId = {};
     const bouncedByCampRecip = {};
     const deliveredByMsgId = {};
     const deliveredByRecipient = {};
-    const assumedDeliveredRowByMsgKey = {};
+    const assumedDeliveredIdByMsgKey = {};
     const hardBounceMap = {};
     const optOutMap = {};
 
-    const lastEventRow = eventsSheet.getLastRow();
+    const lastEventRow = eventsSheet ? eventsSheet.getLastRow() : 0;
     if (lastEventRow > 1) {
       const existingData = eventsSheet.getRange(2, 1, lastEventRow - 1, EMAIL_EVENTS_HEADERS.length).getValues();
       for (let i = 0; i < existingData.length; i++) {
@@ -1345,9 +1439,9 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         } else if (eType === 'Delivered') {
           if (msgIdLow) deliveredByMsgId[msgIdLow] = true;
           if (recip) deliveredByRecipient[recipKey] = true;
-          if (reason.indexOf('No DSN bounce received') >= 0) {
+          if (eId && reason.indexOf('No DSN bounce received') >= 0) {
             const msgKey = (clientId + '::' + (msgId || recip)).toLowerCase();
-            assumedDeliveredRowByMsgKey[msgKey] = i + 2;
+            assumedDeliveredIdByMsgKey[msgKey] = eId;
           }
         }
       }
@@ -1360,13 +1454,10 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       return true;
     });
 
-    // Collect tracked Prospect Review Queue rows (Drafts pending manual send + Sent rows)
     const queueInfo = readQueueTrackingContext_(ss);
-
-    // Group active mailboxes by (clientName, providerType, mailbox) respecting active scope
     const mailboxTargets = collectActiveMailboxTargets_(ss, scopedSentEvents, queueInfo, scopeOpts);
-    const pendingNewRows = [];
-    const assumedRowsToDelete = {};
+    const stagedEvents = [];
+    const assumedEventIdsToDelete = {};
     const clientNotes = [];
     const msTokenCache = {};
     let detectedAuthUrl = '';
@@ -1403,19 +1494,35 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       if (existingEventIds[eId]) return false;
       existingEventIds[eId] = true;
 
-      pendingNewRows.push([
-        eId,
-        clientId,
-        campId,
-        prov,
-        msgId,
-        eType,
-        eDate,
-        recip,
-        smtpCode,
-        bounceType,
-        reason
-      ]);
+      stagedEvents.push({
+        eId: eId,
+        clientId: clientId,
+        campId: campId,
+        prov: prov,
+        msgId: msgId,
+        msgIdLow: msgIdLow,
+        eType: eType,
+        eDate: eDate,
+        recip: recip,
+        recipKey: recipKey,
+        campRecipKey: campRecipKey,
+        smtpCode: smtpCode,
+        bounceType: bounceType,
+        reason: reason,
+        row: [
+          eId,
+          clientId,
+          campId,
+          prov,
+          msgId,
+          eType,
+          eDate,
+          recip,
+          smtpCode,
+          bounceType,
+          reason
+        ]
+      });
 
       if (eType === 'Sent') {
         scopedSentEvents.push({
@@ -1436,8 +1543,8 @@ function runEmailDeliverabilitySync_(silentMode, options) {
           hardBounceMap[recip] = { smtpCode: smtpCode || '550', reason: reason };
         }
         const msgKey = (clientId + '::' + (msgId || recip)).toLowerCase();
-        if (assumedDeliveredRowByMsgKey[msgKey]) {
-          assumedRowsToDelete[assumedDeliveredRowByMsgKey[msgKey]] = true;
+        if (assumedDeliveredIdByMsgKey[msgKey]) {
+          assumedEventIdsToDelete[assumedDeliveredIdByMsgKey[msgKey]] = true;
         }
       } else if (eType === 'Replied') {
         if (evt.isOptOut && recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
@@ -1447,7 +1554,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       return true;
     }
 
-    // Poll each isolated client mailbox target
+    // Poll each isolated client mailbox target outside ScriptLock
     mailboxTargets.forEach(function(target) {
       try {
         if (target.provider === 'Microsoft 365') {
@@ -1479,7 +1586,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       }
     });
 
-    // Apply 4-hour no-bounce delivery confirmation ONLY for scoped Sent messages without existing Delivered/Bounced
+    // Apply 4-hour no-bounce delivery confirmation for scoped Sent messages without Delivered/Bounced
     const graceCutoffMs = Date.now() - (DELIVERABILITY_DELIVERY_GRACE_HOURS * 60 * 60 * 1000);
     for (let i = 0; i < scopedSentEvents.length; i++) {
       const s = scopedSentEvents[i];
@@ -1511,54 +1618,151 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       });
     }
 
-    // Delete any superseded assumed Delivered rows invalidated by late bounces (bottom-up)
-    const rowsToDelete = Object.keys(assumedRowsToDelete).map(Number).sort(function(a, b) { return b - a; });
-    rowsToDelete.forEach(function(rNum) {
-      eventsSheet.deleteRow(rNum);
-    });
+    // PHASE 3 (SHORT ScriptLock): Re-verify against fresh EmailEvents, commit shared sheet writes, flush, release
+    let addedCount = 0;
+    let promotedCount = 0;
+    let autoSuppressedBounces = 0;
+    let autoSuppressedOptOuts = 0;
+    let totalAutoSuppressed = 0;
+    let totalQueueSuppressedUpdated = 0;
 
-    // Batch append all newly discovered events
-    if (pendingNewRows.length > 0) {
-      const insertAt = eventsSheet.getLastRow() + 1;
-      eventsSheet.getRange(insertAt, 7, pendingNewRows.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
-      eventsSheet.getRange(insertAt, 9, pendingNewRows.length, 1).setNumberFormat('@');
-      eventsSheet.getRange(insertAt, 1, pendingNewRows.length, EMAIL_EVENTS_HEADERS.length).setValues(pendingNewRows);
+    const writeLock = LockService.getScriptLock();
+    const writeAlreadyHeld = writeLock.hasLock();
+    if (!writeAlreadyHeld && !writeLock.tryLock(15000)) {
+      throw new Error('Could not acquire ScriptLock to commit deliverability events after polling. Please retry.');
     }
 
-    // Auto-suppress Hard-bounced emails & Opt-Out/Unsubscribe replies into Lists & Settings + Prospect Review Queue
-    const hardBounceEmails = Object.keys(hardBounceMap);
-    const optOutEmails = Object.keys(optOutMap);
-    const autoSuppressedBounces = autoSuppressHardBounces_(ss, hardBounceEmails);
-    const autoSuppressedOptOuts = autoSuppressOptOutReplies_(ss, optOutEmails);
-    const totalAutoSuppressed = autoSuppressedBounces + autoSuppressedOptOuts;
+    try {
+      const writeEventsSheet = setupEmailEventsTab_(ss);
 
-    const queueBouncesUpdated = syncQueueWithHardBounceSuppressions_(ss, hardBounceMap);
-    const queueOptOutsUpdated = syncQueueWithOptOutSuppressions_(ss, optOutMap);
-    const totalQueueSuppressedUpdated = queueBouncesUpdated + queueOptOutsUpdated;
+      // Re-read EmailEvents fresh inside lock to prevent duplicates from concurrent inline Sent writes
+      const freshEventIds = {};
+      const freshBouncedByMsgId = {};
+      const freshBouncedByCampRecip = {};
+      const freshDeliveredByMsgId = {};
+      const freshDeliveredByRecipient = {};
+      const freshRowByEventId = {};
+      const freshAssumedIdByMsgKey = {};
 
-    if ((queueInfo.promotedCount > 0 || totalQueueSuppressedUpdated > 0) &&
-        typeof updateDashboardForActiveCampaign === 'function' &&
-        typeof getStudioActiveCampaignId_ === 'function') {
-      try {
-        const activeId = getStudioActiveCampaignId_();
-        if (activeId) {
-          updateDashboardForActiveCampaign(activeId);
+      const freshLastRow = writeEventsSheet.getLastRow();
+      if (freshLastRow > 1) {
+        const freshData = writeEventsSheet.getRange(2, 1, freshLastRow - 1, EMAIL_EVENTS_HEADERS.length).getValues();
+        for (let i = 0; i < freshData.length; i++) {
+          const r = freshData[i];
+          const eId = String(r[0] || '').trim();
+          const clientId = String(r[1] || '').trim();
+          const campId = String(r[2] || '').trim();
+          const msgId = String(r[4] || '').trim();
+          const eType = String(r[5] || '').trim();
+          const recip = String(r[7] || '').trim().toLowerCase();
+          const reason = String(r[10] || '').trim();
+
+          if (eId) {
+            freshEventIds[eId] = true;
+            freshRowByEventId[eId] = i + 2;
+          }
+          const msgIdLow = msgId.toLowerCase();
+          const recipKey = (clientId + '::' + recip).toLowerCase();
+          const campRecipKey = (clientId + '::' + campId + '::' + recip).toLowerCase();
+
+          if (eType === 'Bounced') {
+            if (msgIdLow) freshBouncedByMsgId[msgIdLow] = true;
+            if (recip) freshBouncedByCampRecip[campRecipKey] = true;
+          } else if (eType === 'Delivered') {
+            if (msgIdLow) freshDeliveredByMsgId[msgIdLow] = true;
+            if (recip) freshDeliveredByRecipient[recipKey] = true;
+            if (eId && reason.indexOf('No DSN bounce received') >= 0) {
+              freshAssumedIdByMsgKey[(clientId + '::' + (msgId || recip)).toLowerCase()] = eId;
+            }
+          }
         }
-      } catch (dashErr) {
-        Logger.log('Dashboard refresh after sync notice: ' + dashErr.message);
+      }
+
+      const rowsToWrite = [];
+      stagedEvents.forEach(function(ev) {
+        if (freshEventIds[ev.eId]) return;
+        if (ev.eType === 'Delivered') {
+          if (freshBouncedByCampRecip[ev.campRecipKey]) return;
+          if (ev.msgIdLow) {
+            if (freshBouncedByMsgId[ev.msgIdLow] || freshDeliveredByMsgId[ev.msgIdLow]) return;
+          } else if (ev.recip && freshDeliveredByRecipient[ev.recipKey]) {
+            return;
+          }
+          if (ev.msgIdLow) freshDeliveredByMsgId[ev.msgIdLow] = true;
+          if (ev.recip) freshDeliveredByRecipient[ev.recipKey] = true;
+        } else if (ev.eType === 'Bounced') {
+          const mKey = (ev.clientId + '::' + (ev.msgId || ev.recip)).toLowerCase();
+          if (freshAssumedIdByMsgKey[mKey]) {
+            assumedEventIdsToDelete[freshAssumedIdByMsgKey[mKey]] = true;
+          }
+        }
+        freshEventIds[ev.eId] = true;
+        rowsToWrite.push(ev.row);
+      });
+
+      // Delete superseded assumed Delivered rows bottom-up using fresh row indices
+      const rowsToDelete = [];
+      Object.keys(assumedEventIdsToDelete).forEach(function(eId) {
+        if (freshRowByEventId[eId]) {
+          rowsToDelete.push(freshRowByEventId[eId]);
+        }
+      });
+      rowsToDelete.sort(function(a, b) { return b - a; });
+      rowsToDelete.forEach(function(rNum) {
+        writeEventsSheet.deleteRow(rNum);
+      });
+
+      // Batch append deduplicated new events
+      if (rowsToWrite.length > 0) {
+        const insertAt = writeEventsSheet.getLastRow() + 1;
+        writeEventsSheet.getRange(insertAt, 7, rowsToWrite.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+        writeEventsSheet.getRange(insertAt, 9, rowsToWrite.length, 1).setNumberFormat('@');
+        writeEventsSheet.getRange(insertAt, 1, rowsToWrite.length, EMAIL_EVENTS_HEADERS.length).setValues(rowsToWrite);
+        addedCount = rowsToWrite.length;
+      }
+
+      // Commit staged draft promotions in Prospect Review Queue
+      promotedCount = commitQueuedDraftPromotions_(ss, queueInfo);
+
+      // Auto-suppress Hard-bounced emails & Opt-Out/Unsubscribe replies into Lists & Settings + Prospect Review Queue
+      const hardBounceEmails = Object.keys(hardBounceMap);
+      const optOutEmails = Object.keys(optOutMap);
+      autoSuppressedBounces = autoSuppressHardBounces_(ss, hardBounceEmails);
+      autoSuppressedOptOuts = autoSuppressOptOutReplies_(ss, optOutEmails);
+      totalAutoSuppressed = autoSuppressedBounces + autoSuppressedOptOuts;
+
+      const queueBouncesUpdated = syncQueueWithHardBounceSuppressions_(ss, hardBounceMap);
+      const queueOptOutsUpdated = syncQueueWithOptOutSuppressions_(ss, optOutMap);
+      totalQueueSuppressedUpdated = queueBouncesUpdated + queueOptOutsUpdated;
+
+      if ((promotedCount > 0 || totalQueueSuppressedUpdated > 0) &&
+          typeof updateDashboardForActiveCampaign === 'function' &&
+          typeof getStudioActiveCampaignId_ === 'function') {
+        try {
+          const activeId = getStudioActiveCampaignId_();
+          if (activeId) {
+            updateDashboardForActiveCampaign(activeId);
+          }
+        } catch (dashErr) {
+          Logger.log('Dashboard refresh after sync notice: ' + dashErr.message);
+        }
+      }
+
+      refreshDeliverabilityFilterDropdowns_(ss);
+      SpreadsheetApp.flush();
+    } finally {
+      if (!writeAlreadyHeld) {
+        try { writeLock.releaseLock(); } catch (eWriteUnlock) {}
       }
     }
-
-    refreshDeliverabilityFilterDropdowns_(ss);
-    SpreadsheetApp.flush();
 
     const scopeLabel = (filterByClient || filterByCamp)
       ? (' [' + scopeOpts.rawClientFilter + ' | ' + scopeOpts.rawCampFilter + ']')
       : '';
 
-    const summary = 'Synced ' + pendingNewRows.length + ' new event(s) across ' +
+    const summary = 'Synced ' + addedCount + ' new event(s) across ' +
       mailboxTargets.length + ' mailbox target(s)' + scopeLabel + '.' +
-      (queueInfo.promotedCount > 0 ? ('\nPromoted ' + queueInfo.promotedCount + ' sent draft(s) in Prospect Review Queue.') : '') +
+      (promotedCount > 0 ? ('\nPromoted ' + promotedCount + ' sent draft(s) in Prospect Review Queue.') : '') +
       (autoSuppressedBounces > 0 ? ('\nAuto-suppressed ' + autoSuppressedBounces + ' hard-bounced email(s) in Lists & Settings.') : '') +
       (autoSuppressedOptOuts > 0 ? ('\nAuto-suppressed ' + autoSuppressedOptOuts + ' opt-out/unsubscribe email(s) in Lists & Settings.') : '') +
       (totalQueueSuppressedUpdated > 0 ? ('\nMarked ' + totalQueueSuppressedUpdated + ' suppressed row(s) in Prospect Review Queue.') : '') +
@@ -1568,10 +1772,10 @@ function runEmailDeliverabilitySync_(silentMode, options) {
     else Logger.log(summary);
 
     return {
-      success: clientNotes.length === 0 || pendingNewRows.length > 0 || totalAutoSuppressed > 0 || totalQueueSuppressedUpdated > 0,
+      success: clientNotes.length === 0 || addedCount > 0 || totalAutoSuppressed > 0 || totalQueueSuppressedUpdated > 0,
       hasWarnings: clientNotes.length > 0,
-      addedCount: pendingNewRows.length,
-      promotedCount: queueInfo.promotedCount,
+      addedCount: addedCount,
+      promotedCount: promotedCount,
       autoSuppressedCount: totalAutoSuppressed,
       autoSuppressedOptOuts: autoSuppressedOptOuts,
       queueSuppressedUpdated: totalQueueSuppressedUpdated,
@@ -1583,7 +1787,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       message: summary
     };
   } finally {
-    lock.releaseLock();
+    releaseDeliverabilitySyncLease_(lease.ownerId);
   }
 }
 
@@ -1597,6 +1801,7 @@ function readQueueTrackingContext_(ss) {
     draftRows: [],
     byMsgId: {},
     byRecipient: {},
+    pendingPromotions: [],
     promotedCount: 0
   };
 
@@ -1792,6 +1997,7 @@ function buildGmailPermissionError_(rawErrMsg) {
 
 /**
  * Polls Gmail events (Local Agency GmailApp OR External Client GmailRelay.gs v2.2+).
+ * Runs completely OUTSIDE ScriptLock; stages draft promotions into queueInfo.pendingPromotions.
  */
 function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, ss, scopeOpts) {
   const clientName = String((target && target.clientName) || '').trim();
@@ -1827,7 +2033,6 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
   });
 
   if (isLocal) {
-    // Pre-flight check for granular Gmail read scope
     try {
       if (typeof ScriptApp !== 'undefined' && typeof ScriptApp.getAuthorizationInfo === 'function') {
         const authInfo = ScriptApp.getAuthorizationInfo(ScriptApp.AuthMode.FULL, ['https://mail.google.com/']);
@@ -1842,7 +2047,7 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
     }
 
     try {
-      // 1. Promote any local Gmail drafts that the user sent manually
+      // 1. Detect manually sent local Gmail drafts
       if (clientDrafts.length > 0) {
         const activeDraftIds = {};
         GmailApp.getDrafts().forEach(function(d) {
@@ -1896,7 +2101,7 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
         });
       }
 
-      // 2. Poll Gmail DSN bounce messages (strictly inspect actual DSN/NDR messages)
+      // 2. Poll Gmail DSN bounce messages
       const bounceThreads = GmailApp.search('from:(mailer-daemon OR postmaster) newer_than:' + DELIVERABILITY_LOOKBACK_DAYS + 'd', 0, 50);
       bounceThreads.forEach(function(thread) {
         const msgs = thread.getMessages();
@@ -2121,7 +2326,8 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
 }
 
 /**
- * Polls Microsoft 365 / Exchange Online events via Microsoft Graph API v1.0
+ * Polls Microsoft 365 / Exchange Online events via Microsoft Graph API v1.0.
+ * Runs completely OUTSIDE ScriptLock; stages draft promotions into queueInfo.pendingPromotions.
  */
 function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCache, stageNewEvent, ss, scopeOpts) {
   const clientName = String((target && target.clientName) || '').trim();
@@ -2365,27 +2571,100 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
 }
 
 /**
- * Promotes a manually-sent Draft row in Prospect Review Queue to 'Sent'.
+ * Stages a manually-sent Draft promotion in memory so sheet writes happen
+ * strictly inside the Phase 3 ScriptLock commit block.
  */
 function promoteQueueDraftToSent_(queueInfo, draftItem, sentMsgId, sentAt) {
-  if (!queueInfo || !queueInfo.sheet || !draftItem || !draftItem.rowIndex) return;
-  try {
-    const sh = queueInfo.sheet;
-    if (queueInfo.cols.sendStatus >= 0) {
-      sh.getRange(draftItem.rowIndex, queueInfo.cols.sendStatus + 1).setValue('Sent');
-    }
-    if (queueInfo.cols.sentAt >= 0) {
-      sh.getRange(draftItem.rowIndex, queueInfo.cols.sentAt + 1).setValue((sentAt || new Date()).toLocaleString());
-    }
-    if (queueInfo.cols.msgId >= 0 && sentMsgId) {
-      const msgCell = sh.getRange(draftItem.rowIndex, queueInfo.cols.msgId + 1);
-      msgCell.setNumberFormat('@');
-      msgCell.setValue(sentMsgId);
-    }
-    queueInfo.promotedCount = (queueInfo.promotedCount || 0) + 1;
-  } catch (e) {
-    Logger.log('Could not promote queue draft row ' + draftItem.rowIndex + ': ' + e.message);
+  if (!queueInfo || !draftItem) return;
+  if (!Array.isArray(queueInfo.pendingPromotions)) {
+    queueInfo.pendingPromotions = [];
   }
+  queueInfo.pendingPromotions.push({
+    draftItem: draftItem,
+    sentMsgId: String(sentMsgId || '').trim(),
+    sentAt: (sentAt instanceof Date && !isNaN(sentAt.getTime())) ? sentAt : new Date()
+  });
+}
+
+/**
+ * Commits staged draft promotions to "Prospect Review Queue" strictly inside ScriptLock,
+ * verifying row identity (Campaign ID + Email + Draft status) before writing.
+ */
+function commitQueuedDraftPromotions_(ss, queueInfo) {
+  if (!ss || !queueInfo || !Array.isArray(queueInfo.pendingPromotions) || queueInfo.pendingPromotions.length === 0) {
+    return 0;
+  }
+
+  const sh = ss.getSheetByName('Prospect Review Queue');
+  if (!sh || sh.getLastRow() < 2) return 0;
+
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+  function colIdx(names) {
+    for (let i = 0; i < names.length; i++) {
+      const idx = headers.indexOf(names[i]);
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  }
+
+  const campCol = colIdx(['Campaign ID']);
+  const emailCol = colIdx(['Business Email']);
+  const sendStatusCol = colIdx(['Send Status']);
+  const sentAtCol = colIdx(['Sent At']);
+  const msgIdCol = colIdx(['Thread / Message ID', 'Message ID']);
+  if (campCol < 0 || emailCol < 0 || sendStatusCol < 0) return 0;
+
+  const data = sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).getValues();
+  let committed = 0;
+
+  queueInfo.pendingPromotions.forEach(function(p) {
+    const d = p.draftItem || {};
+    let targetRow = Number(d.rowIndex) || 0;
+
+    function rowMatchesDraft(rIdx) {
+      const arr = data[rIdx - 2];
+      if (!arr) return false;
+      const rCamp = String(arr[campCol] || '').trim().toLowerCase();
+      const rEmail = String(arr[emailCol] || '').trim().toLowerCase();
+      const rStatus = String(arr[sendStatusCol] || '').trim().toLowerCase();
+      return rCamp === String(d.campaignId || '').trim().toLowerCase() &&
+        rEmail === String(d.email || '').trim().toLowerCase() &&
+        (rStatus === 'draft created' || rStatus === 'draft created in gmail');
+    }
+
+    if (targetRow < 2 || targetRow > sh.getLastRow() || !rowMatchesDraft(targetRow)) {
+      targetRow = 0;
+      for (let i = 0; i < data.length; i++) {
+        if (rowMatchesDraft(i + 2)) {
+          targetRow = i + 2;
+          break;
+        }
+      }
+    }
+
+    if (!targetRow) return;
+
+    try {
+      sh.getRange(targetRow, sendStatusCol + 1).setValue('Sent');
+      if (sentAtCol >= 0) {
+        sh.getRange(targetRow, sentAtCol + 1).setValue(p.sentAt);
+      }
+      if (msgIdCol >= 0 && p.sentMsgId) {
+        const msgCell = sh.getRange(targetRow, msgIdCol + 1);
+        msgCell.setNumberFormat('@');
+        msgCell.setValue(p.sentMsgId);
+      }
+      data[targetRow - 2][sendStatusCol] = 'Sent';
+      committed++;
+    } catch (e) {
+      Logger.log('Could not promote queue draft row ' + targetRow + ': ' + e.message);
+    }
+  });
+
+  queueInfo.promotedCount = committed;
+  return committed;
 }
 
 /**
