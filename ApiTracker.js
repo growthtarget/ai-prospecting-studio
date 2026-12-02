@@ -8,11 +8,11 @@
  * PURPOSE:
  * 1. Logs every external API call (LLMs, Search APIs, B2B DBs, Verifiers)
  *    to "API_Usage_Log" (10 canonical cols).
- * 2. Tags usage entries with Client / Owner context for effortless client spend auditing.
+ * 2. Tags usage entries with verified Client / Owner context (never silently
+ *    attributing unresolved campaigns to Growth Target).
  * 3. Calculates accurate dollar cost via exact & longest-prefix pricing lookup.
  * 4. Enforces pre-flight daily spend hard caps isolated per Client / Owner
- *    (reading CLIENT_{NAME}_DAILY_SPEND_CAP_USD from Agent Settings or Script Properties,
- *    including strict $0.00 lockout support even on empty logs).
+ *    (fail-closed on unresolved or mismatched ownership).
  * 5. Checks verifier, search & B2B balances and dispatches throttled low-balance
  *    or out-of-credits warning alerts without halting downstream fallbacks.
  * 6. Runs $0.00 read-only Connection & Budget Audits for ControlPanel.html without
@@ -21,30 +21,43 @@
  */
 
 /**
- * Resolves the Client / Owner name for a Campaign ID safely even if called standalone.
+ * Resolves the authoritative Client / Owner name for a Campaign ID without falling back to Growth Target.
  */
-function resolveTrackerClientName_(ss, campaignId, explicitClientName) {
-  if (explicitClientName && String(explicitClientName).trim()) {
-    return String(explicitClientName).trim();
-  }
+function resolveTrackerClientName_(ss, campaignId, explicitClientName, options) {
+  const opts = options || {};
+  const cid = String(campaignId || '').trim();
+  const supplied = String(explicitClientName || '').trim();
+
   if (typeof resolveCampaignClientName_ === 'function') {
-    return resolveCampaignClientName_(campaignId, '', ss);
+    return resolveCampaignClientName_(cid, supplied, ss, opts);
   }
-  if (campaignId && String(campaignId).toUpperCase().indexOf('PILOT') === 0) {
-    return 'Pilot Acme';
+
+  // Standalone fallback when Code.js is not loaded: never guess Growth Target on unresolved campaignId
+  if (!cid && supplied) {
+    return supplied;
   }
-  return 'Growth Target';
+  if (opts.allowExplicitClientWhenUnregistered && supplied) {
+    return supplied;
+  }
+  if (opts.throwOnUnresolved) {
+    throw new Error('Cannot resolve campaign/client ownership: resolveCampaignClientName_ is unavailable.');
+  }
+  return '';
 }
 
 /**
  * Normalizes a client name for safe comparison across logs and campaigns.
+ * Returns '' for empty/unresolved names so unresolved records never match GROWTHTARGET.
  */
 function normalizeTrackerClientKey_(clientName) {
-  if (typeof isLocalAgencyClient_ === 'function' && isLocalAgencyClient_(clientName)) {
+  const clean = String(clientName || '').trim();
+  if (!clean) return '';
+  if (typeof isLocalAgencyClient_ === 'function' && isLocalAgencyClient_(clean)) {
     return 'GROWTHTARGET';
   }
-  const norm = String(clientName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!norm || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT') {
+  const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!norm) return '';
+  if (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT') {
     return 'GROWTHTARGET';
   }
   return norm;
@@ -77,6 +90,7 @@ function isTrackerValidSecret_(val) {
   const low = s.toLowerCase();
   if (low.indexOf('paste_') >= 0 || low.indexOf('paste ') >= 0) return false;
   if (low.indexOf('configured in script properties') >= 0 || low.indexOf('(protected)') >= 0) return false;
+  if (low.indexOf('protected') >= 0 && s.length < 35) return false;
   if (low === 'placeholder' || low === 'none' || low === 'null' || low === 'undefined') return false;
   return true;
 }
@@ -84,29 +98,42 @@ function isTrackerValidSecret_(val) {
 /**
  * Resolves a client-scoped Script Property with strict zero-fallback for external clients.
  */
-function resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss) {
+function resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss, extraOpts) {
   const keys = Array.isArray(candidateKeys) ? candidateKeys : [candidateKeys];
+  const eOpts = extraOpts || {};
   if (typeof resolveClientScopedSecret_ === 'function') {
     return resolveClientScopedSecret_(
       keys,
       { campaignId: campaignId, clientName: clientName },
-      { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+      {
+        throwOnMissing: false,
+        allowExplicitClientWhenUnregistered: Boolean(eOpts.allowExplicitClientWhenUnregistered),
+        spreadsheet: ss
+      }
     );
   }
 
-  const props = PropertiesService.getScriptProperties();
-  const prefix = isLocal ? '' : getTrackerClientPrefix_(clientName);
+  const cleanClient = String(clientName || '').trim();
+  if (!cleanClient) {
+    return { key: '', propertyUsed: '', expectedProperty: '' };
+  }
+
+  const props = PropertiesService.getScriptProperties().getProperties();
+  const prefix = isLocal ? '' : getTrackerClientPrefix_(cleanClient);
   const expectedProperty = prefix + keys[0];
 
   for (let i = 0; i < keys.length; i++) {
     const propName = prefix + keys[i];
-    const val = props.getProperty(propName);
-    if (isTrackerValidSecret_(val)) {
-      return {
-        key: String(val).trim(),
-        propertyUsed: propName,
-        expectedProperty: expectedProperty
-      };
+    const normTarget = propName.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    for (let k in props) {
+      if (isLocal && String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
+      if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === normTarget && isTrackerValidSecret_(props[k])) {
+        return {
+          key: String(props[k]).trim(),
+          propertyUsed: k,
+          expectedProperty: expectedProperty
+        };
+      }
     }
   }
 
@@ -128,6 +155,7 @@ function parseTrackerNumber_(rawVal) {
 
 /**
  * Builds a lookup map of Campaign ID -> normalized Client key from "Campaigns" and "Campaign Configuration".
+ * Campaigns without a recorded Department are omitted rather than defaulted to Growth Target.
  */
 function buildCampaignToClientKeyMap_(ss) {
   const map = {};
@@ -141,11 +169,20 @@ function buildCampaignToClientKeyMap_(ss) {
     });
     const idIdx = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
     const deptIdx = headers.indexOf('DEPARTMENT') >= 0 ? headers.indexOf('DEPARTMENT') : 2;
+    const jsonIdx = headers.indexOf('CAMPAIGNCONFIGJSON');
+
     for (let r = 1; r < data.length; r++) {
       const cid = String(data[r][idIdx] || '').trim();
-      const dept = String(data[r][deptIdx] || '').trim();
-      if (cid) {
-        map[cid.toLowerCase()] = normalizeTrackerClientKey_(dept || (cid.toUpperCase().indexOf('PILOT') === 0 ? 'Pilot Acme' : 'Growth Target'));
+      if (!cid) continue;
+      let dept = deptIdx >= 0 ? String(data[r][deptIdx] || '').trim() : '';
+      if (!dept && jsonIdx >= 0 && data[r][jsonIdx]) {
+        try {
+          const parsed = JSON.parse(data[r][jsonIdx]);
+          if (parsed && parsed.department) dept = String(parsed.department).trim();
+        } catch (e) {}
+      }
+      if (dept) {
+        map[cid.toLowerCase()] = normalizeTrackerClientKey_(dept);
       }
     }
   }
@@ -192,8 +229,18 @@ function logApiUsage_(data) {
     }
 
     const timestamp = new Date();
-    const campaignId = data.campaignId || 'CMP-DEFAULT';
-    const clientName = resolveTrackerClientName_(ss, campaignId, data.clientName);
+    const rawCampaignId = String((data && data.campaignId) || '').trim();
+    const campaignId = rawCampaignId || 'CMP-DEFAULT';
+    let clientName = '';
+    try {
+      clientName = resolveTrackerClientName_(ss, rawCampaignId, data && data.clientName ? data.clientName : '', {
+        throwOnUnresolved: false,
+        throwOnMismatch: false,
+        allowExplicitClientWhenUnregistered: true
+      });
+    } catch (e) {}
+    if (!clientName) clientName = 'Unresolved';
+
     const serviceName = data.serviceName || 'Unknown';
     const operation = data.operation || 'API Call';
     const httpStatus = data.httpStatus || 200;
@@ -352,12 +399,23 @@ function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
 }
 
 /**
- * Computes today's spend, daily cap, and remaining budget strictly scoped to one Client / Owner.
+ * Computes today's spend, daily cap, and remaining budget strictly scoped to one verified Client / Owner.
+ * Fails closed when ownership cannot be resolved or mismatches.
  */
-function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet) {
+function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, options) {
   const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  const targetClientName = resolveTrackerClientName_(ss, campaignId, explicitClientName);
+  const opts = options || {};
+  const targetClientName = resolveTrackerClientName_(ss, campaignId, explicitClientName, {
+    throwOnUnresolved: true,
+    throwOnMismatch: true,
+    allowExplicitClientWhenUnregistered: Boolean(opts.allowExplicitClientWhenUnregistered)
+  });
+
   const targetClientKey = normalizeTrackerClientKey_(targetClientName);
+  if (!targetClientKey) {
+    throw new Error('Cannot compute client budget summary: Client / Owner could not be resolved.');
+  }
+
   const isExternalClient = (targetClientKey !== 'GROWTHTARGET');
   const clientCapProp = isExternalClient ? (getTrackerClientPrefix_(targetClientName) + 'DAILY_SPEND_CAP_USD') : '';
   const normClientCapKey = clientCapProp.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -434,13 +492,9 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet) {
         rowClientKey = normalizeTrackerClientKey_(tagMatch[1]);
       } else if (rowCampId && campaignMap[rowCampId]) {
         rowClientKey = campaignMap[rowCampId];
-      } else if (rowCampId.indexOf('pilot') === 0) {
-        rowClientKey = 'PILOTACME';
-      } else {
-        rowClientKey = 'GROWTHTARGET';
       }
 
-      if (rowClientKey === targetClientKey) {
+      if (rowClientKey && rowClientKey === targetClientKey) {
         callsToday++;
         const cost = parseFloat(data[r][7]) || 0;
         todaySpend += cost;
@@ -464,13 +518,12 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet) {
 }
 
 /**
- * Pre-Flight Guardrail: Checks today's API spend scoped strictly to the target Client / Owner.
+ * Pre-Flight Guardrail: Checks today's API spend scoped strictly to the verified Client / Owner.
+ * Fails closed when ownership cannot be resolved or mismatches.
  * Enforces cap even when API_Usage_Log is empty (e.g. $0.00 pause cap).
  */
 function checkApiBudgetGuardrails_(campaignId, explicitClientName) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  if (!ss) return;
-
   const summary = getClientBudgetSummary_(campaignId, explicitClientName, ss);
   Logger.log(
     '>>> Pre-Flight Budget Check [' + summary.clientName + ']: Today Spend = $' +
@@ -491,7 +544,9 @@ function checkApiBudgetGuardrails_(campaignId, explicitClientName) {
  * from Agent Settings or Script Properties strictly isolated per client.
  */
 function getClientNumericThresholdSetting_(ss, clientName, baseKey, defaultFallback) {
-  const isExternalClient = (normalizeTrackerClientKey_(clientName) !== 'GROWTHTARGET');
+  const targetKey = normalizeTrackerClientKey_(clientName);
+  if (!targetKey) return Number(defaultFallback) || 0;
+  const isExternalClient = (targetKey !== 'GROWTHTARGET');
   const clientProp = isExternalClient ? (getTrackerClientPrefix_(clientName) + baseKey) : '';
   const normLocalKey = String(baseKey || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const normClientKey = clientProp.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -531,11 +586,19 @@ function getClientNumericThresholdSetting_(ss, clientName, baseKey, defaultFallb
 /**
  * Reads the configured minimum verifier credits threshold for a client.
  */
-function getClientMinVerifierCredits_(ss, clientName, campaignId) {
-  const targetClientName = resolveTrackerClientName_(ss, campaignId, clientName);
+function getClientMinVerifierCredits_(ss, clientName, campaignId, options) {
+  const opts = options || {};
+  const targetClientName = resolveTrackerClientName_(ss, campaignId, clientName, {
+    throwOnMismatch: false,
+    allowExplicitClientWhenUnregistered: Boolean(opts.allowExplicitClientWhenUnregistered)
+  });
   const defaultMinCredits = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.guardrails)
     ? APP_CONFIG.guardrails.defaultMinVerifierCredits
     : 500;
+  if (!targetClientName) {
+    return { minCredits: defaultMinCredits, verifierProviderFromAgent: '' };
+  }
+
   const minCredits = getClientNumericThresholdSetting_(ss, targetClientName, 'MIN_VERIFIER_CREDITS', defaultMinCredits);
 
   let verifierProviderFromAgent = '';
@@ -563,7 +626,8 @@ function getClientMinVerifierCredits_(ss, clientName, campaignId) {
  * Resolves the notification email recipient for a Client (CLIENT_{NAME}_ALERT_EMAIL -> active user).
  */
 function getClientAlertEmail_(clientName) {
-  const isExternalClient = (normalizeTrackerClientKey_(clientName) !== 'GROWTHTARGET');
+  const key = normalizeTrackerClientKey_(clientName);
+  const isExternalClient = Boolean(key && key !== 'GROWTHTARGET');
   let alertEmail = '';
   if (isExternalClient) {
     const customAlertProp = getTrackerClientPrefix_(clientName) + 'ALERT_EMAIL';
@@ -583,7 +647,16 @@ function getClientAlertEmail_(clientName) {
  * or Email Verifier runs out of credits so the pipeline can bypass safely without halting.
  */
 function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail) {
-  const cleanClient = resolveTrackerClientName_(null, campaignId, clientName);
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  let cleanClient = '';
+  try {
+    cleanClient = resolveTrackerClientName_(ss, campaignId, clientName, {
+      throwOnMismatch: false,
+      allowExplicitClientWhenUnregistered: true
+    });
+  } catch (e) {}
+  cleanClient = cleanClient || String(clientName || '').trim() || 'Unresolved Client';
+
   const cleanService = String(serviceLabel || 'External Service').trim();
   const reason = String(reasonDetail || 'Credits or monthly quota exhausted.').trim();
   const warningText = '⚠️ OUT OF CREDITS [' + cleanClient + ' / ' + cleanService + ']: ' +
@@ -591,7 +664,7 @@ function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, re
 
   try {
     const cooldownKey = 'OUT_OF_CREDITS_' +
-      normalizeTrackerClientKey_(cleanClient) + '_' +
+      (normalizeTrackerClientKey_(cleanClient) || 'UNRESOLVED') + '_' +
       cleanService.toUpperCase().replace(/[^A-Z0-9]/g, '');
     const cache = CacheService.getScriptCache();
     if (cache && cache.get(cooldownKey)) {
@@ -771,7 +844,6 @@ function fetchSearchCreditBalance_(provider, apiKey) {
     };
   }
 
-  // Serper.dev and Custom Search do not expose a documented $0 balance endpoint
   return { supported: false, ok: true, httpStatus: 200, credits: null, error: '' };
 }
 
@@ -808,7 +880,7 @@ function fetchB2bCreditBalance_(provider, apiKey) {
       supported: true,
       ok: true,
       httpStatus: code,
-      credits: null, // Apollo does not expose remaining balance in auth/health
+      credits: null,
       note: 'Auth healthy (0 credits spent; Apollo does not expose balance via API).',
       error: ''
     };
@@ -890,7 +962,7 @@ function fetchB2bCreditBalance_(provider, apiKey) {
 }
 
 /**
- * Checks verifier balance strictly for the specified campaign/client,
+ * Checks verifier balance strictly for the specified verified campaign/client,
  * honoring per-client CLIENT_{NAME}_MIN_VERIFIER_CREDITS from Agent Settings.
  */
 function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
@@ -899,8 +971,14 @@ function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
     if (!ss) return;
 
     const activeCampId = campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
-    const clientName = resolveTrackerClientName_(ss, activeCampId, explicitClientName);
-    const isExternalClient = (normalizeTrackerClientKey_(clientName) !== 'GROWTHTARGET');
+    const clientName = resolveTrackerClientName_(ss, activeCampId, explicitClientName, {
+      throwOnUnresolved: false,
+      throwOnMismatch: false
+    });
+    const clientKey = normalizeTrackerClientKey_(clientName);
+    if (!clientKey) return;
+
+    const isExternalClient = (clientKey !== 'GROWTHTARGET');
     const minInfo = getClientMinVerifierCredits_(ss, clientName, activeCampId);
     const minCredits = minInfo.minCredits;
     let verifierProvider = minInfo.verifierProviderFromAgent || '';
@@ -962,7 +1040,7 @@ function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
 
     if (bal.credits < minCredits) {
       // Prevent duplicate alert spam within 6 hours for the same client + verifier
-      const alertCooldownKey = 'LOW_VERIFIER_ALERT_' + normalizeTrackerClientKey_(clientName) + '_' + pLow.replace(/[^a-z0-9]/g, '');
+      const alertCooldownKey = 'LOW_VERIFIER_ALERT_' + clientKey + '_' + pLow.replace(/[^a-z0-9]/g, '');
       try {
         if (CacheService.getScriptCache().get(alertCooldownKey)) {
           return;
@@ -985,10 +1063,16 @@ function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
 
 /**
  * Returns live today spend vs cap for the Control Panel meter (fast, zero external API calls).
+ * Fails closed if saved campaign ownership mismatches or lacks Department; allows unsaved
+ * campaign ID previews only when clientName is explicitly selected in ControlPanel.
  */
 function getClientBudgetSnapshot(clientName, campaignId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  const summary = getClientBudgetSummary_(campaignId || '', clientName || '', ss);
+  const cleanCid = (String(campaignId || '').trim() === '__NEW_CAMPAIGN__') ? '' : String(campaignId || '').trim();
+  const cleanClient = String(clientName || '').trim();
+  const summary = getClientBudgetSummary_(cleanCid, cleanClient, ss, {
+    allowExplicitClientWhenUnregistered: Boolean(cleanClient)
+  });
   return Object.assign({ success: true }, summary);
 }
 
@@ -996,6 +1080,7 @@ function getClientBudgetSnapshot(clientName, campaignId) {
  * Performs a $0.00 read-only Connection & Budget Audit for the active Client & Campaign.
  * Never spends AI tokens, search queries, B2B credits, or verification credits,
  * never sends email, and never returns raw secrets.
+ * Fails closed on ownership mismatch or missing Department on saved campaigns.
  */
 function runClientConnectionAndBudgetAudit(auditInput) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1005,17 +1090,54 @@ function runClientConnectionAndBudgetAudit(auditInput) {
 
   const input = (auditInput && typeof auditInput === 'object') ? auditInput : {};
   let campaignId = String(input.campaignId || '').trim();
-  if (!campaignId || campaignId === '__NEW_CAMPAIGN__') {
+  const suppliedClient = String(input.clientName || '').trim();
+
+  if (campaignId === '__NEW_CAMPAIGN__') {
+    campaignId = '';
+  } else if (!campaignId && !suppliedClient) {
     campaignId = (typeof getStudioActiveCampaignId_ === 'function') ? getStudioActiveCampaignId_() : '';
   }
 
-  const clientName = resolveTrackerClientName_(ss, campaignId, input.clientName || '');
-  const isLocal = (normalizeTrackerClientKey_(clientName) === 'GROWTHTARGET');
+  // Verify whether campaignId is an existing saved campaign or an unsaved preview ID
+  let isUnsavedPreview = false;
+  if (campaignId && typeof lookupCampaignOwnershipRecord_ === 'function') {
+    const rec = lookupCampaignOwnershipRecord_(campaignId, ss);
+    if (!rec.foundCampaign && suppliedClient) {
+      isUnsavedPreview = true;
+    }
+  }
+
+  let clientName = '';
+  try {
+    clientName = resolveTrackerClientName_(ss, campaignId, suppliedClient, {
+      throwOnUnresolved: true,
+      throwOnMismatch: true,
+      allowExplicitClientWhenUnregistered: isUnsavedPreview
+    });
+  } catch (ownErr) {
+    return {
+      success: false,
+      overallStatus: 'FAIL',
+      error: String(ownErr && ownErr.message ? ownErr.message : ownErr)
+    };
+  }
+
+  const clientKey = normalizeTrackerClientKey_(clientName);
+  if (!clientKey) {
+    return {
+      success: false,
+      overallStatus: 'FAIL',
+      error: 'Client / Owner could not be resolved.'
+    };
+  }
+
+  const isLocal = (clientKey === 'GROWTHTARGET');
   const prefix = isLocal ? '' : getTrackerClientPrefix_(clientName);
+  const auditScopeOpts = { allowExplicitClientWhenUnregistered: isUnsavedPreview };
 
   // Fill any omitted config fields from saved campaign settings
   let savedCfg = {};
-  if (typeof getSidebarInitialData === 'function' && campaignId) {
+  if (typeof getSidebarInitialData === 'function' && campaignId && !isUnsavedPreview) {
     try {
       const sData = getSidebarInitialData();
       if (sData && sData.configsMap && sData.configsMap[campaignId]) {
@@ -1037,7 +1159,7 @@ function runClientConnectionAndBudgetAudit(auditInput) {
   const senderEmail = String(input.senderEmail !== undefined ? input.senderEmail : (savedCfg.senderEmail || '')).trim();
 
   // 1. Budget Check
-  const budgetSummary = getClientBudgetSummary_(campaignId, clientName, ss);
+  const budgetSummary = getClientBudgetSummary_(campaignId, clientName, ss, auditScopeOpts);
   const budgetCheck = {
     status: budgetSummary.isOverCap ? 'FAIL' : (budgetSummary.dailyCap > 0 && budgetSummary.todaySpend >= budgetSummary.dailyCap * 0.8 ? 'WARN' : 'PASS'),
     dailyCap: budgetSummary.dailyCap,
@@ -1051,19 +1173,19 @@ function runClientConnectionAndBudgetAudit(auditInput) {
   };
 
   // 2. AI Provider Check ($0.00 /models GET)
-  const aiCheck = auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiModel);
+  const aiCheck = auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiModel, auditScopeOpts);
 
   // 3. Search API Check ($0.00 account GET or property presence)
-  const searchCheck = auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvider, searchEndpoint);
+  const searchCheck = auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvider, searchEndpoint, auditScopeOpts);
 
   // 4. B2B Database Check ($0.00 health / account GET or property presence)
-  const b2bCheck = auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvider, b2bDbEndpoint);
+  const b2bCheck = auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvider, b2bDbEndpoint, auditScopeOpts);
 
   // 5. Email Verifier Check ($0.00 credit GET)
-  const verifierCheck = auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVerifier, emailEndpoint);
+  const verifierCheck = auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVerifier, emailEndpoint, auditScopeOpts);
 
   // 6. Email Dispatch Channel Check (Read-only auth/ping)
-  const senderCheck = auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, senderProvider, senderEndpoint, senderEmail);
+  const senderCheck = auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, senderProvider, senderEndpoint, senderEmail, auditScopeOpts);
 
   const allStatuses = [
     budgetCheck.status,
@@ -1096,7 +1218,7 @@ function runClientConnectionAndBudgetAudit(auditInput) {
 /**
  * $0.00 Search API audit supporting Serper.dev, SearchAPI.io, SerpApi, Custom HTTPS, and None.
  */
-function auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvider, searchEndpoint) {
+function auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvider, searchEndpoint, auditScopeOpts) {
   const provider = String(searchProvider || 'None (AI Grounding Only)').trim();
   const pLow = provider.toLowerCase();
   const prefix = isLocal ? '' : getTrackerClientPrefix_(clientName);
@@ -1127,7 +1249,7 @@ function auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvi
     candidateKeys = [serperProp];
   }
 
-  const resolved = resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss);
+  const resolved = resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss, auditScopeOpts);
   const expectedProp = resolved.expectedProperty || (prefix + candidateKeys[0]);
 
   if (!resolved.key) {
@@ -1230,13 +1352,13 @@ function auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvi
  * Legacy wrapper retained for backward compatibility with older checks.
  */
 function auditSerperConnection_(ss, clientName, campaignId, isLocal) {
-  return auditSearchConnection_(ss, clientName, campaignId, isLocal, 'Serper.dev (Google Search)', '');
+  return auditSearchConnection_(ss, clientName, campaignId, isLocal, 'Serper.dev (Google Search)', '', { allowExplicitClientWhenUnregistered: true });
 }
 
 /**
  * Audits a single B2B Database provider at $0.00.
  */
-function auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, providerName, customEndpoint) {
+function auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, providerName, customEndpoint, auditScopeOpts) {
   const pLow = String(providerName || '').toLowerCase();
   const prefix = isLocal ? '' : getTrackerClientPrefix_(clientName);
 
@@ -1246,7 +1368,7 @@ function auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, providerNa
   else if (pLow.indexOf('people data labs') >= 0 || pLow === 'pdl') candidateKeys = ['PDL_API_KEY'];
   else candidateKeys = ['CUSTOM_B2B_API_KEY', 'B2B_DB_API_KEY'];
 
-  const resolved = resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss);
+  const resolved = resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss, auditScopeOpts);
   const expectedProp = resolved.expectedProperty || (prefix + candidateKeys[0]);
 
   if (!resolved.key) {
@@ -1352,7 +1474,7 @@ function auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, providerNa
 /**
  * $0.00 B2B Database audit supporting single providers, Auto Waterfall, Custom HTTPS, and None.
  */
-function auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvider, b2bDbEndpoint) {
+function auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvider, b2bDbEndpoint, auditScopeOpts) {
   const provider = String(b2bDbProvider || 'None').trim();
   const pLow = provider.toLowerCase();
 
@@ -1373,7 +1495,7 @@ function auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvide
       ? APP_CONFIG.b2bAutoWaterfallOrder
       : ['Apollo.io', 'Hunter.io', 'People Data Labs'];
     const checks = order.map(function(name) {
-      return auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, name, '');
+      return auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, name, '', auditScopeOpts);
     });
 
     const configuredChecks = checks.filter(function(c) { return c.propertyUsed; });
@@ -1411,21 +1533,13 @@ function auditB2bDbConnection_(ss, clientName, campaignId, isLocal, b2bDbProvide
     };
   }
 
-  return auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, provider, b2bDbEndpoint);
+  return auditSingleB2bProvider_(ss, clientName, campaignId, isLocal, provider, b2bDbEndpoint, auditScopeOpts);
 }
 
-function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiModel) {
+function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiModel, auditScopeOpts) {
   const isOpenAi = aiProvider.indexOf('OPENAI') >= 0;
   const baseKey = isOpenAi ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY';
-  let resolved = { key: '', propertyUsed: '', expectedProperty: (isLocal ? baseKey : getTrackerClientPrefix_(clientName) + baseKey) };
-
-  if (typeof resolveClientScopedSecret_ === 'function') {
-    resolved = resolveClientScopedSecret_(
-      [baseKey],
-      { campaignId: campaignId, clientName: clientName },
-      { throwOnMissing: false, allowAgentSettingsForLocal: isLocal, spreadsheet: ss }
-    );
-  }
+  const resolved = resolveTrackerSecret_([baseKey], campaignId, clientName, isLocal, ss, auditScopeOpts);
 
   if (!resolved.key) {
     return {
@@ -1433,7 +1547,7 @@ function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiM
       provider: isOpenAi ? 'OPENAI' : 'GEMINI',
       model: aiModel,
       propertyUsed: '',
-      message: 'Missing ' + resolved.expectedProperty + ' in Script Properties.'
+      message: 'Missing ' + (resolved.expectedProperty || (isLocal ? baseKey : getTrackerClientPrefix_(clientName) + baseKey)) + ' in Script Properties.'
     };
   }
 
@@ -1510,7 +1624,7 @@ function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiM
   }
 }
 
-function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVerifier, emailEndpoint) {
+function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVerifier, emailEndpoint, auditScopeOpts) {
   const provider = String(emailVerifier || 'ZeroBounce').trim();
   const pLow = provider.toLowerCase();
 
@@ -1532,16 +1646,10 @@ function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVeri
   else if (pLow.indexOf('custom') >= 0) candidateKeys.push('CUSTOM_VERIFIER_API_KEY');
   candidateKeys.push('VERIFIER_API_KEY', 'EMAIL_VERIFICATION_API_KEY');
 
-  let resolved = { key: '', propertyUsed: '', expectedProperty: (isLocal ? candidateKeys[0] : getTrackerClientPrefix_(clientName) + candidateKeys[0]) };
-  if (typeof resolveClientScopedSecret_ === 'function') {
-    resolved = resolveClientScopedSecret_(
-      candidateKeys,
-      { campaignId: campaignId, clientName: clientName },
-      { throwOnMissing: false, allowAgentSettingsForLocal: isLocal, spreadsheet: ss }
-    );
-  }
+  const resolved = resolveTrackerSecret_(candidateKeys, campaignId, clientName, isLocal, ss, auditScopeOpts);
+  const expectedProp = resolved.expectedProperty || (isLocal ? candidateKeys[0] : getTrackerClientPrefix_(clientName) + candidateKeys[0]);
 
-  const minInfo = getClientMinVerifierCredits_(ss, clientName, campaignId);
+  const minInfo = getClientMinVerifierCredits_(ss, clientName, campaignId, auditScopeOpts);
   const minCredits = minInfo.minCredits;
 
   if (!resolved.key) {
@@ -1551,7 +1659,7 @@ function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVeri
       credits: null,
       minCredits: minCredits,
       propertyUsed: '',
-      message: 'Missing ' + resolved.expectedProperty + ' (or _VERIFIER_API_KEY) — pipeline will bypass verifier & queue fallback as unverified.'
+      message: 'Missing ' + expectedProp + ' (or _VERIFIER_API_KEY) — pipeline will bypass verifier & queue fallback as unverified.'
     };
   }
 
@@ -1623,7 +1731,7 @@ function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVeri
   }
 }
 
-function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, senderProvider, senderEndpoint, senderEmail) {
+function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, senderProvider, senderEndpoint, senderEmail, auditScopeOpts) {
   const provLow = String(senderProvider || '').toLowerCase();
 
   // 1. Microsoft 365
@@ -1637,9 +1745,12 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
       };
     }
     try {
-      const tenantId = (typeof getSenderApiKey_ === 'function') ? getSenderApiKey_('MS_TENANT_ID', ss, { campaignId: campaignId, clientName: clientName }) : '';
-      const clientId = (typeof getSenderApiKey_ === 'function') ? getSenderApiKey_('MS_CLIENT_ID', ss, { campaignId: campaignId, clientName: clientName }) : '';
-      const clientSecret = (typeof getSenderApiKey_ === 'function') ? getSenderApiKey_('MS_CLIENT_SECRET', ss, { campaignId: campaignId, clientName: clientName }) : '';
+      const tRes = resolveTrackerSecret_(['MS_TENANT_ID'], campaignId, clientName, isLocal, ss, auditScopeOpts);
+      const cRes = resolveTrackerSecret_(['MS_CLIENT_ID'], campaignId, clientName, isLocal, ss, auditScopeOpts);
+      const sRes = resolveTrackerSecret_(['MS_CLIENT_SECRET'], campaignId, clientName, isLocal, ss, auditScopeOpts);
+      const tenantId = tRes.key || '';
+      const clientId = cRes.key || '';
+      const clientSecret = sRes.key || '';
 
       if (!tenantId || !clientId || !clientSecret) {
         return {
@@ -1715,8 +1826,8 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
 
     // External Client Workspace Relay
     try {
-      const urlRes = resolveClientScopedSecret_(['GMAIL_RELAY_URL'], { campaignId: campaignId, clientName: clientName }, { throwOnMissing: false, spreadsheet: ss });
-      const secRes = resolveClientScopedSecret_(['GMAIL_RELAY_SECRET'], { campaignId: campaignId, clientName: clientName }, { throwOnMissing: false, spreadsheet: ss });
+      const urlRes = resolveTrackerSecret_(['GMAIL_RELAY_URL'], campaignId, clientName, false, ss, auditScopeOpts);
+      const secRes = resolveTrackerSecret_(['GMAIL_RELAY_SECRET'], campaignId, clientName, false, ss, auditScopeOpts);
 
       if (!urlRes.key || !secRes.key) {
         return {
@@ -1777,9 +1888,9 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
 
   // 3. Smartlead
   if (provLow.indexOf('smartlead') >= 0) {
-    const keyRes = resolveClientScopedSecret_(['SMARTLEAD_API_KEY'], { campaignId: campaignId, clientName: clientName }, { throwOnMissing: false, allowAgentSettingsForLocal: isLocal, spreadsheet: ss });
+    const keyRes = resolveTrackerSecret_(['SMARTLEAD_API_KEY'], campaignId, clientName, isLocal, ss, auditScopeOpts);
     if (!keyRes.key) {
-      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: 'Missing ' + keyRes.expectedProperty + ' in Script Properties.' };
+      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: 'Missing ' + (keyRes.expectedProperty || prefix + 'SMARTLEAD_API_KEY') + ' in Script Properties.' };
     }
     if (!senderEndpoint) {
       return { status: 'FAIL', provider: senderProvider, mailbox: '', message: 'Smartlead Campaign ID is blank in Email Sender Endpoint.' };
@@ -1803,9 +1914,9 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
 
   // 4. Instantly
   if (provLow.indexOf('instantly') >= 0) {
-    const keyRes = resolveClientScopedSecret_(['INSTANTLY_API_KEY'], { campaignId: campaignId, clientName: clientName }, { throwOnMissing: false, allowAgentSettingsForLocal: isLocal, spreadsheet: ss });
+    const keyRes = resolveTrackerSecret_(['INSTANTLY_API_KEY'], campaignId, clientName, isLocal, ss, auditScopeOpts);
     if (!keyRes.key) {
-      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: 'Missing ' + keyRes.expectedProperty + ' in Script Properties.' };
+      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: 'Missing ' + (keyRes.expectedProperty || prefix + 'INSTANTLY_API_KEY') + ' in Script Properties.' };
     }
     if (!senderEndpoint) {
       return { status: 'FAIL', provider: senderProvider, mailbox: '', message: 'Instantly Campaign ID is blank in Email Sender Endpoint.' };
@@ -1832,7 +1943,7 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
     let webhookUrl = senderEndpoint;
     let propLabel = 'Campaign Endpoint';
     if (!webhookUrl) {
-      const urlRes = resolveClientScopedSecret_(['WEBHOOK_URL', 'EMAIL_SENDER_WEBHOOK_URL'], { campaignId: campaignId, clientName: clientName }, { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss });
+      const urlRes = resolveTrackerSecret_(['WEBHOOK_URL', 'EMAIL_SENDER_WEBHOOK_URL'], campaignId, clientName, isLocal, ss, auditScopeOpts);
       webhookUrl = urlRes.key || '';
       propLabel = urlRes.propertyUsed || (prefix + 'WEBHOOK_URL');
     }

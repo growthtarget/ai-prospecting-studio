@@ -112,11 +112,11 @@ function isStudioValidSecretValue_(val) {
 
 /**
  * Identifies whether a Client / Owner name refers to the local/agency brand ("Growth Target").
- * Local brand runs use default Script Properties; any other client enforces strict CLIENT_{NAME}_ isolation.
+ * Empty/unresolved names MUST return false (fail-closed) so unresolved ownership never uses agency keys.
  */
 function isLocalAgencyClient_(clientName) {
   const clean = String(clientName || '').trim();
-  if (!clean) return true;
+  if (!clean) return false;
   const norm = normalizeStudioKey(clean);
   return (
     norm === 'GROWTHTARGET' ||
@@ -124,6 +124,17 @@ function isLocalAgencyClient_(clientName) {
     norm === 'AGENCY' ||
     norm === 'DEFAULT'
   );
+}
+
+/**
+ * Compares two Client / Owner labels safely (case-insensitive, treats local agency aliases consistently).
+ */
+function clientNamesMatch_(a, b) {
+  const cleanA = String(a || '').trim();
+  const cleanB = String(b || '').trim();
+  if (!cleanA || !cleanB) return false;
+  if (isLocalAgencyClient_(cleanA) && isLocalAgencyClient_(cleanB)) return true;
+  return normalizeStudioKey(cleanA) === normalizeStudioKey(cleanB);
 }
 
 /**
@@ -213,71 +224,156 @@ function findDashboardRollupLayout_(dashSheet) {
 }
 
 /**
- * Resolves the exact Client / Owner name associated with a Campaign ID.
- * Priority: explicit clientName -> Campaigns tab (Col C) -> Campaign Configuration (if ID matches) -> Growth Target.
+ * Looks up a Campaign ID in "Campaign Configuration" only if CAMPAIGN_ID matches campaignId.
  */
-function resolveCampaignClientName_(campaignId, explicitClientName, spreadsheet) {
-  if (explicitClientName && String(explicitClientName).trim()) {
-    return String(explicitClientName).trim();
-  }
-
-  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+function lookupCampaignConfigClientName_(campaignId, ss) {
   const cid = String(campaignId || '').trim();
+  if (!cid || !ss) return { foundCampaign: false, clientName: '', source: '' };
 
-  if (ss && cid) {
-    const campSheet = ss.getSheetByName('Campaigns');
-    if (campSheet && campSheet.getLastRow() > 1) {
-      const cData = campSheet.getDataRange().getValues();
-      const headers = cData[0].map(function(h) { return normalizeStudioKey(h); });
-      const idIdx = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
-      const deptIdx = headers.indexOf('DEPARTMENT') >= 0 ? headers.indexOf('DEPARTMENT') : 2;
-      const jsonIdx = headers.indexOf('CAMPAIGNCONFIGJSON');
-
-      for (let r = 1; r < cData.length; r++) {
-        if (String(cData[r][idIdx] || '').trim().toLowerCase() === cid.toLowerCase()) {
-          if (cData[r][deptIdx] && String(cData[r][deptIdx]).trim()) {
-            return String(cData[r][deptIdx]).trim();
-          }
-          if (jsonIdx >= 0 && cData[r][jsonIdx]) {
-            try {
-              const parsed = JSON.parse(cData[r][jsonIdx]);
-              if (parsed && parsed.department) return String(parsed.department).trim();
-            } catch (e) {}
-          }
-        }
-      }
-    }
-
-    const cfgSheet = ss.getSheetByName('Campaign Configuration');
-    if (cfgSheet && cfgSheet.getLastRow() > 1) {
-      const cfgData = cfgSheet.getDataRange().getValues();
-      const dict = {};
-      for (let r = 1; r < cfgData.length; r++) {
-        const k = normalizeStudioKey(cfgData[r][0]);
-        if (k) dict[k] = cfgData[r][1];
-      }
-      const cfgId = String(dict['CAMPAIGNID'] || '').trim();
-      if (cfgId && cfgId.toLowerCase() === cid.toLowerCase()) {
-        const cfgDept = String(dict['DEPARTMENT'] || dict['CLIENTOWNER'] || dict['CLIENT'] || '').trim();
-        if (cfgDept) return cfgDept;
-      }
-    }
+  const cfgSheet = ss.getSheetByName('Campaign Configuration');
+  if (!cfgSheet || cfgSheet.getLastRow() <= 1) {
+    return { foundCampaign: false, clientName: '', source: '' };
   }
 
-  if (cid && cid.toUpperCase().indexOf('PILOT') === 0) {
-    return 'Pilot Acme';
+  const cfgData = cfgSheet.getDataRange().getValues();
+  const dict = {};
+  for (let r = 1; r < cfgData.length; r++) {
+    const k = normalizeStudioKey(cfgData[r][0]);
+    if (k) dict[k] = cfgData[r][1];
   }
 
-  return 'Growth Target';
+  const cfgId = String(dict['CAMPAIGNID'] || '').trim();
+  if (cfgId && cfgId.toLowerCase() === cid.toLowerCase()) {
+    const cfgDept = String(dict['DEPARTMENT'] || dict['CLIENTOWNER'] || dict['CLIENT'] || '').trim();
+    return {
+      foundCampaign: true,
+      clientName: cfgDept,
+      source: cfgDept ? 'Campaign Configuration' : 'Campaign Configuration (Missing Department)'
+    };
+  }
+
+  return { foundCampaign: false, clientName: '', source: '' };
 }
 
 /**
- * Universal Strict Credential Resolver (ZERO fallback for external client campaigns).
+ * Looks up authoritative campaign ownership from "Campaigns" (Col C / Col AA JSON)
+ * and matching "Campaign Configuration". Never guesses or falls back to Growth Target.
+ */
+function lookupCampaignOwnershipRecord_(campaignId, spreadsheet) {
+  const cid = String(campaignId || '').trim();
+  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!cid || !ss) {
+    return { foundCampaign: false, clientName: '', source: '' };
+  }
+
+  const cidLower = cid.toLowerCase();
+  const campSheet = ss.getSheetByName('Campaigns');
+  if (campSheet && campSheet.getLastRow() > 1) {
+    const cData = campSheet.getDataRange().getValues();
+    const headers = cData[0].map(function(h) { return normalizeStudioKey(h); });
+    const idIdx = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
+    const deptIdx = headers.indexOf('DEPARTMENT') >= 0 ? headers.indexOf('DEPARTMENT') : 2;
+    const jsonIdx = headers.indexOf('CAMPAIGNCONFIGJSON');
+
+    for (let r = 1; r < cData.length; r++) {
+      if (String(cData[r][idIdx] || '').trim().toLowerCase() === cidLower) {
+        const directDept = deptIdx >= 0 ? String(cData[r][deptIdx] || '').trim() : '';
+        if (directDept) {
+          return { foundCampaign: true, clientName: directDept, source: 'Campaigns' };
+        }
+        if (jsonIdx >= 0 && cData[r][jsonIdx]) {
+          try {
+            const parsed = JSON.parse(cData[r][jsonIdx]);
+            if (parsed && parsed.department && String(parsed.department).trim()) {
+              return { foundCampaign: true, clientName: String(parsed.department).trim(), source: 'Campaigns JSON' };
+            }
+          } catch (e) {}
+        }
+        const cfgMatch = lookupCampaignConfigClientName_(cid, ss);
+        if (cfgMatch.foundCampaign && cfgMatch.clientName) {
+          return cfgMatch;
+        }
+        return { foundCampaign: true, clientName: '', source: 'Campaigns (Missing Department)' };
+      }
+    }
+  }
+
+  return lookupCampaignConfigClientName_(cid, ss);
+}
+
+/**
+ * Resolves the authoritative Client / Owner name associated with a Campaign ID.
+ * FAIL-CLOSED DESIGN:
+ * - Always checks Campaigns / matching Campaign Configuration BEFORE trusting explicitClientName.
+ * - Throws immediately if an existing campaign record conflicts with explicitClientName.
+ * - Never falls back to "Growth Target" on stale/invalid IDs, missing Department, or missing context.
+ *
+ * @param {string} campaignId Campaign ID (empty only for explicitly client-level operations)
+ * @param {string} [explicitClientName] Optional caller-supplied Client / Owner
+ * @param {Spreadsheet} [spreadsheet] Optional spreadsheet reference
+ * @param {Object} [options] Optional { throwOnUnresolved, throwOnMismatch, allowExplicitClientWhenUnregistered }
+ * @return {string} Authoritative Client / Owner name, or '' if unresolved (when non-throwing)
+ */
+function resolveCampaignClientName_(campaignId, explicitClientName, spreadsheet, options) {
+  const opts = options || {};
+  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const cid = String(campaignId || '').trim();
+  const supplied = String(explicitClientName || '').trim();
+
+  if (cid) {
+    const rec = lookupCampaignOwnershipRecord_(cid, ss);
+    if (rec.foundCampaign) {
+      if (!rec.clientName) {
+        const missingDeptMsg = 'Campaign "' + cid + '" exists in ' + rec.source +
+          ' without a Client / Owner ("Department"). Assign a valid Department in Campaigns before running.';
+        if (opts.throwOnUnresolved) {
+          throw new Error(missingDeptMsg);
+        }
+        return '';
+      }
+      if (supplied && !clientNamesMatch_(rec.clientName, supplied)) {
+        const mismatchMsg = 'Ownership mismatch for Campaign "' + cid + '": recorded owner is "' +
+          rec.clientName + '", but caller supplied "' + supplied + '".';
+        if (opts.throwOnMismatch !== false) {
+          throw new Error(mismatchMsg);
+        }
+        return '';
+      }
+      return rec.clientName;
+    }
+
+    // Campaign ID was supplied, but no saved campaign record was found.
+    if (opts.allowExplicitClientWhenUnregistered === true && supplied) {
+      return supplied;
+    }
+
+    const notFoundMsg = 'Campaign "' + cid + '" was not found in Campaigns or Campaign Configuration; ownership cannot be verified.';
+    if (opts.throwOnUnresolved) {
+      throw new Error(notFoundMsg);
+    }
+    return '';
+  }
+
+  // Client-level operation with no campaignId (e.g. mailbox relay sync, local audit, budget widget)
+  if (supplied) {
+    return supplied;
+  }
+
+  if (opts.throwOnUnresolved) {
+    throw new Error('Cannot resolve client ownership: neither Campaign ID nor Client / Owner was provided.');
+  }
+  return '';
+}
+
+/**
+ * Universal Strict Credential Resolver (ZERO fallback for external clients or unresolved ownership).
+ * Reads exclusively from Apps Script Script Properties (server-side encrypted).
+ * Never accepts UserProperties or plain-text sheet cells, and never falls back to Growth Target.
  *
  * @param {Array<string>|string} basePropertyNames Candidate Script Property base names (e.g. ['GEMINI_API_KEY'])
  * @param {Object|string} context Campaign/client context ({ campaignId, clientName }) or campaignId string
- * @param {Object} [options] Optional controls: { serviceLabel, throwOnMissing, allowAgentSettingsForLocal }
- * @return {Object} { key, clientName, isLocal, propertyUsed, expectedProperty }
+ * @param {Object} [options] Optional controls: { serviceLabel, throwOnMissing, allowExplicitClientWhenUnregistered, spreadsheet }
+ * @return {Object} { key, clientName, isLocal, propertyUsed, expectedProperty, ownershipError }
  */
 function resolveClientScopedSecret_(basePropertyNames, context, options) {
   const bases = Array.isArray(basePropertyNames) ? basePropertyNames : [basePropertyNames];
@@ -287,22 +383,62 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
     : { campaignId: context ? String(context) : '' };
 
   const ss = opts.spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  const resolvedCampaignId = ctx.campaignId || getStudioActiveCampaignId_();
-  const clientName = resolveCampaignClientName_(resolvedCampaignId, ctx.clientName, ss);
-  const isLocal = isLocalAgencyClient_(clientName);
+  const rawCampaignId = String(ctx.campaignId || '').trim();
+  const explicitClient = String(ctx.clientName || '').trim();
 
+  let clientName = '';
+  let ownershipError = '';
+
+  try {
+    clientName = resolveCampaignClientName_(rawCampaignId, explicitClient, ss, {
+      throwOnUnresolved: true,
+      throwOnMismatch: true,
+      allowExplicitClientWhenUnregistered: Boolean(opts.allowExplicitClientWhenUnregistered)
+    });
+  } catch (ownErr) {
+    ownershipError = String(ownErr && ownErr.message ? ownErr.message : ownErr);
+    // Ownership mismatch on an existing campaign is ALWAYS fatal (fail closed).
+    if (ownershipError.indexOf('Ownership mismatch') >= 0 || opts.throwOnMissing) {
+      throw new Error(
+        ownershipError + ' (Fail-closed client isolation active — Growth Target keys are never used as fallback.)'
+      );
+    }
+    return {
+      key: '',
+      clientName: '',
+      isLocal: false,
+      propertyUsed: '',
+      expectedProperty: '',
+      ownershipError: ownershipError
+    };
+  }
+
+  if (!clientName) {
+    const emptyErr = 'Client ownership could not be resolved.';
+    if (opts.throwOnMissing) {
+      throw new Error(emptyErr + ' (Fail-closed client isolation active.)');
+    }
+    return {
+      key: '',
+      clientName: '',
+      isLocal: false,
+      propertyUsed: '',
+      expectedProperty: '',
+      ownershipError: emptyErr
+    };
+  }
+
+  const isLocal = isLocalAgencyClient_(clientName);
   const scriptProps = PropertiesService.getScriptProperties().getProperties();
-  const userProps = PropertiesService.getUserProperties().getProperties();
 
   if (!isLocal) {
-    // STRICT EXTERNAL CLIENT MODE: Only CLIENT_{CLIENT_NAME}_{BASE_KEY} is allowed. Zero local fallback!
+    // STRICT EXTERNAL CLIENT MODE: Only CLIENT_{CLIENT_NAME}_{BASE_KEY} in Script Properties is allowed. Zero fallback!
     const prefix = normalizeClientPropertyPrefix_(clientName);
     const expectedProperty = prefix + bases[0];
     const normTargets = bases.map(function(b) {
       return normalizeStudioKey(prefix + b);
     });
 
-    // 1. Check Script Properties (preferred encrypted store)
     for (let k in scriptProps) {
       if (normTargets.indexOf(normalizeStudioKey(k)) >= 0 && isStudioValidSecretValue_(scriptProps[k])) {
         return {
@@ -310,20 +446,8 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
           clientName: clientName,
           isLocal: false,
           propertyUsed: k,
-          expectedProperty: expectedProperty
-        };
-      }
-    }
-
-    // 2. Check User Properties (client-prefixed only)
-    for (let k in userProps) {
-      if (normTargets.indexOf(normalizeStudioKey(k)) >= 0 && isStudioValidSecretValue_(userProps[k])) {
-        return {
-          key: String(userProps[k]).trim(),
-          clientName: clientName,
-          isLocal: false,
-          propertyUsed: k,
-          expectedProperty: expectedProperty
+          expectedProperty: expectedProperty,
+          ownershipError: ''
         };
       }
     }
@@ -342,11 +466,12 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
       clientName: clientName,
       isLocal: false,
       propertyUsed: '',
-      expectedProperty: expectedProperty
+      expectedProperty: expectedProperty,
+      ownershipError: ''
     };
   }
 
-  // LOCAL AGENCY MODE ("Growth Target"): Check default keys, explicitly ignoring any CLIENT_* keys
+  // LOCAL AGENCY MODE ("Growth Target"): Check default Script Properties only, ignoring any CLIENT_* keys
   const normBases = bases.map(function(b) { return normalizeStudioKey(b); });
 
   for (let k in scriptProps) {
@@ -357,44 +482,18 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
         clientName: clientName,
         isLocal: true,
         propertyUsed: k,
-        expectedProperty: bases[0]
+        expectedProperty: bases[0],
+        ownershipError: ''
       };
     }
   }
 
-  for (let k in userProps) {
-    if (String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
-    if (normBases.indexOf(normalizeStudioKey(k)) >= 0 && isStudioValidSecretValue_(userProps[k])) {
-      return {
-        key: String(userProps[k]).trim(),
-        clientName: clientName,
-        isLocal: true,
-        propertyUsed: k,
-        expectedProperty: bases[0]
-      };
-    }
-  }
-
-  if (opts.allowAgentSettingsForLocal !== false && ss) {
-    const agentSheet = ss.getSheetByName('Agent Settings');
-    if (agentSheet && agentSheet.getLastRow() > 1) {
-      const data = agentSheet.getDataRange().getValues();
-      for (let r = 1; r < data.length; r++) {
-        const settingKey = normalizeStudioKey(data[r][1] || data[r][0]);
-        if (normBases.indexOf(settingKey) >= 0) {
-          const val = String(data[r][2] !== undefined ? data[r][2] : '').trim();
-          if (isStudioValidSecretValue_(val)) {
-            return {
-              key: val,
-              clientName: clientName,
-              isLocal: true,
-              propertyUsed: 'Agent Settings:' + String(data[r][1] || data[r][0]),
-              expectedProperty: bases[0]
-            };
-          }
-        }
-      }
-    }
+  if (opts.throwOnMissing) {
+    const label = opts.serviceLabel || bases[0];
+    throw new Error(
+      'Missing local agency credential for "' + clientName + '" (' + label + '). ' +
+      'Set Script Property "' + bases[0] + '" in Project Settings > Script Properties.'
+    );
   }
 
   return {
@@ -402,7 +501,8 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
     clientName: clientName,
     isLocal: true,
     propertyUsed: '',
-    expectedProperty: bases[0]
+    expectedProperty: bases[0],
+    ownershipError: ''
   };
 }
 
@@ -491,6 +591,9 @@ function filterCampaignsSheetByClient_(ss, clientName) {
   const campSheet = spreadsheet.getSheetByName('Campaigns');
   if (!campSheet) return;
 
+  const cleanClient = String(clientName || '').trim();
+  if (!cleanClient) return;
+
   const expectedLastRow = campSheet.getLastRow();
   const expectedLastCol = campSheet.getLastColumn();
   if (expectedLastRow <= 1 || expectedLastCol < 1) {
@@ -513,7 +616,6 @@ function filterCampaignsSheetByClient_(ss, clientName) {
   }
   if (deptColIndex === -1) return;
 
-  const cleanClient = String(clientName || '').trim() || 'Growth Target';
   const targetLower = cleanClient.toLowerCase();
   const numDataRows = expectedLastRow - 1;
 
@@ -564,6 +666,9 @@ function filterDashboardRollupByClient_(ss, clientName) {
 
   const dashSheet = spreadsheet.getSheetByName('Dashboard');
   if (!dashSheet) return;
+
+  const cleanClient = String(clientName || '').trim();
+  if (!cleanClient) return;
 
   let headerRow = -1;
   let deptColIndex = 3;
@@ -617,7 +722,6 @@ function filterDashboardRollupByClient_(ss, clientName) {
     return;
   }
 
-  const cleanClient = String(clientName || '').trim() || 'Growth Target';
   const targetLower = cleanClient.toLowerCase();
   const numDataRows = dataLastRow - headerRow;
 
@@ -735,7 +839,10 @@ function addClientAccountToSettings(clientName) {
  * Client / Owner — including 0-campaign clients.
  */
 function filterAgentSettingsForClientWorkspace(clientName) {
-  const cleanClient = String(clientName || '').trim() || 'Growth Target';
+  const cleanClient = String(clientName || '').trim();
+  if (!cleanClient) {
+    return { success: false, message: 'Client / Owner name is required.' };
+  }
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) {
     return { success: false, message: 'No active spreadsheet found.' };
@@ -1107,21 +1214,22 @@ function updateDashboardStatusOnly_(cid, newStatus) {
 /**
  * Collision-proof Active Campaign ID getter.
  * Reads directly from Dashboard Cell B2 or Campaign Configuration.
+ * Returns '' if no active campaign is configured (never guesses a hardcoded campaign ID).
  */
 function getStudioActiveCampaignId_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  if (!ss) return 'CMP-005';
+  if (!ss) return '';
   const dashSheet = ss.getSheetByName('Dashboard');
   if (dashSheet) {
     const b2 = String(dashSheet.getRange('B2').getValue() || '').trim();
-    if (b2 && b2 !== 'Select Campaign' && b2 !== 'No Active Campaign') return b2;
+    if (b2 && b2 !== 'Select Campaign' && b2 !== 'No Active Campaign' && b2 !== 'None') return b2;
   }
   const configSheet = ss.getSheetByName('Campaign Configuration');
   if (configSheet && configSheet.getLastRow() > 1) {
     const cId = String(configSheet.getRange(2, 2).getValue() || '').trim();
-    if (cId) return cId;
+    if (cId && cId !== 'None') return cId;
   }
-  return 'CMP-005';
+  return '';
 }
 
 /**
@@ -1183,8 +1291,7 @@ function findPersonaMapperSettingsSheet(ss) {
 
 /**
  * Client-scoped API Key resolver.
- * Delegates to resolveClientScopedSecret_ so external clients strictly require
- * CLIENT_{NAME}_{KEY} and Growth Target safely uses default keys (never CLIENT_*).
+ * Delegates to resolveClientScopedSecret_ (Script Properties only, fail-closed on unresolved ownership).
  */
 function getStudioApiKey(provider, context) {
   const norm = String(provider || '').toUpperCase();
@@ -1193,8 +1300,7 @@ function getStudioApiKey(provider, context) {
     : 'GEMINI_API_KEY';
 
   const res = resolveClientScopedSecret_([baseKey], context || {}, {
-    throwOnMissing: false,
-    allowAgentSettingsForLocal: true
+    throwOnMissing: false
   });
   return res.key || '';
 }
@@ -1408,7 +1514,7 @@ function getSidebarInitialData() {
   if (activeCampaignId && configsMap[activeCampaignId]) {
     const c = configsMap[activeCampaignId];
     if (activeConfigDict['CAMPAIGNNAME']) c.name = String(activeConfigDict['CAMPAIGNNAME']);
-    if (activeConfigDict['DEPARTMENT']) c.department = String(activeConfigDict['DEPARTMENT']);
+    if (activeConfigDict['DEPARTMENT'] && !c.department) c.department = String(activeConfigDict['DEPARTMENT']);
     if (activeConfigDict['MAXCOMPANIES']) c.limit = Number(activeConfigDict['MAXCOMPANIES']) || 5;
     if (activeConfigDict['EMAILVERIFICATIONPROVIDER']) c.emailVerifier = String(activeConfigDict['EMAILVERIFICATIONPROVIDER']);
     if (activeConfigDict['EMAILSENDERPROVIDER']) c.emailSenderProvider = String(activeConfigDict['EMAILSENDERPROVIDER']);
@@ -1436,7 +1542,7 @@ function getSidebarInitialData() {
   return {
     campaigns: campaignsList,
     configsMap: configsMap,
-    activeCampaignId: activeCampaignId || (campaignsList.length > 0 ? campaignsList[0].id : 'CMP-005'),
+    activeCampaignId: activeCampaignId || (campaignsList.length > 0 ? campaignsList[0].id : ''),
     clients: getRegisteredClientsList_(ss),
     inactiveClients: getInactiveClientsList_(ss)
   };
@@ -1462,6 +1568,13 @@ function selectAndActivateCampaign(cid) {
     ? Object.assign({}, sidebarData.configsMap[cid])
     : { id: cid, name: cid };
 
+  if (!config.department) {
+    config.department = resolveCampaignClientName_(cid, '', ss);
+  }
+  if (!config.department) {
+    throw new Error('Cannot activate campaign "' + cid + '": Client / Owner ("Department") is missing in Campaigns.');
+  }
+
   studioDirectSaveCampaignPipeline(config, true);
 
   return {
@@ -1486,9 +1599,16 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) throw new Error('No active spreadsheet found.');
 
-  const campId = payload.id;
+  const campId = String(payload.id).trim();
   const campName = payload.name || campId;
-  const clientOwner = String(payload.department || '').trim() || 'Growth Target';
+  let clientOwner = String(payload.department || '').trim();
+
+  if (!clientOwner) {
+    clientOwner = resolveCampaignClientName_(campId, '', ss);
+  }
+  if (!clientOwner) {
+    throw new Error('Client / Owner (Department) is required to save or activate campaign "' + campId + '".');
+  }
 
   const existingJson = readCampaignExtendedJson_(ss, campId);
   const searchProvider = String(
@@ -1799,6 +1919,9 @@ function resolveDashboardSearchStatus_(ss, cid, clientName, isLocal, searchProvi
   if (!cleanProv || pLow === 'none' || pLow.indexOf('ai grounding') >= 0) {
     return { display: 'None (AI Grounding Only)', status: 'AI Grounding Active' };
   }
+  if (!clientName) {
+    return { display: cleanProv, status: 'Unresolved Campaign Owner' };
+  }
 
   let candidateKeys = [];
   if (pLow.indexOf('searchapi') >= 0) {
@@ -1814,8 +1937,12 @@ function resolveDashboardSearchStatus_(ss, cid, clientName, isLocal, searchProvi
   const keyInfo = resolveClientScopedSecret_(
     candidateKeys,
     { campaignId: cid, clientName: clientName },
-    { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+    { throwOnMissing: false, spreadsheet: ss }
   );
+
+  if (keyInfo.ownershipError) {
+    return { display: cleanProv, status: 'Unresolved Campaign Owner' };
+  }
 
   if (pLow.indexOf('custom') >= 0) {
     const validEndpoint = Boolean(searchEndpoint && /^https:\/\//i.test(searchEndpoint));
@@ -1845,6 +1972,9 @@ function resolveDashboardB2bStatus_(ss, cid, clientName, isLocal, b2bDbProvider,
   if (!cleanProv || pLow === 'none') {
     return { display: 'None', status: 'Optional' };
   }
+  if (!clientName) {
+    return { display: cleanProv, status: 'Unresolved Campaign Owner' };
+  }
 
   if (pLow.indexOf('waterfall') >= 0) {
     const checks = [
@@ -1859,7 +1989,7 @@ function resolveDashboardB2bStatus_(ss, cid, clientName, isLocal, b2bDbProvider,
       const info = resolveClientScopedSecret_(
         [item.prop],
         { campaignId: cid, clientName: clientName },
-        { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+        { throwOnMissing: false, spreadsheet: ss }
       );
       if (info.key) connectedCount++;
       if (!firstExpected) firstExpected = info.expectedProperty;
@@ -1882,8 +2012,12 @@ function resolveDashboardB2bStatus_(ss, cid, clientName, isLocal, b2bDbProvider,
   const keyInfo = resolveClientScopedSecret_(
     candidateKeys,
     { campaignId: cid, clientName: clientName },
-    { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+    { throwOnMissing: false, spreadsheet: ss }
   );
+
+  if (keyInfo.ownershipError) {
+    return { display: cleanProv, status: 'Unresolved Campaign Owner' };
+  }
 
   if (pLow.indexOf('custom') >= 0) {
     const validEndpoint = Boolean(b2bDbEndpoint && /^https:\/\//i.test(b2bDbEndpoint));
@@ -1930,6 +2064,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   }
 
   if (!cid) cid = getStudioActiveCampaignId_();
+  if (!cid) return;
 
   const savedExtJson = readCampaignExtendedJson_(ss, cid);
 
@@ -1964,7 +2099,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
         break;
       }
     }
-    if (!cfgCid || cfgCid.toLowerCase() === cid.toLowerCase()) {
+    if (cfgCid && cfgCid.toLowerCase() === cid.toLowerCase()) {
       for (let cr = 1; cr < cfgData.length; cr++) {
         const k = normalizeStudioKey(cfgData[cr][0]);
         if (!dept && (k === 'DEPARTMENT' || k === 'OPERATINGDEPARTMENT')) dept = String(cfgData[cr][1]).trim();
@@ -1975,7 +2110,12 @@ function updateDashboardForActiveCampaign(payloadOrId) {
     }
   }
 
-  dept = dept || resolveCampaignClientName_(cid, '', ss);
+  dept = resolveCampaignClientName_(cid, dept, ss, { throwOnMismatch: false });
+  const hasResolvedOwner = Boolean(dept);
+  const isLocalOwner = hasResolvedOwner && isLocalAgencyClient_(dept);
+  const deptDisplay = hasResolvedOwner ? dept : 'Unresolved Owner';
+  const deptStatus = hasResolvedOwner ? (isLocalOwner ? 'Local Owner' : 'Client Owner') : 'Assign Department in Campaigns';
+
   limit = limit || 5;
   dispatchChannel = dispatchChannel || 'Workspace Gmail (Drafts Only)';
   verifierProvider = verifierProvider || 'ZeroBounce';
@@ -2005,14 +2145,19 @@ function updateDashboardForActiveCampaign(payloadOrId) {
     aiLabel = 'OpenAI ' + model;
   }
 
-  const keyInfo = resolveClientScopedSecret_(
-    [prov.includes('OPENAI') ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY'],
-    { campaignId: cid, clientName: dept },
-    { throwOnMissing: false, allowAgentSettingsForLocal: true, spreadsheet: ss }
-  );
-  const keyStatus = keyInfo.key
-    ? 'Connected'
-    : (keyInfo.isLocal ? 'Key Not Configured' : 'Missing: ' + keyInfo.expectedProperty);
+  let keyStatus = 'Unresolved Campaign Owner';
+  if (hasResolvedOwner) {
+    const keyInfo = resolveClientScopedSecret_(
+      [prov.includes('OPENAI') ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY'],
+      { campaignId: cid, clientName: dept },
+      { throwOnMissing: false, spreadsheet: ss }
+    );
+    keyStatus = keyInfo.ownershipError
+      ? 'Unresolved Campaign Owner'
+      : (keyInfo.key
+        ? 'Connected'
+        : (keyInfo.isLocal ? 'Key Not Configured' : 'Missing: ' + keyInfo.expectedProperty));
+  }
 
   const verifLow = verifierProvider.toLowerCase();
   let verifierDisplay = verifierProvider;
@@ -2021,6 +2166,8 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   if (verifLow === 'none') {
     verifierDisplay = 'None (Verification Disabled)';
     verifierStatus = 'Skipped';
+  } else if (!hasResolvedOwner) {
+    verifierStatus = 'Unresolved Campaign Owner';
   } else {
     const verifCandidateKeys = [];
     if (verifLow.indexOf('zerobounce') >= 0) verifCandidateKeys.push('ZEROBOUNCE_API_KEY');
@@ -2032,15 +2179,17 @@ function updateDashboardForActiveCampaign(payloadOrId) {
     const verifKeyInfo = resolveClientScopedSecret_(
       verifCandidateKeys,
       { campaignId: cid, clientName: dept },
-      { throwOnMissing: false, allowAgentSettingsForLocal: keyInfo.isLocal, spreadsheet: ss }
+      { throwOnMissing: false, spreadsheet: ss }
     );
-    verifierStatus = verifKeyInfo.key
-      ? 'Connected'
-      : (verifKeyInfo.isLocal ? 'Key Not Configured' : ('Missing: ' + verifKeyInfo.expectedProperty));
+    verifierStatus = verifKeyInfo.ownershipError
+      ? 'Unresolved Campaign Owner'
+      : (verifKeyInfo.key
+        ? 'Connected'
+        : (verifKeyInfo.isLocal ? 'Key Not Configured' : ('Missing: ' + verifKeyInfo.expectedProperty)));
   }
 
-  const searchDisplayObj = resolveDashboardSearchStatus_(ss, cid, dept, keyInfo.isLocal, searchProvider, searchEndpoint);
-  const b2bDisplayObj = resolveDashboardB2bStatus_(ss, cid, dept, keyInfo.isLocal, b2bDbProvider, b2bDbEndpoint);
+  const searchDisplayObj = resolveDashboardSearchStatus_(ss, cid, dept, isLocalOwner, searchProvider, searchEndpoint);
+  const b2bDisplayObj = resolveDashboardB2bStatus_(ss, cid, dept, isLocalOwner, b2bDbProvider, b2bDbEndpoint);
 
   const nowTimestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
 
@@ -2121,8 +2270,8 @@ function updateDashboardForActiveCampaign(payloadOrId) {
         dashSheet.getRange(rowNum, 3).setValue(cid.includes('PILOT') ? 'Pilot Mode' : 'Production Mode');
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('OPERATINGDEPARTMENT') || label.includes('DEPARTMENT') || label.includes('CLIENTOWNER') || label.includes('CLIENTACCOUNT')) {
-        dashSheet.getRange(rowNum, 2).setValue(dept);
-        dashSheet.getRange(rowNum, 3).setValue(keyInfo.isLocal ? 'Local Owner' : 'Client Owner');
+        dashSheet.getRange(rowNum, 2).setValue(deptDisplay);
+        dashSheet.getRange(rowNum, 3).setValue(deptStatus);
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('COMPANYDISCOVERYLIMIT') || label.includes('DISCOVERYLIMIT')) {
         dashSheet.getRange(rowNum, 2).setValue(limitDisplay);
@@ -2207,7 +2356,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
     const campaignRowData = [
       cid,
       campName,
-      dept,
+      deptDisplay,
       status,
       discoveredCount,
       draftsCount,
@@ -2221,7 +2370,9 @@ function updateDashboardForActiveCampaign(payloadOrId) {
       dashSheet.getRange(insertAt, 1, 1, 7).setValues([campaignRowData]);
     }
 
-    filterDashboardRollupByClient_(ss, dept);
+    if (hasResolvedOwner) {
+      filterDashboardRollupByClient_(ss, dept);
+    }
   }
 
   SpreadsheetApp.flush();
@@ -2380,15 +2531,20 @@ function filterOperationalSheetsByCampaign_(activeCampaignId, explicitClientName
     }
   });
 
-  const activeClient = resolveCampaignClientName_(activeCampaignId, explicitClientName || '', ss);
-  filterCampaignsSheetByClient_(ss, activeClient);
-  filterDashboardRollupByClient_(ss, activeClient);
+  const activeClient = resolveCampaignClientName_(activeCampaignId, explicitClientName || '', ss, {
+    throwOnMismatch: false
+  });
 
-  if (typeof filterAgentSettingsByClient_ === 'function') {
-    filterAgentSettingsByClient_(ss, activeClient);
-  }
-  if (typeof syncDeliverabilityTabFilters_ === 'function') {
-    syncDeliverabilityTabFilters_(ss, activeClient, activeCampaignId);
+  if (activeClient) {
+    filterCampaignsSheetByClient_(ss, activeClient);
+    filterDashboardRollupByClient_(ss, activeClient);
+
+    if (typeof filterAgentSettingsByClient_ === 'function') {
+      filterAgentSettingsByClient_(ss, activeClient);
+    }
+    if (typeof syncDeliverabilityTabFilters_ === 'function') {
+      syncDeliverabilityTabFilters_(ss, activeClient, activeCampaignId);
+    }
   }
 
   SpreadsheetApp.flush();
@@ -2402,7 +2558,7 @@ function filterSheetsForActiveCampaignMenu() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   let activeId = getStudioActiveCampaignId_();
 
-  const cfg = ss.getSheetByName('Campaign Configuration');
+  const cfg = ss ? ss.getSheetByName('Campaign Configuration') : null;
   if (cfg && cfg.getLastRow() > 1) {
     const cfgId = String(cfg.getRange(2, 2).getValue() || '').trim();
     if (cfgId && cfgId !== activeId) {
@@ -2410,7 +2566,22 @@ function filterSheetsForActiveCampaignMenu() {
     }
   }
 
+  let ui = null;
+  try { ui = SpreadsheetApp.getUi(); } catch (e) {}
+
+  if (!activeId) {
+    if (ui) ui.alert('No Active Campaign', 'No Active Campaign ID is set in Dashboard B2 or Campaign Configuration. Select a campaign from the Control Panel first.', ui.ButtonSet.OK);
+    else Logger.log('No Active Campaign ID set.');
+    return;
+  }
+
   const activeClient = resolveCampaignClientName_(activeId, '', ss);
+  if (!activeClient) {
+    if (ui) ui.alert('Unresolved Campaign Owner', 'Campaign "' + activeId + '" has no assigned Client / Owner (Department) in Campaigns. Assign a Department first.', ui.ButtonSet.OK);
+    else Logger.log('Unresolved Campaign Owner for ' + activeId);
+    return;
+  }
+
   if (typeof setupAgentSettingsTabDropdowns === 'function') {
     setupAgentSettingsTabDropdowns(ss, activeClient);
   }
@@ -2420,11 +2591,9 @@ function filterSheetsForActiveCampaignMenu() {
 
   filterOperationalSheetsByCampaign_(activeId, activeClient);
 
-  let ui;
-  try {
-    ui = SpreadsheetApp.getUi();
+  if (ui) {
     ui.alert('Tabs Filtered', 'Operational tabs (including Dashboard Rollup, Campaigns, Persona Mapper Settings, API_Usage_Log, EmailEvents, Email Deliverability & Agent Settings) filtered to active campaign: ' + activeId + ' (' + activeClient + ')', ui.ButtonSet.OK);
-  } catch (e) {
+  } else {
     Logger.log('Operational tabs filtered to active campaign: ' + activeId);
   }
 }
@@ -2445,13 +2614,22 @@ function executeMasterPersonaMapperSync() {
 
   let cid = String(dict['CAMPAIGNID'] || dict['ACTIVECAMPAIGNID'] || dict['CAMPAIGN'] || '').trim();
   if (!cid) cid = getStudioActiveCampaignId_();
+  if (!cid) {
+    throw new Error('Cannot sync Campaign Configuration: Campaign ID is empty.');
+  }
 
   const savedExt = readCampaignExtendedJson_(ss, cid);
+  const dept = resolveCampaignClientName_(
+    cid,
+    String(dict['DEPARTMENT'] || savedExt.department || '').trim(),
+    ss,
+    { allowExplicitClientWhenUnregistered: true }
+  );
 
   const payload = {
     id: cid,
     name: String(dict['CAMPAIGNNAME'] || dict['NAME'] || cid),
-    department: String(dict['DEPARTMENT'] || savedExt.department || 'Growth Target'),
+    department: dept,
     country: String(dict['TARGETCOUNTRIES'] || ''),
     industry: String(dict['TARGETINDUSTRIES'] || ''),
     size: String(dict['COMPANYSIZERANGE'] || ''),
@@ -2521,10 +2699,13 @@ function runStudioSpreadsheetAudit() {
   } catch (e) {}
 
   const activeId = getStudioActiveCampaignId_();
-  const activeClient = resolveCampaignClientName_(activeId, '', ss);
+  const activeClient = activeId
+    ? resolveCampaignClientName_(activeId, '', ss, { throwOnMismatch: false })
+    : '';
+  const hasResolvedOwner = Boolean(activeClient);
 
   if (typeof setupAgentSettingsTabDropdowns === 'function') {
-    setupAgentSettingsTabDropdowns(ss, activeClient);
+    setupAgentSettingsTabDropdowns(ss, activeClient || 'Growth Target');
   }
 
   if (activeId && activeId !== 'No Active Campaign' && activeId !== 'Select Campaign') {
@@ -2588,6 +2769,7 @@ function runStudioSpreadsheetAudit() {
   const userProps = PropertiesService.getUserProperties().getProperties();
   const detectedLocalKeys = [];
   const detectedClientKeys = [];
+  const securityWarnings = [];
 
   for (let k in scriptProps) {
     const uk = k.toUpperCase();
@@ -2595,17 +2777,17 @@ function runStudioSpreadsheetAudit() {
     if (uk.indexOf('CLIENT_') === 0) {
       detectedClientKeys.push(k);
     } else {
-      if (uk.includes('OPENAI')) detectedLocalKeys.push('OpenAI (Project Settings)');
-      if (uk.includes('GEMINI')) detectedLocalKeys.push('Gemini (Project Settings)');
+      if (uk.includes('OPENAI')) detectedLocalKeys.push('OpenAI (Script Properties)');
+      if (uk.includes('GEMINI')) detectedLocalKeys.push('Gemini (Script Properties)');
     }
   }
 
   for (let k in userProps) {
     const uk = k.toUpperCase();
     if (!isStudioValidSecretValue_(userProps[k])) continue;
-    if (uk.indexOf('CLIENT_') === 0) continue;
-    if (uk.includes('OPENAI')) detectedLocalKeys.push('OpenAI (User Properties)');
-    if (uk.includes('GEMINI')) detectedLocalKeys.push('Gemini (User Properties)');
+    if (uk.includes('API_KEY') || uk.includes('SECRET') || uk.includes('RELAY_URL')) {
+      securityWarnings.push('UserProperties contains "' + k + '" (ignored at runtime — move to Script Properties).');
+    }
   }
 
   const agentSheet = ss.getSheetByName('Agent Settings');
@@ -2614,52 +2796,54 @@ function runStudioSpreadsheetAudit() {
     for (let i = 1; i < data.length; i++) {
       for (let j = 0; j < data[i].length; j++) {
         const val = String(data[i][j] || '').trim().toUpperCase();
-        if (val === 'OPENAI_API_KEY') {
+        if (val === 'OPENAI_API_KEY' || val === 'GEMINI_API_KEY') {
           const keyVal = String(data[i][j + 1] !== undefined ? data[i][j + 1] : (data[i][2] || '')).trim();
-          if (isStudioValidSecretValue_(keyVal)) detectedLocalKeys.push('OpenAI (Agent Settings)');
-        }
-        if (val === 'GEMINI_API_KEY') {
-          const keyVal = String(data[i][j + 1] !== undefined ? data[i][j + 1] : (data[i][2] || '')).trim();
-          if (isStudioValidSecretValue_(keyVal)) detectedLocalKeys.push('Gemini (Agent Settings)');
+          if (isStudioValidSecretValue_(keyVal)) {
+            securityWarnings.push('Agent Settings row ' + (i + 1) + ' contains raw key for ' + val + ' (ignored at runtime — keep keys only in Script Properties).');
+          }
         }
       }
     }
   }
 
-  const savedExt = readCampaignExtendedJson_(ss, activeId);
+  const savedExt = activeId ? readCampaignExtendedJson_(ss, activeId) : {};
   const activeSearchProv = String(savedExt.searchProvider || 'None (AI Grounding Only)').trim();
   const activeSearchEnd = String(savedExt.searchEndpoint || '').trim();
   const activeB2bProv = String(savedExt.b2bDbProvider || 'None').trim();
   const activeB2bEnd = String(savedExt.b2bDbEndpoint || '').trim();
 
-  const activeClientIsExternal = !isLocalAgencyClient_(activeClient);
+  const activeClientIsLocal = hasResolvedOwner && isLocalAgencyClient_(activeClient);
+  const activeClientIsExternal = hasResolvedOwner && !activeClientIsLocal;
   const searchStatusObj = resolveDashboardSearchStatus_(
-    ss, activeId, activeClient, !activeClientIsExternal, activeSearchProv, activeSearchEnd
+    ss, activeId, activeClient, activeClientIsLocal, activeSearchProv, activeSearchEnd
   );
   const b2bStatusObj = resolveDashboardB2bStatus_(
-    ss, activeId, activeClient, !activeClientIsExternal, activeB2bProv, activeB2bEnd
+    ss, activeId, activeClient, activeClientIsLocal, activeB2bProv, activeB2bEnd
   );
 
-  // Detect any Search / B2B keys present for Local agency + Active external client
-  function listConfiguredKeyNames(clientLabel, isLoc) {
+  // Detect any Search / B2B keys present in Script Properties for Local agency + Active external client
+  function listConfiguredKeyNames(clientLabel, campaignContextId) {
     const keyProps = [
       'SERPER_API_KEY', 'SEARCHAPI_API_KEY', 'SERPAPI_API_KEY', 'CUSTOM_SEARCH_API_KEY',
       'APOLLO_API_KEY', 'HUNTER_API_KEY', 'PDL_API_KEY', 'CUSTOM_B2B_API_KEY'
     ];
     const found = [];
     keyProps.forEach(function(prop) {
+      const ctx = campaignContextId
+        ? { campaignId: campaignContextId, clientName: clientLabel }
+        : { clientName: clientLabel };
       const info = resolveClientScopedSecret_(
         [prop],
-        { campaignId: activeId, clientName: clientLabel },
-        { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: ss }
+        ctx,
+        { throwOnMissing: false, spreadsheet: ss }
       );
       if (info.key) found.push(info.propertyUsed || prop);
     });
     return found;
   }
 
-  const localEnrichKeys = listConfiguredKeyNames('Growth Target', true);
-  const clientEnrichKeys = activeClientIsExternal ? listConfiguredKeyNames(activeClient, false) : [];
+  const localEnrichKeys = listConfiguredKeyNames('Growth Target', '');
+  const clientEnrichKeys = activeClientIsExternal ? listConfiguredKeyNames(activeClient, activeId) : [];
 
   let dispatchChannel = 'Workspace Gmail (Drafts Only)';
   const cfgSheet = ss.getSheetByName('Campaign Configuration');
@@ -2683,8 +2867,12 @@ function runStudioSpreadsheetAudit() {
     apiKeyInfo = 'Local Connected: ' + Array.from(new Set(detectedLocalKeys)).join(', ');
   }
 
+  const ownerDisplay = activeId
+    ? (hasResolvedOwner ? activeClient : '⚠️ UNRESOLVED (Set Department in Campaigns Col C)')
+    : 'Standby (No Active Campaign)';
+
   let message = '📊 SPREADSHEET SYSTEM HEALTH CHECK:\n\n';
-  message += '• Active Campaign: ' + activeId + ' (Client / Owner: ' + activeClient + ')\n';
+  message += '• Active Campaign: ' + (activeId || 'None (Standby)') + ' (Client / Owner: ' + ownerDisplay + ')\n';
   message += '• Registered Clients: ' + registeredClients.join(', ') + '\n';
   message += '• Project Tabs Verified: ' + totalPresentTabs + ' of ' + totalExpectedTabs + ' Tabs Active (' +
     present.length + '/' + requiredTabs.length + ' Core + ' + delivPresent.length + '/' + deliverabilityTabs.length + ' Deliverability)' +
@@ -2709,11 +2897,16 @@ function runStudioSpreadsheetAudit() {
   if (activeClientIsExternal) {
     message += '• Active Client (' + activeClient + ') Search/B2B Keys: ' + (clientEnrichKeys.length > 0 ? clientEnrichKeys.join(', ') : 'None (Optional)') + '\n';
   }
-  message += '• Client-Isolated Properties Detected: ' + detectedClientKeys.length + ' key(s)\n';
+  message += '• Client-Isolated Script Properties Detected: ' + detectedClientKeys.length + ' key(s)\n';
   message += '• Email Dispatch Channel: ' + dispatchChannel + '\n';
   message += '• Suppression Engine: Active (checking Lists & Settings)\n';
-  message += '• Human Review Queue: Operational\n\n';
-  message += 'Your workspace is healthy and ready to run!';
+  message += '• Human Review Queue: Operational\n';
+
+  if (securityWarnings.length > 0) {
+    message += '\n⚠️ SECURITY / CONFIG WARNINGS:\n• ' + securityWarnings.join('\n• ') + '\n';
+  }
+
+  message += '\nYour workspace audit is complete.';
 
   if (ui) {
     ui.alert('Spreadsheet Setup Status', message, ui.ButtonSet.OK);

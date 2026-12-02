@@ -9,8 +9,8 @@
  * with real-time Google Search Grounding, Gemini 4 + Gemini 3 compatibility,
  * free-tier/unpaid fallback safety, cost-aware model cascading
  * (4-hydrogen / 3.8-flash -> 3.6-flash -> 3.5-flash-lite),
- * thinkingConfig management, resilient JSON parsing, strict client-scoped
- * API key resolution, and ApiTracker token/thought logging.
+ * thinkingConfig management, resilient JSON parsing, fail-closed ownership
+ * verification, strict Script Properties key resolution, and ApiTracker logging.
  * ============================================================================
  */
 
@@ -22,13 +22,30 @@ function callGemini_(options) {
   const startTimeMs = Date.now();
   const MAX_ELAPSED_MS = 220000; // Stop gracefully before Apps Script's 360s hard limit
 
-  // 0. Pre-Flight Budget Hard Cap Check (Scoped per Client / Owner)
-  if (typeof checkApiBudgetGuardrails_ === 'function') {
-    checkApiBudgetGuardrails_(options.campaignId, options.clientName);
+  // 0A. Fail-Closed Campaign / Client Ownership Verification
+  const verifiedClientName = (typeof resolveCampaignClientName_ === 'function')
+    ? resolveCampaignClientName_(options.campaignId || '', options.clientName || '', null, {
+        throwOnUnresolved: true,
+        throwOnMismatch: true
+      })
+    : String(options.clientName || '').trim();
+
+  if (!verifiedClientName) {
+    throw new Error(
+      'Cannot execute Gemini request: Campaign / Client ownership could not be verified. ' +
+      '(Fail-closed security guard — local Growth Target credentials are never used as fallback.)'
+    );
   }
 
-  // 1. Strict Client-Scoped API Key Resolution (Zero fallback for external clients)
-  const apiKey = resolveValidGeminiApiKey_(options);
+  const scopedOptions = Object.assign({}, options, { clientName: verifiedClientName });
+
+  // 0B. Pre-Flight Budget Hard Cap Check (Scoped per Verified Client / Owner)
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName);
+  }
+
+  // 1. Strict Client-Scoped API Key Resolution (Script Properties only, zero fallback)
+  const apiKey = resolveValidGeminiApiKey_(scopedOptions);
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is missing. Add a valid key under Project Settings > Script Properties.');
   }
@@ -38,7 +55,7 @@ function callGemini_(options) {
     ? String(APP_CONFIG.defaultGeminiModel).trim()
     : 'gemini-4-hydrogen';
 
-  let primaryModel = String(options.model || defaultModel).trim();
+  let primaryModel = String(scopedOptions.model || defaultModel).trim();
   const retiredLegacyModels = {
     'gemini-1.5-flash': true,
     'gemini-1.5-pro': true,
@@ -52,9 +69,9 @@ function callGemini_(options) {
   const candidateModels = buildGeminiCandidateModels_(primaryModel, defaultModel);
 
   // 3. Check GOOGLE_SEARCH_GROUNDING setting & recent grounding quota skip cache (keyed by API key suffix)
-  const groundingAllowedByConfig = isGeminiSearchGroundingEnabled_(options);
+  const groundingAllowedByConfig = isGeminiSearchGroundingEnabled_(scopedOptions);
   const groundingSkipKey = 'GEMINI_GROUNDING_SKIP_' + apiKey.slice(-6);
-  const wantGrounding = (options.enableWebSearch !== false) && groundingAllowedByConfig && !isCacheFlagSet_(groundingSkipKey);
+  const wantGrounding = (scopedOptions.enableWebSearch !== false) && groundingAllowedByConfig && !isCacheFlagSet_(groundingSkipKey);
 
   let responseData = null;
   let lastError = null;
@@ -67,7 +84,7 @@ function callGemini_(options) {
     }
 
     if (typeof checkApiBudgetGuardrails_ === 'function') {
-      checkApiBudgetGuardrails_(options.campaignId, options.clientName);
+      checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName);
     }
 
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
@@ -78,7 +95,7 @@ function callGemini_(options) {
 
     if (tryGrounded) {
       try {
-        responseData = executeGeminiFetch_(url, activeModel, options, true, true);
+        responseData = executeGeminiFetch_(url, activeModel, scopedOptions, true, true);
         break;
       } catch (groundingErr) {
         lastError = groundingErr;
@@ -98,7 +115,7 @@ function callGemini_(options) {
           }
 
           try {
-            responseData = executeGeminiFetch_(url, activeModel, options, false, true);
+            responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true);
             break;
           } catch (ungroundedErr) {
             lastError = ungroundedErr;
@@ -121,7 +138,7 @@ function callGemini_(options) {
         // Case C: Final model still hit a fallback-eligible error (e.g., ambiguous 429) -> one ungrounded rescue attempt without poisoning cache
         if (groundingErr && groundingErr.isGroundingFallbackEligible && i === candidateModels.length - 1) {
           Logger.log('Final grounded attempt failed (' + groundingErr.message + '). Trying ungrounded rescue without disabling future grounding...');
-          responseData = executeGeminiFetch_(url, activeModel, options, false, true);
+          responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true);
           break;
         }
 
@@ -129,7 +146,7 @@ function callGemini_(options) {
       }
     } else {
       try {
-        responseData = executeGeminiFetch_(url, activeModel, options, false, true);
+        responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true);
         break;
       } catch (err) {
         lastError = err;
@@ -188,7 +205,7 @@ function callGemini_(options) {
 
   // 6. Resilient JSON Parsing (Handles objects, arrays, markdown fences, and prose)
   let parsedJson = null;
-  if (options.json) {
+  if (scopedOptions.json) {
     parsedJson = parseGeminiJsonOutput_(textOutput);
     if (!parsedJson) {
       Logger.log('Gemini JSON parse failed. Raw output preview: ' + textOutput.slice(0, 500));
@@ -522,7 +539,8 @@ function setCacheFlag_(key, seconds) {
 }
 
 /**
- * Resolves a valid Gemini API key strictly scoped to the campaign's Client / Owner.
+ * Resolves a valid Gemini API key strictly scoped to the campaign's Client / Owner
+ * from Apps Script Script Properties only (never UserProperties or sheet cells).
  * External clients require CLIENT_{NAME}_GEMINI_API_KEY (zero local fallback).
  */
 function resolveValidGeminiApiKey_(options) {
@@ -539,49 +557,92 @@ function resolveValidGeminiApiKey_(options) {
       },
       {
         serviceLabel: 'Gemini AI',
-        throwOnMissing: true,
-        allowAgentSettingsForLocal: true
+        throwOnMissing: true
       }
     );
     return resolved.key || '';
   }
 
-  const scriptVal = PropertiesService.getScriptProperties().getProperty(propName);
-  if (isValidGeminiKeyValue_(scriptVal)) return String(scriptVal).trim();
+  // Standalone Script Properties-only fallback (fail-closed)
+  const clientName = options && options.clientName ? String(options.clientName).trim() : '';
+  if (!clientName) {
+    throw new Error('Cannot resolve Gemini API key: Client / Owner is unresolved.');
+  }
 
-  const userVal = PropertiesService.getUserProperties().getProperty(propName);
-  if (isValidGeminiKeyValue_(userVal)) return String(userVal).trim();
+  const normClient = clientName.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const isLocal = (normClient === 'GROWTHTARGET' || normClient === 'LOCAL' || normClient === 'AGENCY' || normClient === 'DEFAULT');
+  const scriptProps = PropertiesService.getScriptProperties().getProperties();
 
-  if (typeof getStudioApiKey === 'function') {
-    const studioVal = getStudioApiKey('GEMINI', options);
-    if (isValidGeminiKeyValue_(studioVal)) return String(studioVal).trim();
+  if (!isLocal) {
+    const prefix = 'CLIENT_' + clientName.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') + '_';
+    const targetProp = prefix + propName;
+    const normTargets = [
+      targetProp.replace(/[^A-Z0-9]/g, ''),
+      (prefix + 'GEMINI_API_KEY').replace(/[^A-Z0-9]/g, '')
+    ];
+    for (let k in scriptProps) {
+      if (normTargets.indexOf(k.toUpperCase().replace(/[^A-Z0-9]/g, '')) >= 0 && isValidGeminiKeyValue_(scriptProps[k])) {
+        return String(scriptProps[k]).trim();
+      }
+    }
+    throw new Error('Missing client credential "' + targetProp + '" in Project Settings > Script Properties.');
+  }
+
+  const normLocalTargets = [
+    propName.toUpperCase().replace(/[^A-Z0-9]/g, ''),
+    'GEMINIAPIKEY'
+  ];
+  for (let k in scriptProps) {
+    if (String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
+    if (normLocalTargets.indexOf(k.toUpperCase().replace(/[^A-Z0-9]/g, '')) >= 0 && isValidGeminiKeyValue_(scriptProps[k])) {
+      return String(scriptProps[k]).trim();
+    }
   }
 
   return '';
 }
 
 function isValidGeminiKeyValue_(val) {
+  if (typeof isStudioValidSecretValue_ === 'function') {
+    return isStudioValidSecretValue_(val);
+  }
   const s = String(val || '').trim();
   if (!s) return false;
   const upper = s.toUpperCase();
-  if (upper.indexOf('PASTE_') >= 0) return false;
+  if (upper.indexOf('PASTE_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
   if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
-  if (upper.indexOf('PROTECTED') >= 0 && s.length < 35) return false;
+  if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
+  if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
   return true;
 }
 
 /**
  * Checks GOOGLE_SEARCH_GROUNDING in client-specific override or Agent Settings (defaults to true if unset).
+ * Never defaults unresolved ownership to local agency settings.
  */
 function isGeminiSearchGroundingEnabled_(options) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
     let clientName = '';
-    let isLocal = true;
+    let isLocal = false;
 
-    if (options && typeof resolveCampaignClientName_ === 'function' && typeof isLocalAgencyClient_ === 'function') {
-      clientName = resolveCampaignClientName_(options.campaignId, options.clientName, ss);
+    if (options && typeof resolveCampaignClientName_ === 'function') {
+      clientName = resolveCampaignClientName_(options.campaignId || '', options.clientName || '', ss, {
+        throwOnMismatch: false
+      });
+    } else if (options && options.clientName) {
+      clientName = String(options.clientName).trim();
+    }
+
+    if (!clientName) {
+      return false;
+    }
+
+    if (typeof isLocalAgencyClient_ === 'function') {
       isLocal = isLocalAgencyClient_(clientName);
+    } else {
+      const normClient = clientName.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      isLocal = (normClient === 'GROWTHTARGET' || normClient === 'LOCAL' || normClient === 'AGENCY' || normClient === 'DEFAULT');
     }
 
     const scriptProps = PropertiesService.getScriptProperties();

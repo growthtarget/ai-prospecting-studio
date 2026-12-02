@@ -13,8 +13,8 @@
  *    daily-volume tables, and 3 native Google Sheets charts.
  * 3. Ingests events from Local Gmail, External Client Gmail Relays (v2.2+),
  *    and Microsoft 365 / Exchange Online (Graph API v1.0) using strict
- *    CLIENT_{NAME}_* isolation with zero fallback and optional Client/Campaign
- *    scoping for Control Panel syncs.
+ *    CLIENT_{NAME}_* Script Properties isolation with zero fallback and optional
+ *    Client/Campaign scoping for Control Panel syncs.
  * 4. Automatically promotes sent Gmail/M365 drafts to "Sent" safely, filters
  *    DSN bounce messages strictly by sender/subject, auto-suppresses Hard
  *    bounces ("Suppression - Email") and Opt-Out / Unsubscribe replies
@@ -43,6 +43,20 @@ const EMAIL_EVENTS_HEADERS = [
   'bounce_type',
   'reason'
 ];
+
+/**
+ * Helper: Safely checks whether clientName explicitly identifies the local agency ("Growth Target").
+ * Empty/unresolved names always return false (fail-closed).
+ */
+function isDeliverabilityLocalClient_(clientName) {
+  const clean = String(clientName || '').trim();
+  if (!clean) return false;
+  if (typeof isLocalAgencyClient_ === 'function') {
+    return isLocalAgencyClient_(clean);
+  }
+  const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
+}
 
 /**
  * Setup entry point: Creates/refreshes "EmailEvents" and "Email Deliverability"
@@ -1091,8 +1105,14 @@ function recordEmailEvent_(eventObj, spreadsheet) {
     const provider = normalizeDeliverabilityProvider_(eventObj.provider);
     const recipient = String(eventObj.recipient || '').trim().toLowerCase();
     const msgId = String(eventObj.provider_message_id || '').trim();
-    const clientId = String(eventObj.client_id || 'Growth Target').trim();
     const campaignId = String(eventObj.campaign_id || '').trim();
+
+    let clientId = String(eventObj.client_id || '').trim();
+    if (!clientId && campaignId && typeof resolveCampaignClientName_ === 'function') {
+      clientId = resolveCampaignClientName_(campaignId, '', ss, { throwOnMismatch: false });
+    }
+    if (!clientId) clientId = 'Unresolved';
+
     const eventDate = (eventObj.event_date instanceof Date && !isNaN(eventObj.event_date.getTime()))
       ? eventObj.event_date
       : new Date();
@@ -1190,9 +1210,20 @@ function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
   if (clientFilter === undefined && campaignFilter === undefined) {
     const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
     resolvedCamp = (typeof getStudioActiveCampaignId_ === 'function') ? getStudioActiveCampaignId_() : '';
-    resolvedClient = (typeof resolveCampaignClientName_ === 'function')
-      ? resolveCampaignClientName_(resolvedCamp, '', ss)
-      : 'Growth Target';
+    if (resolvedCamp && typeof resolveCampaignClientName_ === 'function') {
+      try {
+        resolvedClient = resolveCampaignClientName_(resolvedCamp, '', ss, {
+          throwOnUnresolved: true,
+          throwOnMismatch: true
+        });
+      } catch (ownErr) {
+        return {
+          success: false,
+          hasWarnings: true,
+          message: String(ownErr && ownErr.message ? ownErr.message : ownErr)
+        };
+      }
+    }
   }
 
   return runEmailDeliverabilitySync_(true, {
@@ -1345,7 +1376,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       const prov = normalizeDeliverabilityProvider_(evt.provider);
       const recip = String(evt.recipient || '').trim().toLowerCase();
       const msgId = String(evt.provider_message_id || '').trim();
-      const clientId = String(evt.client_id || 'Growth Target').trim();
+      const clientId = String(evt.client_id || '').trim() || 'Unresolved';
       const campId = String(evt.campaign_id || '').trim();
       const eDate = (evt.event_date instanceof Date && !isNaN(evt.event_date.getTime()))
         ? evt.event_date
@@ -1509,7 +1540,10 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         typeof updateDashboardForActiveCampaign === 'function' &&
         typeof getStudioActiveCampaignId_ === 'function') {
       try {
-        updateDashboardForActiveCampaign(getStudioActiveCampaignId_());
+        const activeId = getStudioActiveCampaignId_();
+        if (activeId) {
+          updateDashboardForActiveCampaign(activeId);
+        }
       } catch (dashErr) {
         Logger.log('Dashboard refresh after sync notice: ' + dashErr.message);
       }
@@ -1629,6 +1663,7 @@ function readQueueTrackingContext_(ss) {
 /**
  * Discovers unique active (clientName, provider, mailbox) targets from Campaigns,
  * existing Sent events, and tracked Prospect Review Queue rows — filtered by scopeOpts.
+ * Fail-closed: targets with unresolved Client / Owner are never routed to Growth Target.
  */
 function collectActiveMailboxTargets_(ss, sentEvents, queueInfo, scopeOpts) {
   const targetsMap = {};
@@ -1642,6 +1677,7 @@ function collectActiveMailboxTargets_(ss, sentEvents, queueInfo, scopeOpts) {
   function matchesScope(clientName, campaignId) {
     const cLow = String(clientName || '').trim().toLowerCase();
     const cidLow = String(campaignId || '').trim().toLowerCase();
+    if (!cLow || cLow === 'unresolved') return false;
     if (filterByClient && cLow !== targetClientLow) return false;
     if (filterByCamp && cidLow !== targetCampLow) return false;
     if (!filterByClient && inactiveClientsMap[cLow]) return false;
@@ -1649,15 +1685,25 @@ function collectActiveMailboxTargets_(ss, sentEvents, queueInfo, scopeOpts) {
   }
 
   function addTarget(clientName, providerRaw, mailbox, campaignId) {
-    if (!matchesScope(clientName, campaignId)) return;
-    const cleanClient = String(clientName || 'Growth Target').trim();
+    let resolvedClient = String(clientName || '').trim();
+    if ((!resolvedClient || resolvedClient.toLowerCase() === 'unresolved') &&
+        campaignId &&
+        typeof resolveCampaignClientName_ === 'function') {
+      resolvedClient = resolveCampaignClientName_(campaignId, '', ss, { throwOnMismatch: false });
+    }
+    if (!resolvedClient || resolvedClient.toLowerCase() === 'unresolved') {
+      Logger.log('[Deliverability Sync] Skipped target for campaign "' + (campaignId || '') + '": unresolved Client / Owner.');
+      return;
+    }
+    if (!matchesScope(resolvedClient, campaignId)) return;
+
     const normProv = normalizeDeliverabilityProvider_(providerRaw);
     const cleanBox = String(mailbox || '').trim().toLowerCase();
-    const key = (cleanClient + '||' + normProv + '||' + cleanBox).toLowerCase();
+    const key = (resolvedClient + '||' + normProv + '||' + cleanBox).toLowerCase();
 
     if (!targetsMap[key]) {
       targetsMap[key] = {
-        clientName: cleanClient,
+        clientName: resolvedClient,
         provider: normProv,
         mailbox: cleanBox,
         campaignIds: {}
@@ -1682,20 +1728,23 @@ function collectActiveMailboxTargets_(ss, sentEvents, queueInfo, scopeOpts) {
     for (let r = 1; r < cData.length; r++) {
       const cid = String(cData[r][idIdx] || '').trim();
       if (!cid) continue;
-      const clientName = String(cData[r][deptIdx] || 'Growth Target').trim();
+      let clientName = deptIdx >= 0 ? String(cData[r][deptIdx] || '').trim() : '';
       const status = String(cData[r][statusIdx] || '').trim().toLowerCase();
       const prov = String(cData[r][provIdx] || '').trim();
       let mailbox = '';
       if (jsonIdx >= 0 && cData[r][jsonIdx]) {
         try {
           const parsed = JSON.parse(cData[r][jsonIdx]);
-          if (parsed && parsed.senderEmail) mailbox = String(parsed.senderEmail).trim();
+          if (parsed && typeof parsed === 'object') {
+            if (!clientName && parsed.department) clientName = String(parsed.department).trim();
+            if (parsed.senderEmail) mailbox = String(parsed.senderEmail).trim();
+          }
         } catch (e) {}
       }
 
       campMeta[cid] = { clientName: clientName, provider: prov, mailbox: mailbox };
 
-      if (filterByCamp || (status !== 'paused' && status !== 'archived')) {
+      if (clientName && (filterByCamp || (status !== 'paused' && status !== 'archived'))) {
         const pLow = prov.toLowerCase();
         if (!prov || pLow.indexOf('gmail') >= 0 || pLow.indexOf('workspace') >= 0 || pLow.indexOf('draft') >= 0 || pLow.indexOf('direct') >= 0 || pLow.indexOf('microsoft') >= 0 || pLow.indexOf('m365') >= 0) {
           addTarget(clientName, prov || 'Gmail', mailbox, cid);
@@ -1706,12 +1755,12 @@ function collectActiveMailboxTargets_(ss, sentEvents, queueInfo, scopeOpts) {
 
   sentEvents.forEach(function(s) {
     const meta = campMeta[s.campaign_id] || {};
-    addTarget(s.client_id || meta.clientName || 'Growth Target', s.provider || meta.provider || 'Gmail', meta.mailbox || '', s.campaign_id);
+    addTarget(s.client_id || meta.clientName || '', s.provider || meta.provider || 'Gmail', meta.mailbox || '', s.campaign_id);
   });
 
   (queueInfo.draftRows || []).forEach(function(d) {
     const meta = campMeta[d.campaignId] || {};
-    addTarget(meta.clientName || 'Growth Target', d.dispatchMode || meta.provider || 'Gmail', meta.mailbox || '', d.campaignId);
+    addTarget(meta.clientName || '', d.dispatchMode || meta.provider || 'Gmail', meta.mailbox || '', d.campaignId);
   });
 
   return Object.keys(targetsMap).map(function(k) { return targetsMap[k]; });
@@ -1745,8 +1794,12 @@ function buildGmailPermissionError_(rawErrMsg) {
  * Polls Gmail events (Local Agency GmailApp OR External Client GmailRelay.gs v2.2+).
  */
 function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, ss, scopeOpts) {
-  const clientName = target.clientName;
-  const isLocal = typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(clientName) : true;
+  const clientName = String((target && target.clientName) || '').trim();
+  if (!clientName) {
+    throw new Error('Cannot poll Gmail events: Client / Owner is unresolved.');
+  }
+
+  const isLocal = isDeliverabilityLocalClient_(clientName);
   const filterByCamp = Boolean(scopeOpts && scopeOpts.filterByCamp);
   const clientSent = sentEvents.filter(function(s) {
     return s.client_id.toLowerCase() === clientName.toLowerCase() &&
@@ -2071,7 +2124,11 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
  * Polls Microsoft 365 / Exchange Online events via Microsoft Graph API v1.0
  */
 function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCache, stageNewEvent, ss, scopeOpts) {
-  const clientName = target.clientName;
+  const clientName = String((target && target.clientName) || '').trim();
+  if (!clientName) {
+    throw new Error('Cannot poll Microsoft 365 events: Client / Owner is unresolved.');
+  }
+
   const mailbox = target.mailbox;
   const filterByCamp = Boolean(scopeOpts && scopeOpts.filterByCamp);
   if (!mailbox || mailbox.indexOf('@') < 1) {

@@ -4,16 +4,35 @@
  * AI PROVIDER UNIVERSAL ROUTER (CLIENT-ISOLATED)
  * ============================================================================
  * File: AIProvider.gs / AIProvider.js
- * 
+ *
  * Routes requests dynamically to Gemini (with Google Search Grounding)
- * or OpenAI (GPT-4o) with structured JSON extraction, citation parsing,
- * strict client-scoped API key routing, and ApiTracker budget guardrails.
+ * or OpenAI (GPT-4o / 4.1) with structured JSON extraction, citation parsing,
+ * fail-closed campaign/client ownership verification, strict Script Properties
+ * key routing, and ApiTracker budget guardrails.
  * ============================================================================
  */
 
 /**
+ * Helper: Validates that an API key is a real secret and not a sheet status placeholder.
+ */
+function isValidAiRouterSecret_(val) {
+  if (typeof isStudioValidSecretValue_ === 'function') {
+    return isStudioValidSecretValue_(val);
+  }
+  const s = String(val || '').trim();
+  if (!s) return false;
+  const upper = s.toUpperCase();
+  if (upper.indexOf('PASTE_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
+  if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
+  if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
+  if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
+  return true;
+}
+
+/**
  * Universal AI Caller
- * Dispatches requests to Gemini or OpenAI based on configuration or settings.
+ * Verifies campaign/client ownership strictly (fail-closed) and dispatches
+ * requests to Gemini or OpenAI.
  */
 function callAI(options) {
   if (!options || !options.prompt) {
@@ -21,8 +40,22 @@ function callAI(options) {
   }
 
   const routedOptions = Object.assign({}, options);
-  if (!routedOptions.clientName && typeof resolveCampaignClientName_ === 'function') {
-    routedOptions.clientName = resolveCampaignClientName_(routedOptions.campaignId, '');
+
+  // Always verify ownership against the authoritative campaign record (even if clientName was supplied)
+  if (typeof resolveCampaignClientName_ === 'function') {
+    routedOptions.clientName = resolveCampaignClientName_(
+      routedOptions.campaignId || '',
+      routedOptions.clientName || '',
+      null,
+      {
+        throwOnUnresolved: true,
+        throwOnMismatch: true
+      }
+    );
+  } else if (!routedOptions.clientName || !String(routedOptions.clientName).trim()) {
+    throw new Error(
+      'Cannot route AI request: client ownership could not be verified (missing clientName and resolveCampaignClientName_).'
+    );
   }
 
   const defaultProvider = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.defaultAIProvider)
@@ -79,9 +112,15 @@ function executeOpenAiRouting_(options) {
       rawOpenAi = requestOpenAIResponse_(openAiPayload);
     } catch (e) {
       const errMsg = String(e && e.message ? e.message : e);
-      // Never swallow budget cap aborts, missing client credentials, or auth errors
+      // Never swallow budget cap aborts, ownership failures, missing client credentials, or auth errors
       if (errMsg.indexOf('RUNAWAY LOOP ABORTED') >= 0 ||
+          errMsg.indexOf('Ownership mismatch') >= 0 ||
+          errMsg.indexOf('Fail-closed') >= 0 ||
+          errMsg.indexOf('Cannot resolve') >= 0 ||
+          errMsg.indexOf('cannot be verified') >= 0 ||
+          errMsg.indexOf('without a Client / Owner') >= 0 ||
           errMsg.indexOf('Missing client credential') >= 0 ||
+          errMsg.indexOf('Missing local agency credential') >= 0 ||
           errMsg.indexOf('Strict client isolation') >= 0 ||
           errMsg.indexOf('not configured') >= 0 ||
           errMsg.indexOf('HTTP 401') >= 0) {
@@ -104,7 +143,7 @@ function executeOpenAiRouting_(options) {
         temperature: options.temperature
       });
     } else {
-      // Defensive fallback if OpenAIProvider.js helper is unavailable
+      // Standalone defensive fallback if OpenAIProvider.js helper is unavailable
       if (typeof checkApiBudgetGuardrails_ === 'function') {
         checkApiBudgetGuardrails_(options.campaignId, options.clientName);
       }
@@ -132,11 +171,26 @@ function executeOpenAiRouting_(options) {
       });
 
       const statusCode = res.getResponseCode();
+      const rawText = res.getContentText() || '{}';
       if (statusCode < 200 || statusCode >= 300) {
-        throw new Error('OpenAI HTTP ' + statusCode + ': ' + res.getContentText());
+        if (typeof logApiUsage_ === 'function') {
+          logApiUsage_({
+            campaignId: options.campaignId,
+            clientName: options.clientName,
+            serviceName: 'OPENAI',
+            operation: options.operation || 'OpenAIChatCompletion',
+            httpStatus: statusCode,
+            inputUnits: 0,
+            outputUnits: 0,
+            status: 'ERROR',
+            details: rawText.slice(0, 300),
+            modelName: model
+          });
+        }
+        throw new Error('OpenAI HTTP ' + statusCode + ': ' + rawText);
       }
 
-      rawOpenAi = JSON.parse(res.getContentText() || '{}');
+      rawOpenAi = JSON.parse(rawText);
     }
   }
 
@@ -153,7 +207,8 @@ function executeOpenAiRouting_(options) {
 }
 
 /**
- * Resolves valid OpenAI API key strictly scoped to campaign/client without fallback.
+ * Resolves valid OpenAI API key strictly scoped to campaign/client from Script Properties only.
+ * Never reads UserProperties and never falls back to Growth Target on unresolved ownership.
  */
 function resolveAiProviderOpenAiKey_(options) {
   if (typeof resolveValidOpenAiApiKey_ === 'function') {
@@ -163,20 +218,37 @@ function resolveAiProviderOpenAiKey_(options) {
     const resolved = resolveClientScopedSecret_(
       ['OPENAI_API_KEY'],
       options || {},
-      { serviceLabel: 'OpenAI', throwOnMissing: true, allowAgentSettingsForLocal: true }
+      { serviceLabel: 'OpenAI', throwOnMissing: true }
     );
     return resolved.key || '';
   }
-  const candidates = [
-    PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY'),
-    PropertiesService.getUserProperties().getProperty('OPENAI_API_KEY'),
-    typeof getStudioApiKey === 'function' ? getStudioApiKey('OPENAI', options) : ''
-  ];
-  for (let i = 0; i < candidates.length; i++) {
-    const val = String(candidates[i] || '').trim();
-    const upper = val.toUpperCase();
-    if (val && upper.indexOf('PASTE_') < 0 && upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') < 0) {
-      return val;
+
+  // Standalone Script Properties-only fallback (fail-closed)
+  const clientName = options && options.clientName ? String(options.clientName).trim() : '';
+  if (!clientName) {
+    throw new Error('Cannot resolve OpenAI API key: Client / Owner is unresolved.');
+  }
+
+  const normClient = clientName.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const isLocal = (normClient === 'GROWTHTARGET' || normClient === 'LOCAL' || normClient === 'AGENCY' || normClient === 'DEFAULT');
+  const scriptProps = PropertiesService.getScriptProperties().getProperties();
+
+  if (!isLocal) {
+    const prefix = 'CLIENT_' + clientName.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') + '_';
+    const targetProp = prefix + 'OPENAI_API_KEY';
+    const normTarget = targetProp.replace(/[^A-Z0-9]/g, '');
+    for (let k in scriptProps) {
+      if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === normTarget && isValidAiRouterSecret_(scriptProps[k])) {
+        return String(scriptProps[k]).trim();
+      }
+    }
+    throw new Error('Missing client credential "' + targetProp + '" in Project Settings > Script Properties.');
+  }
+
+  for (let k in scriptProps) {
+    if (String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
+    if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === 'OPENAIAPIKEY' && isValidAiRouterSecret_(scriptProps[k])) {
+      return String(scriptProps[k]).trim();
     }
   }
   return '';

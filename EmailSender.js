@@ -9,10 +9,11 @@
  * 1. Multi-Provider Dispatch: Google Workspace (Local & Client Relay),
  *    Microsoft 365 / Exchange Online (Drafts Only & Direct Send via Graph API),
  *    Smartlead, Instantly, Custom Webhooks.
- * 2. Strict Client Isolation: External clients strictly require CLIENT_{NAME}_*
- *    credentials in Script Properties (zero fallback to local keys or personal Gmail).
- * 3. Active Campaign Scope Guard: Processes ONLY the Active Campaign so approved
- *    leads from other clients/campaigns are never dispatched accidentally.
+ * 2. Strict Client Isolation & Fail-Closed Ownership: External clients strictly
+ *    require CLIENT_{NAME}_* credentials in Script Properties (zero fallback to
+ *    local keys, UserProperties, sheet cells, or personal Gmail).
+ * 3. Active Campaign Scope Guard: Requires a valid Active Campaign and processes
+ *    ONLY that campaign so approved leads from other clients are never dispatched.
  * 4. Runtime Suppression, Duplicate-Send & Daily Send-Limit Guardrails + Pacing.
  * 5. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
  *    sender identification and an opt-out instruction when not already present.
@@ -36,6 +37,20 @@ function sendApprovedOutreachEmails() {
  */
 function createGmailDraftsForApprovedProspects() {
   processOutreachQueue_(true);
+}
+
+/**
+ * Safely identifies whether clientName explicitly names the local agency brand.
+ * Returns false on empty/unresolved strings (fail-closed).
+ */
+function isSenderLocalAgencyClient_(clientName) {
+  const clean = String(clientName || '').trim();
+  if (!clean) return false;
+  if (typeof isLocalAgencyClient_ === 'function') {
+    return isLocalAgencyClient_(clean);
+  }
+  const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
 }
 
 /**
@@ -212,13 +227,16 @@ function loadAlreadyDispatchedLookup_(ss, queueData, campIdCol, emailCol, sendSt
 
 /**
  * Reads per-client DAILY_SEND_LIMIT from Agent Settings / Script Properties (defaults to 25).
+ * Returns 0 (fail-closed pause) if clientName is unresolved.
  */
 function getClientDailySendLimit_(ss, clientName) {
-  const cleanClient = String(clientName || 'Growth Target').trim();
-  const isLocal = typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(cleanClient) : true;
+  const cleanClient = String(clientName || '').trim();
+  if (!cleanClient) return 0;
+
+  const isLocal = isSenderLocalAgencyClient_(cleanClient);
   const prefix = (!isLocal && typeof normalizeClientPropertyPrefix_ === 'function')
     ? normalizeClientPropertyPrefix_(cleanClient)
-    : '';
+    : (!isLocal ? ('CLIENT_' + cleanClient.toUpperCase().replace(/[^A-Z0-9]+/g, '_') + '_') : '');
   const targetKey = isLocal ? 'DAILY_SEND_LIMIT' : (prefix + 'DAILY_SEND_LIMIT');
   const normTarget = targetKey.toUpperCase().replace(/[^A-Z0-9]/g, '');
 
@@ -255,7 +273,9 @@ function getClientDailySendLimit_(ss, clientName) {
 function countClientSendsToday_(ss, clientName, queueData, campIdCol, emailCol, sendStatusCol, sentAtCol) {
   const tz = (ss && ss.getSpreadsheetTimeZone) ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
   const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  const clientLow = String(clientName || 'Growth Target').trim().toLowerCase();
+  const clientLow = String(clientName || '').trim().toLowerCase();
+  if (!clientLow) return 0;
+
   const seenSent = {};
 
   const eventsSheet = ss ? ss.getSheetByName('EmailEvents') : null;
@@ -288,9 +308,9 @@ function countClientSendsToday_(ss, clientName, queueData, campIdCol, emailCol, 
       if (Utilities.formatDate(d, tz, 'yyyy-MM-dd') !== todayIso) continue;
       const cid = campIdCol >= 0 ? String(row[campIdCol] || '').trim() : '';
       const rowClient = (typeof resolveCampaignClientName_ === 'function')
-        ? resolveCampaignClientName_(cid, '', ss).toLowerCase()
-        : 'growth target';
-      if (rowClient === clientLow) {
+        ? String(resolveCampaignClientName_(cid, '', ss, { throwOnMismatch: false }) || '').trim().toLowerCase()
+        : '';
+      if (rowClient && rowClient === clientLow) {
         const email = emailCol >= 0 ? String(row[emailCol] || '').trim().toLowerCase() : ('row-' + i);
         seenSent[cid.toLowerCase() + '::' + email] = true;
       }
@@ -301,18 +321,20 @@ function countClientSendsToday_(ss, clientName, queueData, campIdCol, emailCol, 
 }
 
 /**
- * Resolves an optional client-scoped non-throwing configuration value from Script Properties.
- * Strictly respects Client / Owner boundaries (external clients never fall back to local defaults).
+ * Resolves an optional client-scoped non-throwing configuration value from Script Properties only.
+ * Strictly respects Client / Owner boundaries (external clients never fall back to local defaults,
+ * and unresolved ownership returns '').
  */
 function getOptionalClientSenderProp_(keyCandidates, config, spreadsheet) {
-  const clientName = (config && config.clientName) ? String(config.clientName).trim() : 'Growth Target';
+  const clientName = (config && config.clientName) ? String(config.clientName).trim() : '';
   const campaignId = (config && config.campaignId) ? String(config.campaignId).trim() : '';
+  if (!clientName && !campaignId) return '';
 
   if (typeof resolveClientScopedSecret_ === 'function') {
     const res = resolveClientScopedSecret_(
       keyCandidates,
       { campaignId: campaignId, clientName: clientName },
-      { throwOnMissing: false, allowAgentSettingsForLocal: true, spreadsheet: spreadsheet }
+      { throwOnMissing: false, spreadsheet: spreadsheet }
     );
     if (res && res.key && isValidSenderSecretValue_(res.key)) {
       return String(res.key).trim();
@@ -320,7 +342,8 @@ function getOptionalClientSenderProp_(keyCandidates, config, spreadsheet) {
     return '';
   }
 
-  const isLocal = typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(clientName) : true;
+  if (!clientName) return '';
+  const isLocal = isSenderLocalAgencyClient_(clientName);
   const prefix = (!isLocal && typeof normalizeClientPropertyPrefix_ === 'function')
     ? normalizeClientPropertyPrefix_(clientName)
     : (!isLocal ? ('CLIENT_' + clientName.toUpperCase().replace(/[^A-Z0-9]+/g, '_') + '_') : '');
@@ -429,8 +452,9 @@ function appendCaslOptOutFooter_(bodyText, config, spreadsheet) {
 
 /**
  * Core outreach processor.
- * Enforces Active Campaign scoping, runtime suppression checks, duplicate-send protection,
- * daily send limits, CASL/opt-out footer compliance, pacing, and Execution Logs auditing.
+ * Enforces Active Campaign scoping, fail-closed ownership resolution, runtime suppression checks,
+ * duplicate-send protection, daily send limits, CASL/opt-out footer compliance, pacing,
+ * and Execution Logs auditing.
  *
  * @param {boolean} forceDrafts When true, routes all approved prospects to Drafts Only mode
  */
@@ -443,6 +467,37 @@ function processOutreachQueue_(forceDrafts) {
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!spreadsheet) {
     Logger.log('Error: Active spreadsheet not accessible.');
+    return;
+  }
+
+  const activeCampaignId = (typeof getStudioActiveCampaignId_ === 'function')
+    ? String(getStudioActiveCampaignId_() || '').trim()
+    : '';
+  const activeCampLow = activeCampaignId.toLowerCase();
+
+  // Fail closed if no Active Campaign is selected (never bypass the Active Campaign Scope Guard)
+  if (!activeCampLow) {
+    const noCampMsg = 'No Active Campaign is set in Dashboard B2 or Campaign Configuration. Select and save an Active Campaign in the Control Panel before dispatching outreach.';
+    logSenderExecutionEvent_(spreadsheet, 'UNSPECIFIED', 'SERVICE_BYPASSED', 'Active Campaign Guard', 'ERROR', noCampMsg);
+    if (ui) ui.alert('Active Campaign Required', noCampMsg, ui.ButtonSet.OK);
+    else Logger.log(noCampMsg);
+    return;
+  }
+
+  // Fail closed if active campaign ownership cannot be verified
+  let verifiedActiveClient = '';
+  try {
+    verifiedActiveClient = (typeof resolveCampaignClientName_ === 'function')
+      ? resolveCampaignClientName_(activeCampaignId, '', spreadsheet, { throwOnUnresolved: true, throwOnMismatch: true })
+      : '';
+    if (!verifiedActiveClient) {
+      throw new Error('Campaign "' + activeCampaignId + '" has no verifiable Client / Owner.');
+    }
+  } catch (ownErr) {
+    const ownMsg = String(ownErr && ownErr.message ? ownErr.message : ownErr);
+    logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'SERVICE_BYPASSED', 'Ownership Guard', 'ERROR', ownMsg);
+    if (ui) ui.alert('Campaign Ownership Blocked', ownMsg, ui.ButtonSet.OK);
+    else Logger.log('Campaign Ownership Blocked: ' + ownMsg);
     return;
   }
 
@@ -486,11 +541,6 @@ function processOutreachQueue_(forceDrafts) {
   const complianceCol = findSenderHeaderCol_(headers, ['Compliance Status']);
   const suppressionCol = findSenderHeaderCol_(headers, ['Suppression Check']);
   const verifStatusCol = findSenderHeaderCol_(headers, ['Email Verification Status']);
-
-  const activeCampaignId = (typeof getStudioActiveCampaignId_ === 'function')
-    ? String(getStudioActiveCampaignId_() || '').trim()
-    : '';
-  const activeCampLow = activeCampaignId.toLowerCase();
 
   const data = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
   const suppressionRules = loadSenderSuppressionRules_(spreadsheet);
@@ -539,7 +589,7 @@ function processOutreachQueue_(forceDrafts) {
     if (!email || !body || !isApproved || isAlreadySent) continue;
 
     // 1. Active Campaign Scope Guard
-    if (activeCampLow && campaignId.toLowerCase() !== activeCampLow) {
+    if (campaignId.toLowerCase() !== activeCampLow) {
       otherCampaignReadyCount++;
       continue;
     }
@@ -595,21 +645,18 @@ function processOutreachQueue_(forceDrafts) {
 
   if (queueToProcess.length === 0) {
     if (blockedSuppressedCount > 0 || duplicateBlockedCount > 0) {
-      const blockedClient = (typeof resolveCampaignClientName_ === 'function')
-        ? resolveCampaignClientName_(activeCampaignId, '', spreadsheet)
-        : 'Growth Target';
       logSenderExecutionEvent_(
         spreadsheet,
-        activeCampaignId || 'CMP-DEFAULT',
+        activeCampaignId,
         'OUTREACH_SUPPRESSION_BLOCKED',
         forceDrafts ? 'Drafts Only' : 'Outreach Dispatch',
         'WARN',
-        '[' + blockedClient + '] 0 dispatched — Blocked by Suppression/Invalid: ' + blockedSuppressedCount +
+        '[' + verifiedActiveClient + '] 0 dispatched — Blocked by Suppression/Invalid: ' + blockedSuppressedCount +
           ', Blocked Duplicates: ' + duplicateBlockedCount
       );
     }
 
-    let msg = 'No approved prospects are pending outreach for active campaign "' + (activeCampaignId || 'Active') + '".\n\n';
+    let msg = 'No approved prospects are pending outreach for active campaign "' + activeCampaignId + '".\n\n';
     if (otherCampaignReadyCount > 0) {
       msg += '• Note: ' + otherCampaignReadyCount + ' approved prospect(s) exist in other campaigns and were safely excluded. Switch campaigns in the Control Panel to process them.\n';
     }
@@ -631,16 +678,24 @@ function processOutreachQueue_(forceDrafts) {
 
   const campaignSettingsCache = {};
   const uniqueCampaigns = Array.from(new Set(queueToProcess.map(function(item) {
-    return item.campaignId || 'DEFAULT';
+    return item.campaignId;
   })));
 
-  uniqueCampaigns.forEach(function(cId) {
-    campaignSettingsCache[cId] = getCampaignSenderSettings_(spreadsheet, cId);
-  });
+  try {
+    uniqueCampaigns.forEach(function(cId) {
+      campaignSettingsCache[cId] = getCampaignSenderSettings_(spreadsheet, cId);
+    });
+  } catch (cfgErr) {
+    const cfgMsg = String(cfgErr && cfgErr.message ? cfgErr.message : cfgErr);
+    logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'SERVICE_BYPASSED', 'Sender Ownership Guard', 'ERROR', cfgMsg);
+    if (ui) ui.alert('Sender Configuration Blocked', cfgMsg, ui.ButtonSet.OK);
+    else Logger.log('Sender Configuration Blocked: ' + cfgMsg);
+    return;
+  }
 
   const primaryCamp = uniqueCampaigns[0];
   const primaryConfig = campaignSettingsCache[primaryCamp] || {};
-  const primaryClient = primaryConfig.clientName || 'Growth Target';
+  const primaryClient = primaryConfig.clientName;
   const configuredProv = String(primaryConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
   const effectiveMode = forceDrafts
     ? (isMicrosoft365Provider_(configuredProv.toLowerCase()) ? 'Microsoft 365 (Drafts Only)' : 'Workspace Gmail (Drafts Only)')
@@ -650,7 +705,7 @@ function processOutreachQueue_(forceDrafts) {
   const clientSendLimits = {};
   const clientSendsUsedToday = {};
   uniqueCampaigns.forEach(function(cId) {
-    const cName = (campaignSettingsCache[cId] && campaignSettingsCache[cId].clientName) || 'Growth Target';
+    const cName = campaignSettingsCache[cId].clientName;
     if (clientSendLimits[cName] === undefined) {
       clientSendLimits[cName] = getClientDailySendLimit_(spreadsheet, cName);
       clientSendsUsedToday[cName] = countClientSendsToday_(
@@ -663,7 +718,7 @@ function processOutreachQueue_(forceDrafts) {
     const modeLabel = forceDrafts ? 'Safe Mode: Drafts Only' : ('Configured Channel: ' + effectiveMode);
     let confirmMsg =
       'Mode: ' + modeLabel + '\n' +
-      'Active Campaign: ' + (activeCampaignId || uniqueCampaigns.join(', ')) + '\n' +
+      'Active Campaign: ' + activeCampaignId + '\n' +
       'Client / Owner: ' + primaryClient + '\n' +
       (primaryConfig.senderEmail ? ('Sender Mailbox: ' + primaryConfig.senderEmail + '\n') : '') +
       'Prospects to process: ' + queueToProcess.length + '\n';
@@ -706,9 +761,12 @@ function processOutreachQueue_(forceDrafts) {
   const msTokenCache = {};
 
   queueToProcess.forEach(function(item) {
-    const cId = item.campaignId || 'DEFAULT';
+    const cId = item.campaignId;
     const campaignConfig = campaignSettingsCache[cId] || getCampaignSenderSettings_(spreadsheet, cId);
-    const clientName = campaignConfig.clientName || 'Growth Target';
+    const clientName = campaignConfig.clientName;
+    if (!clientName) {
+      throw new Error('Cannot dispatch row ' + item.rowIndex + ': Client / Owner is unresolved for campaign "' + cId + '".');
+    }
 
     const configuredProvider = String(campaignConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
     let rawProvider = configuredProvider;
@@ -849,7 +907,9 @@ function processOutreachQueue_(forceDrafts) {
         errLow.indexOf('missing') >= 0 ||
         errLow.indexOf('not found in project settings') >= 0 ||
         errLow.indexOf('requires a valid') >= 0 ||
-        errLow.indexOf('oauth authentication failed') >= 0
+        errLow.indexOf('oauth authentication failed') >= 0 ||
+        errLow.indexOf('ownership') >= 0 ||
+        errLow.indexOf('fail-closed') >= 0
       );
       logSenderExecutionEvent_(
         spreadsheet,
@@ -878,7 +938,7 @@ function processOutreachQueue_(forceDrafts) {
 
   logSenderExecutionEvent_(
     spreadsheet,
-    activeCampaignId || primaryCamp,
+    activeCampaignId,
     summaryAction,
     effectiveMode,
     summaryStatus,
@@ -895,7 +955,7 @@ function processOutreachQueue_(forceDrafts) {
     }
   }
 
-  let completionMsg = 'Outreach Execution Completed (' + (activeCampaignId || primaryCamp) + ')!\n\n' +
+  let completionMsg = 'Outreach Execution Completed (' + activeCampaignId + ')!\n\n' +
     '• Successfully Processed: ' + successCount + '\n';
   if (failCount > 0) {
     completionMsg += '• Failed: ' + failCount + ' (Check "Send Error" column for details)\n';
@@ -938,19 +998,24 @@ function isMicrosoft365Provider_(providerLower) {
 
 /**
  * Universal Dispatcher: Routes to Microsoft 365 (Graph API), Google Workspace (local or client relay),
- * Smartlead, Instantly, or Custom Webhook.
+ * Smartlead, Instantly, or Custom Webhook. Fail-closed if clientName is unresolved.
  */
 function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
   const p = String(provider || '').toLowerCase();
-  const senderName = String(config.senderName || '').trim();
-  const senderEmail = String(config.senderEmail || '').trim();
-  const replyToEmail = String(config.replyToEmail || senderEmail || '').trim();
-  const clientName = String(config.clientName || 'Growth Target').trim();
-  const isLocal = typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(clientName) : true;
+  const cfg = config || {};
+  const senderName = String(cfg.senderName || '').trim();
+  const senderEmail = String(cfg.senderEmail || '').trim();
+  const replyToEmail = String(cfg.replyToEmail || senderEmail || '').trim();
+  const clientName = String(cfg.clientName || '').trim();
+
+  if (!clientName) {
+    throw new Error('Cannot dispatch outreach: Client / Owner is unresolved (fail-closed security guard).');
+  }
+  const isLocal = isSenderLocalAgencyClient_(clientName);
 
   // 1. Microsoft 365 / Exchange Online (Check BEFORE Workspace 'draft'/'direct' match)
   if (isMicrosoft365Provider_(p)) {
-    return dispatchMicrosoft365Outreach_(item, p, config, spreadsheet, msTokenCache);
+    return dispatchMicrosoft365Outreach_(item, p, cfg, spreadsheet, msTokenCache);
   }
 
   // 2. Google Workspace Drafts & Direct Send
@@ -1026,8 +1091,8 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
     }
 
     // External Client Workspace Relay (Option A): Strictly routes via client's own Relay Web App
-    const relayUrl = getSenderApiKey_('GMAIL_RELAY_URL', spreadsheet, config);
-    const relaySecret = getSenderApiKey_('GMAIL_RELAY_SECRET', spreadsheet, config);
+    const relayUrl = getSenderApiKey_('GMAIL_RELAY_URL', spreadsheet, cfg);
+    const relaySecret = getSenderApiKey_('GMAIL_RELAY_SECRET', spreadsheet, cfg);
 
     if (!/^https:\/\//i.test(relayUrl)) {
       throw new Error('Client Gmail Relay URL for "' + clientName + '" must start with https://.');
@@ -1087,8 +1152,8 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
 
   // 3. Smartlead Sequencer Integration (Option B)
   if (p.indexOf('smartlead') >= 0) {
-    const apiKey = getSenderApiKey_('SMARTLEAD_API_KEY', spreadsheet, config);
-    const campaignId = String(config.emailSenderEndpoint || config['Smartlead Campaign ID'] || '').trim();
+    const apiKey = getSenderApiKey_('SMARTLEAD_API_KEY', spreadsheet, cfg);
+    const campaignId = String(cfg.emailSenderEndpoint || cfg['Smartlead Campaign ID'] || '').trim();
     if (!apiKey) throw new Error('SMARTLEAD_API_KEY not found in Project Settings > Script Properties.');
     if (!campaignId) throw new Error('Smartlead Campaign ID is missing in Email Sender Endpoint.');
 
@@ -1129,8 +1194,8 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
 
   // 4. Instantly Sequencer Integration (Option B)
   if (p.indexOf('instantly') >= 0) {
-    const apiKey = getSenderApiKey_('INSTANTLY_API_KEY', spreadsheet, config);
-    const campaignId = String(config.emailSenderEndpoint || config['Instantly Campaign ID'] || '').trim();
+    const apiKey = getSenderApiKey_('INSTANTLY_API_KEY', spreadsheet, cfg);
+    const campaignId = String(cfg.emailSenderEndpoint || cfg['Instantly Campaign ID'] || '').trim();
     if (!apiKey) throw new Error('INSTANTLY_API_KEY not found in Project Settings > Script Properties.');
     if (!campaignId) throw new Error('Instantly Campaign ID is missing in Email Sender Endpoint.');
 
@@ -1171,12 +1236,12 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
 
   // 5. Custom HTTPS Webhook (Zapier, Make, n8n, CRM)
   if (p.indexOf('webhook') >= 0 || p.indexOf('custom') >= 0) {
-    let webhookUrl = String(config.emailSenderEndpoint || '').trim();
+    let webhookUrl = String(cfg.emailSenderEndpoint || '').trim();
     if (!webhookUrl && typeof resolveClientScopedSecret_ === 'function') {
       const urlRes = resolveClientScopedSecret_(
         ['WEBHOOK_URL', 'EMAIL_SENDER_WEBHOOK_URL'],
-        { campaignId: config.campaignId, clientName: clientName },
-        { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: spreadsheet }
+        { campaignId: cfg.campaignId, clientName: clientName },
+        { throwOnMissing: false, spreadsheet: spreadsheet }
       );
       if (urlRes.key) webhookUrl = urlRes.key;
     }
@@ -1189,8 +1254,8 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
     if (typeof resolveClientScopedSecret_ === 'function') {
       const secretRes = resolveClientScopedSecret_(
         ['WEBHOOK_SECRET'],
-        { campaignId: config.campaignId, clientName: clientName },
-        { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: spreadsheet }
+        { campaignId: cfg.campaignId, clientName: clientName },
+        { throwOnMissing: false, spreadsheet: spreadsheet }
       );
       if (secretRes.key) {
         headers['X-Webhook-Secret'] = secretRes.key;
@@ -1206,8 +1271,8 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       subject: item.subject,
       body: item.body,
       senderName: senderName,
-      senderTitle: config.senderTitle || '',
-      senderCompany: config.senderCompany || '',
+      senderTitle: cfg.senderTitle || '',
+      senderCompany: cfg.senderCompany || '',
       senderEmail: senderEmail,
       replyToEmail: replyToEmail,
       timestamp: new Date().toISOString()
@@ -1232,19 +1297,24 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
 
 /**
  * Microsoft 365 / Exchange Online Dispatcher (Microsoft Graph API v1.0).
- * Strictly isolated per Client / Owner using MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET.
+ * Strictly isolated per verified Client / Owner using MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET.
  * Uses ImmutableId + Draft-then-Send on Direct Send to capture internetMessageId & conversationId.
  */
 function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet, msTokenCache) {
-  const clientName = String(config.clientName || 'Growth Target').trim();
-  const isLocal = typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(clientName) : true;
+  const cfg = config || {};
+  const clientName = String(cfg.clientName || '').trim();
+  if (!clientName) {
+    throw new Error('Cannot dispatch Microsoft 365 outreach: Client / Owner is unresolved.');
+  }
+
+  const isLocal = isSenderLocalAgencyClient_(clientName);
   const prefix = (!isLocal && typeof normalizeClientPropertyPrefix_ === 'function')
     ? normalizeClientPropertyPrefix_(clientName)
-    : '';
+    : (!isLocal ? ('CLIENT_' + clientName.toUpperCase().replace(/[^A-Z0-9]+/g, '_') + '_') : '');
 
-  const tenantId = getSenderApiKey_('MS_TENANT_ID', spreadsheet, config);
-  const clientId = getSenderApiKey_('MS_CLIENT_ID', spreadsheet, config);
-  const clientSecret = getSenderApiKey_('MS_CLIENT_SECRET', spreadsheet, config);
+  const tenantId = getSenderApiKey_('MS_TENANT_ID', spreadsheet, cfg);
+  const clientId = getSenderApiKey_('MS_CLIENT_ID', spreadsheet, cfg);
+  const clientSecret = getSenderApiKey_('MS_CLIENT_SECRET', spreadsheet, cfg);
 
   if (!tenantId || !clientId || !clientSecret) {
     throw new Error(
@@ -1254,12 +1324,12 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
     );
   }
 
-  let senderEmail = String(config.senderEmail || '').trim();
+  let senderEmail = String(cfg.senderEmail || '').trim();
   if (!senderEmail && typeof resolveClientScopedSecret_ === 'function') {
     const emailFallback = resolveClientScopedSecret_(
       ['MS_SENDER_EMAIL'],
-      { campaignId: config.campaignId, clientName: clientName },
-      { throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: spreadsheet }
+      { campaignId: cfg.campaignId, clientName: clientName },
+      { throwOnMissing: false, spreadsheet: spreadsheet }
     );
     if (emailFallback && emailFallback.key) {
       senderEmail = String(emailFallback.key).trim();
@@ -1273,8 +1343,8 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
     );
   }
 
-  const senderName = String(config.senderName || '').trim();
-  const replyToEmail = String(config.replyToEmail || senderEmail).trim();
+  const senderName = String(cfg.senderName || '').trim();
+  const replyToEmail = String(cfg.replyToEmail || senderEmail).trim();
   const isDraftMode = String(providerLower || '').toLowerCase().indexOf('draft') >= 0;
 
   const accessToken = getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache);
@@ -1479,7 +1549,8 @@ function parseMicrosoftGraphError_(statusCode, bodyText, actionLabel, senderEmai
 }
 
 /**
- * Dynamically resolves sender profile, provider configuration, and Client / Owner per Campaign ID.
+ * Dynamically resolves sender profile, provider configuration, and verified Client / Owner per Campaign ID.
+ * Fails closed if campaignId or its Client / Owner cannot be verified.
  */
 function getCampaignSenderSettings_(spreadsheet, campaignId) {
   const settings = {
@@ -1495,9 +1566,7 @@ function getCampaignSenderSettings_(spreadsheet, campaignId) {
   };
 
   if (!spreadsheet || !campaignId) {
-    settings.clientName = 'Growth Target';
-    settings.emailSenderProvider = 'Workspace Gmail (Drafts Only)';
-    return settings;
+    throw new Error('Cannot resolve sender settings: Campaign ID is required.');
   }
 
   const campSheet = spreadsheet.getSheetByName('Campaigns');
@@ -1581,10 +1650,14 @@ function getCampaignSenderSettings_(spreadsheet, campaignId) {
     }
   }
 
-  if (!settings.clientName) {
-    settings.clientName = typeof resolveCampaignClientName_ === 'function'
-      ? resolveCampaignClientName_(campaignId, '', spreadsheet)
-      : 'Growth Target';
+  // Strictly verify ownership against authoritative record (fail closed on missing/mismatched owner)
+  if (typeof resolveCampaignClientName_ === 'function') {
+    settings.clientName = resolveCampaignClientName_(campaignId, settings.clientName, spreadsheet, {
+      throwOnUnresolved: true,
+      throwOnMismatch: true
+    });
+  } else if (!settings.clientName) {
+    throw new Error('Campaign "' + campaignId + '" has no assigned Client / Owner ("Department").');
   }
 
   if (!settings.emailSenderProvider) {
@@ -1595,18 +1668,23 @@ function getCampaignSenderSettings_(spreadsheet, campaignId) {
 }
 
 function isValidSenderSecretValue_(val) {
+  if (typeof isStudioValidSecretValue_ === 'function') {
+    return isStudioValidSecretValue_(val);
+  }
   const s = String(val || '').trim();
   if (!s) return false;
   const upper = s.toUpperCase();
-  if (upper.indexOf('PASTE_') >= 0) return false;
+  if (upper.indexOf('PASTE_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
   if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
-  if (upper.indexOf('PROTECTED') >= 0 && s.length < 35) return false;
+  if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
+  if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
   return true;
 }
 
 /**
- * Strict Client-Scoped Sender Credential Resolver.
+ * Strict Client-Scoped Sender Credential Resolver (Script Properties only).
  * For external clients, strictly requires CLIENT_{NAME}_{keyName} (zero local fallback).
+ * Fails closed on unresolved ownership, UserProperties, or sheet cells.
  */
 function getSenderApiKey_(keyName, spreadsheet, config) {
   const ctx = {
@@ -1621,61 +1699,40 @@ function getSenderApiKey_(keyName, spreadsheet, config) {
       {
         serviceLabel: 'Email Sender (' + keyName + ')',
         throwOnMissing: true,
-        allowAgentSettingsForLocal: true,
         spreadsheet: spreadsheet
       }
     );
     return resolved.key || '';
   }
 
-  const clientName = ctx.clientName || 'Growth Target';
-  const isLocal = typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(clientName) : true;
+  const clientName = String(ctx.clientName || '').trim();
+  if (!clientName) {
+    throw new Error('Cannot resolve sender credential "' + keyName + '": Client / Owner is unresolved.');
+  }
+
+  const isLocal = isSenderLocalAgencyClient_(clientName);
+  const scriptProps = PropertiesService.getScriptProperties().getProperties();
+
   if (!isLocal) {
     const prefix = typeof normalizeClientPropertyPrefix_ === 'function'
       ? normalizeClientPropertyPrefix_(clientName)
       : ('CLIENT_' + clientName.toUpperCase().replace(/[^A-Z0-9]+/g, '_') + '_');
     const targetClientKey = (prefix + keyName).toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const sp = PropertiesService.getScriptProperties().getProperties();
-    for (let k in sp) {
-      if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === targetClientKey && isValidSenderSecretValue_(sp[k])) {
-        return String(sp[k]).trim();
+    for (let k in scriptProps) {
+      if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === targetClientKey && isValidSenderSecretValue_(scriptProps[k])) {
+        return String(scriptProps[k]).trim();
       }
     }
     throw new Error('Missing client credential "' + prefix + keyName + '" in Project Settings > Script Properties.');
   }
 
   const targetKey = String(keyName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-
-  const scriptProps = PropertiesService.getScriptProperties().getProperties();
   for (let k in scriptProps) {
     if (String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
-    if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === targetKey) {
-      if (isValidSenderSecretValue_(scriptProps[k])) return String(scriptProps[k]).trim();
+    if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === targetKey && isValidSenderSecretValue_(scriptProps[k])) {
+      return String(scriptProps[k]).trim();
     }
   }
 
-  const userProps = PropertiesService.getUserProperties().getProperties();
-  for (let k in userProps) {
-    if (String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
-    if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === targetKey) {
-      if (isValidSenderSecretValue_(userProps[k])) return String(userProps[k]).trim();
-    }
-  }
-
-  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  if (ss) {
-    const agentSheet = ss.getSheetByName('Agent Settings');
-    if (agentSheet && agentSheet.getLastRow() > 1) {
-      const data = agentSheet.getDataRange().getValues();
-      for (let r = 1; r < data.length; r++) {
-        const settingKey = String(data[r][1] || data[r][0] || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-        if (settingKey === targetKey || settingKey.includes(targetKey)) {
-          const val = String(data[r][2] || '').trim();
-          if (isValidSenderSecretValue_(val)) return val;
-        }
-      }
-    }
-  }
-
-  return '';
+  throw new Error('Missing local agency credential "' + keyName + '" in Project Settings > Script Properties.');
 }

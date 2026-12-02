@@ -7,7 +7,7 @@
  *
  * CAPABILITIES:
  * 1. Multi-AI Support: Dynamically routes to GEMINI (with Grounding + Free-Tier Fallback)
- *    or OPENAI (GPT-4o) using strict Client-Scoped API keys.
+ *    or OPENAI (GPT-4o / 4.1) using fail-closed Client / Owner verification.
  * 2. Multi-Client Intelligence: Resolves Client / Owner, CUSTOM_BUSINESS_NEEDS,
  *    CAMPAIGN_FOCUS, SEARCH_KEYWORDS, and targeting parameters reliably.
  * 3. Total Campaign Cap Enforcement: Checks existing companies in the active
@@ -22,6 +22,20 @@
  *    and discovery errors to "Execution Logs", and passes usage context to ApiTracker.
  * ============================================================================
  */
+
+/**
+ * Helper: Identifies whether clientName explicitly names the local agency ("Growth Target").
+ * Empty/unresolved names return false (fail-closed).
+ */
+function isDiscoveryLocalAgencyClient_(clientName) {
+  const clean = String(clientName || '').trim();
+  if (!clean) return false;
+  if (typeof isLocalAgencyClient_ === 'function') {
+    return isLocalAgencyClient_(clean);
+  }
+  const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
+}
 
 /**
  * Safely writes an event row to "Execution Logs" (delegating to appendExecutionLogRow_ when loaded,
@@ -126,6 +140,9 @@ function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
   if (low.indexOf('runaway loop aborted') >= 0 || low.indexOf('daily api spend') >= 0) {
     action = 'BUDGET_CAP_REACHED';
     target = 'Daily Spend Cap';
+  } else if (low.indexOf('ownership') >= 0 || low.indexOf('fail-closed') >= 0 || low.indexOf('department') >= 0) {
+    action = 'SERVICE_BYPASSED';
+    target = 'Ownership Guard';
   } else if (low.indexOf('missing') >= 0 && (low.indexOf('api_key') >= 0 || low.indexOf('credential') >= 0)) {
     action = 'SERVICE_BYPASSED';
     target = low.indexOf('openai') >= 0 ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY';
@@ -133,11 +150,11 @@ function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
 
   logDiscoveryExecutionEvent_(
     ss,
-    campaignId || 'CMP-DEFAULT',
+    campaignId || 'UNSPECIFIED',
     action,
     target,
     'ERROR',
-    '[' + (clientName || 'Growth Target') + '] ' + errMsg.slice(0, 420)
+    '[' + (clientName || 'Unresolved') + '] ' + errMsg.slice(0, 420)
   );
 }
 
@@ -152,11 +169,14 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     return { success: false, message: 'A research run is already in progress. Please wait.' };
   }
 
-  let resolvedCampaignId = campaignId || '';
+  let resolvedCampaignId = String(campaignId || '').trim();
   let resolvedClientName = '';
 
   try {
-    const activeCampaignId = campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : 'CMP-005');
+    const activeCampaignId = resolvedCampaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
+    if (!activeCampaignId) {
+      return { success: false, message: 'No Campaign ID provided and no Active Campaign is selected. Save or select a campaign first.' };
+    }
     resolvedCampaignId = activeCampaignId;
     const config = getCampaignConfigurationRecord_(spreadsheet, activeCampaignId);
 
@@ -165,7 +185,10 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     }
 
     resolvedCampaignId = config.id;
-    resolvedClientName = config.department || 'Growth Target';
+    resolvedClientName = config.department || '';
+    if (!resolvedClientName) {
+      throw new Error('Campaign "' + config.id + '" has no assigned Client / Owner ("Department") in Campaigns.');
+    }
 
     const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
@@ -307,7 +330,14 @@ function runCompanyDiscoveryForSelectedCampaign() {
   let resolvedClientName = '';
 
   try {
-    const activeCampaignId = getActiveCampaignId_(spreadsheet, ui) || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : 'CMP-005');
+    const activeCampaignId = getActiveCampaignId_(spreadsheet, ui) || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
+    if (!activeCampaignId) {
+      const noCampMsg = 'No Active Campaign is selected. Save or select a campaign in the Control Panel first.';
+      if (ui) ui.alert('Active Campaign Required', noCampMsg, ui.ButtonSet.OK);
+      else Logger.log(noCampMsg);
+      return;
+    }
+
     resolvedCampaignId = activeCampaignId;
     const config = getCampaignConfigurationRecord_(spreadsheet, activeCampaignId);
 
@@ -318,7 +348,10 @@ function runCompanyDiscoveryForSelectedCampaign() {
     }
 
     resolvedCampaignId = config.id;
-    resolvedClientName = config.department || 'Growth Target';
+    resolvedClientName = config.department || '';
+    if (!resolvedClientName) {
+      throw new Error('Campaign "' + config.id + '" has no assigned Client / Owner ("Department") in Campaigns.');
+    }
 
     const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
@@ -938,7 +971,10 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
   const configSheet = spreadsheet.getSheetByName('Campaign Configuration');
   const agentSheet = spreadsheet.getSheetByName('Agent Settings');
 
-  const targetId = String(campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : 'CMP-005')).trim();
+  const targetId = String(campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '')).trim();
+  if (!targetId) {
+    throw new Error('Cannot load Campaign Configuration: no Campaign ID provided or active.');
+  }
 
   const config = {
     id: targetId,
@@ -994,10 +1030,9 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
     }
 
     const activeCfgId = String(dict['CAMPAIGNID'] || dict['ID'] || '').trim();
-    if (!hydratedFromCampaigns || !activeCfgId || activeCfgId.toLowerCase() === targetId.toLowerCase()) {
-      if (!targetId && activeCfgId) config.id = activeCfgId;
+    if (activeCfgId && activeCfgId.toLowerCase() === targetId.toLowerCase()) {
       if (dict['CAMPAIGNNAME'] || dict['NAME']) config.name = String(dict['CAMPAIGNNAME'] || dict['NAME']).trim();
-      if (dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT']) {
+      if (!config.department && (dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT'])) {
         config.department = String(dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT']).trim();
       }
       if (dict['TARGETCOUNTRIES'] || dict['TARGETGEOGRAPHY'] || dict['COUNTRIESREGIONS'] || dict['COUNTRY']) config.country = String(dict['TARGETCOUNTRIES'] || dict['TARGETGEOGRAPHY'] || dict['COUNTRIESREGIONS'] || dict['COUNTRY']).trim();
@@ -1016,13 +1051,18 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
     }
   }
 
-  if (!config.department) {
-    config.department = typeof resolveCampaignClientName_ === 'function'
-      ? resolveCampaignClientName_(config.id, '', spreadsheet)
-      : 'Growth Target';
+  // Strictly verify ownership (fail-closed: never fall back to Growth Target)
+  if (typeof resolveCampaignClientName_ === 'function') {
+    config.department = resolveCampaignClientName_(config.id, config.department, spreadsheet, {
+      throwOnUnresolved: true,
+      throwOnMismatch: true
+    });
+  } else if (!config.department) {
+    throw new Error('Campaign "' + config.id + '" has no assigned Client / Owner ("Department") in Campaigns.');
   }
 
-  if (agentSheet && agentSheet.getLastRow() > 1) {
+  // Only read Growth Target default model/provider overrides from Agent Settings for Growth Target
+  if (agentSheet && agentSheet.getLastRow() > 1 && isDiscoveryLocalAgencyClient_(config.department)) {
     const agentData = agentSheet.getDataRange().getValues();
     for (let i = 1; i < agentData.length; i++) {
       const k = String(agentData[i][1] || agentData[i][0] || '').trim().toUpperCase();
@@ -1050,18 +1090,18 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
 
 function getActiveCampaignId_(spreadsheet, ui) {
   const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  if (!ss) return 'CMP-005';
+  if (!ss) return '';
 
   const dashSheet = ss.getSheetByName('Dashboard');
   if (dashSheet) {
     const b2 = String(dashSheet.getRange('B2').getValue() || '').trim();
-    if (b2 && b2 !== 'Select Campaign' && b2 !== 'No Active Campaign') return b2;
+    if (b2 && b2 !== 'Select Campaign' && b2 !== 'No Active Campaign' && b2 !== 'None') return b2;
   }
 
   const configSheet = ss.getSheetByName('Campaign Configuration');
   if (configSheet && configSheet.getLastRow() > 1) {
     const cId = String(configSheet.getRange(2, 2).getValue() || '').trim();
-    if (cId) return cId;
+    if (cId && cId !== 'None') return cId;
   }
 
   try {
@@ -1089,7 +1129,7 @@ function getActiveCampaignId_(spreadsheet, ui) {
     } catch (e) {}
   }
 
-  return 'CMP-005';
+  return '';
 }
 
 function updateCampaignDiscoveryCounts_(spreadsheet, campaignId) {

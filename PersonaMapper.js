@@ -25,12 +25,46 @@ const PERSONA_MAPPER_SHEETS_ = {
 };
 
 /**
- * Validates budget hard cap & AI key before spending tokens.
+ * Helper: Identifies whether clientName explicitly names the local agency ("Growth Target").
+ * Empty/unresolved names return false (fail-closed).
+ */
+function isPersonaLocalAgencyClient_(clientName) {
+  const clean = String(clientName || '').trim();
+  if (!clean) return false;
+  if (typeof isLocalAgencyClient_ === 'function') {
+    return isLocalAgencyClient_(clean);
+  }
+  const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
+}
+
+/**
+ * Resolves and strictly verifies ownership before spending tokens or credits.
+ */
+function resolveVerifiedPersonaClientName_(spreadsheet, campaignId, settings) {
+  const supplied = (settings && settings['Department']) ? String(settings['Department']).trim() : '';
+  if (typeof resolveCampaignClientName_ === 'function') {
+    return resolveCampaignClientName_(campaignId || '', supplied, spreadsheet, {
+      throwOnUnresolved: true,
+      throwOnMismatch: true
+    });
+  }
+  if (!supplied) {
+    throw new Error('Cannot resolve ownership for campaign "' + (campaignId || '') + '": missing Department.');
+  }
+  return supplied;
+}
+
+/**
+ * Validates ownership, budget hard cap & AI key before spending tokens.
  * Optional enrichment/verification tools (Search, B2B, Verifier) warn and bypass cleanly.
  */
 function validatePersonaPreRunGuardrails_(spreadsheet, campaignId, settings, options) {
   const opts = options || {};
-  const clientName = (settings && settings['Department']) || 'Growth Target';
+  const clientName = resolveVerifiedPersonaClientName_(spreadsheet, campaignId, settings);
+  if (settings && !settings['Department']) {
+    settings['Department'] = clientName;
+  }
 
   if (typeof checkApiBudgetGuardrails_ === 'function') {
     checkApiBudgetGuardrails_(campaignId, clientName);
@@ -46,12 +80,16 @@ function validatePersonaPreRunGuardrails_(spreadsheet, campaignId, settings, opt
         {
           serviceLabel: aiProv + ' AI',
           throwOnMissing: true,
-          allowAgentSettingsForLocal: (typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(clientName) : true),
           spreadsheet: spreadsheet
         }
       );
       if (!aiRes.key) {
         throw new Error('Missing ' + aiRes.expectedProperty + ' in Script Properties for "' + clientName + '".');
+      }
+    } else {
+      const fallbackAiKey = resolvePersonaStandaloneScriptSecret_([aiKeyProp], clientName);
+      if (!fallbackAiKey.key) {
+        throw new Error('Missing ' + fallbackAiKey.expectedProperty + ' in Script Properties for "' + clientName + '".');
       }
     }
   }
@@ -342,14 +380,27 @@ function verifySelectedProspectEmails() {
   const fallbackActiveCid = typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '';
   const settingsCache = {};
   const uniqueCampaignIds = [];
-  targetRows.forEach(function(rNum) {
+  for (let i = 0; i < targetRows.length; i++) {
+    const rNum = targetRows[i];
     const row = allRows[rNum - 2] || [];
-    const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid || 'DEFAULT';
+    const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid;
+    if (!cid) {
+      const noCidMsg = 'Row ' + rNum + ' has no Campaign ID and no Active Campaign is set. Assign a Campaign ID before verifying emails.';
+      if (ui) ui.alert('Verification Blocked', noCidMsg, ui.ButtonSet.OK);
+      else Logger.log('Verification Blocked: ' + noCidMsg);
+      return;
+    }
     if (!settingsCache[cid]) {
-      settingsCache[cid] = getPersonaMapperSettings_(ss, cid);
+      try {
+        settingsCache[cid] = getPersonaMapperSettings_(ss, cid);
+      } catch (setErr) {
+        if (ui) ui.alert('Verification Blocked', setErr.message, ui.ButtonSet.OK);
+        else Logger.log('Verification Blocked: ' + setErr.message);
+        return;
+      }
       uniqueCampaignIds.push(cid);
     }
-  });
+  }
 
   try {
     uniqueCampaignIds.forEach(function(cid) {
@@ -360,8 +411,8 @@ function verifySelectedProspectEmails() {
       validatePersonaPreRunGuardrails_(ss, cid, st, { requireAi: false, strictVerifier: true });
     });
   } catch (preErr) {
-    const preCid = uniqueCampaignIds[0] || fallbackActiveCid || 'DEFAULT';
-    const preClient = (settingsCache[preCid] && settingsCache[preCid]['Department']) || 'Growth Target';
+    const preCid = uniqueCampaignIds[0] || fallbackActiveCid || 'UNSPECIFIED';
+    const preClient = (settingsCache[preCid] && settingsCache[preCid]['Department']) || 'Unresolved';
     appendExecutionLogRow_(ss, preCid, 'SERVICE_BYPASSED', 'Email Verifier', 'WARN', '[' + preClient + '] ' + preErr.message);
     if (ui) ui.alert('Verification Pre-Check Blocked', preErr.message, ui.ButtonSet.OK);
     else Logger.log('Verification Pre-Check Blocked: ' + preErr.message);
@@ -370,7 +421,7 @@ function verifySelectedProspectEmails() {
 
   const primarySettings = settingsCache[uniqueCampaignIds[0]] || {};
   const primaryProvider = String(primarySettings['Email Verification Provider'] || 'ZeroBounce').trim();
-  const primaryClient = String(primarySettings['Department'] || 'Growth Target').trim();
+  const primaryClient = String(primarySettings['Department'] || '').trim();
 
   if (ui) {
     const confirm = ui.alert(
@@ -393,9 +444,9 @@ function verifySelectedProspectEmails() {
 
   targetRows.forEach(function(rowNum) {
     const row = allRows[rowNum - 2] || [];
-    const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid || 'DEFAULT';
+    const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid;
     const settings = settingsCache[cid];
-    const clientName = settings['Department'] || 'Growth Target';
+    const clientName = settings['Department'];
     checkedCampaignClients[cid] = clientName;
 
     const rawEmail = String(row[emailCol] || '').trim().toLowerCase();
@@ -675,7 +726,10 @@ function runPersonaMapperFromSidebar(campaignId) {
     return { success: false, message: 'Persona Mapper is already running. Try again after it finishes.' };
   }
   try {
-    const activeId = campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : 'CMP-001');
+    const activeId = String(campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '') || '').trim();
+    if (!activeId) {
+      return { success: false, message: 'No Campaign ID provided and no Active Campaign is selected. Save or select a campaign first.' };
+    }
     return executePersonaMapperBatch_(spreadsheet, activeId);
   } catch (err) {
     Logger.log('Persona Mapper Error: ' + err.stack);
@@ -717,12 +771,19 @@ function runPersonaMapperForSelectedCampaign() {
 
 function executePersonaMapperBatch_(spreadsheet, activeId) {
   ensurePersonaMapperSheets_(spreadsheet);
+  if (!activeId || !String(activeId).trim()) {
+    return { success: false, message: 'No Campaign ID provided. Select or save an Active Campaign first.' };
+  }
+
   const settings = getPersonaMapperSettings_(spreadsheet, activeId);
   if (!toBoolean_(settings['Persona Mapper Enabled'])) {
     return { success: false, message: 'Persona Mapper is disabled for campaign ' + activeId + '. Enable it in settings.' };
   }
 
-  const clientName = settings['Department'] || 'Growth Target';
+  // Strictly verify campaign ownership BEFORE checking company DB or spending credits
+  const clientName = resolveVerifiedPersonaClientName_(spreadsheet, activeId, settings);
+  settings['Department'] = clientName;
+
   const providerChoice = String(settings['AI Provider'] || 'GEMINI').toUpperCase();
   const modelChoice = resolvePersonaAiModel_(providerChoice, settings['AI Model']);
   const providerLabel = providerChoice === 'OPENAI' ? 'OpenAI (' + modelChoice + ')' : 'Google Gemini (' + modelChoice + ')';
@@ -1149,6 +1210,9 @@ function buildAlternateEmailCandidates_(personaName, domain, primaryEmail, domai
  */
 
 function isValidPersonaSecretValue_(val) {
+  if (typeof isStudioValidSecretValue_ === 'function') {
+    return isStudioValidSecretValue_(val);
+  }
   const s = String(val || '').trim();
   if (!s) return false;
   const upper = s.toUpperCase();
@@ -1157,6 +1221,37 @@ function isValidPersonaSecretValue_(val) {
   if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
   if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
   return true;
+}
+
+/**
+ * Strict Script-Properties-only fallback resolver when Code.js is not loaded.
+ * Never reads UserProperties or Agent Settings cells, and never falls back to Growth Target.
+ */
+function resolvePersonaStandaloneScriptSecret_(candidateKeys, clientName) {
+  const keys = Array.isArray(candidateKeys) ? candidateKeys : [candidateKeys];
+  const cleanClient = String(clientName || '').trim();
+  if (!cleanClient) {
+    return { key: '', expectedProperty: keys[0] || '' };
+  }
+
+  const isLocal = isPersonaLocalAgencyClient_(cleanClient);
+  const prefix = isLocal
+    ? ''
+    : ('CLIENT_' + cleanClient.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') + '_');
+  const expectedProperty = prefix + (keys[0] || '');
+  const sp = PropertiesService.getScriptProperties().getProperties();
+
+  for (let i = 0; i < keys.length; i++) {
+    const rawProp = prefix + keys[i];
+    const normTarget = rawProp.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    for (let k in sp) {
+      if (isLocal && String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
+      if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === normTarget && isValidPersonaSecretValue_(sp[k])) {
+        return { key: String(sp[k]).trim(), expectedProperty: expectedProperty };
+      }
+    }
+  }
+  return { key: '', expectedProperty: expectedProperty };
 }
 
 function resolveSearchProviderSecret_(spreadsheet, settings, searchProviderName) {
@@ -1174,12 +1269,14 @@ function resolveSearchProviderSecret_(spreadsheet, settings, searchProviderName)
     const resolved = resolveClientScopedSecret_(
       candidateKeys,
       { campaignId: campaignId, clientName: clientName },
-      { serviceLabel: searchProviderName, throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: spreadsheet }
+      { serviceLabel: searchProviderName, throwOnMissing: false, spreadsheet: spreadsheet }
     );
-    return { key: isValidPersonaSecretValue_(resolved.key) ? String(resolved.key).trim() : '', expectedProperty: resolved.expectedProperty || candidateKeys[0] };
+    return {
+      key: isValidPersonaSecretValue_(resolved.key) ? String(resolved.key).trim() : '',
+      expectedProperty: resolved.expectedProperty || candidateKeys[0]
+    };
   }
-  const val = PropertiesService.getScriptProperties().getProperty(candidateKeys[0]);
-  return { key: isValidPersonaSecretValue_(val) ? String(val).trim() : '', expectedProperty: candidateKeys[0] };
+  return resolvePersonaStandaloneScriptSecret_(candidateKeys, clientName);
 }
 
 function resolveSerperApiKey_(spreadsheet, settings) {
@@ -1370,11 +1467,13 @@ function fetchPersonaSearchContext_(company, settings, spreadsheet, runtimeState
   const sLow = searchProviderName.toLowerCase();
   if (!searchProviderName || sLow === 'none' || sLow.indexOf('ai grounding') >= 0) return empty;
 
+  const campaignId = (settings && settings['Campaign ID']) || '';
+  const clientName = (settings && settings['Department']) || '';
+  if (!clientName) return empty;
+
   const keyInfo = resolveSearchProviderSecret_(spreadsheet, settings, searchProviderName);
   if (!keyInfo.key) return empty;
 
-  const campaignId = (settings && settings['Campaign ID']) || 'CMP-DEFAULT';
-  const clientName = (settings && settings['Department']) || 'Growth Target';
   const searchEndpoint = String((settings && settings['Search Endpoint']) || '').trim();
   const companyName = String((company && (company['Company name'] || company['Company Name'])) || '').trim();
   const companyDomain = extractPersonaDomainFromUrl_((company && (company['Domain'] || company['Website'])) || '');
@@ -1455,18 +1554,20 @@ function resolveB2bProviderSecret_(spreadsheet, settings, providerName) {
   if (typeof resolveClientScopedSecret_ === 'function') {
     const resolved = resolveClientScopedSecret_(
       candidateKeys, { campaignId: campaignId, clientName: clientName },
-      { serviceLabel: providerName, throwOnMissing: false, allowAgentSettingsForLocal: false, spreadsheet: spreadsheet }
+      { serviceLabel: providerName, throwOnMissing: false, spreadsheet: spreadsheet }
     );
-    return { key: isValidPersonaSecretValue_(resolved.key) ? String(resolved.key).trim() : '', expectedProperty: resolved.expectedProperty || candidateKeys[0] };
+    return {
+      key: isValidPersonaSecretValue_(resolved.key) ? String(resolved.key).trim() : '',
+      expectedProperty: resolved.expectedProperty || candidateKeys[0]
+    };
   }
-  const val = PropertiesService.getScriptProperties().getProperty(candidateKeys[0]);
-  return { key: isValidPersonaSecretValue_(val) ? String(val).trim() : '', expectedProperty: candidateKeys[0] };
+  return resolvePersonaStandaloneScriptSecret_(candidateKeys, clientName);
 }
 
 function resolveActiveB2bProvidersPlan_(spreadsheet, settings, runtimeState, campaignId, clientName) {
   const rawChoice = String((settings && settings['B2B DB Provider']) || 'None').trim();
   const cLow = rawChoice.toLowerCase();
-  if (!rawChoice || cLow === 'none') return { mode: 'None', providers: [] };
+  if (!rawChoice || cLow === 'none' || !clientName) return { mode: 'None', providers: [] };
 
   if (cLow.indexOf('waterfall') >= 0) {
     const order = (typeof APP_CONFIG !== 'undefined' && Array.isArray(APP_CONFIG.b2bAutoWaterfallOrder))
@@ -1839,8 +1940,10 @@ function fetchB2bStage1Discovery_(company, settings, spreadsheet, b2bPlan, searc
   const companyName = String((company && (company['Company name'] || company['Company Name'])) || '').trim();
   if (!companyDomain) return empty;
 
-  const campaignId = (settings && settings['Campaign ID']) || 'CMP-DEFAULT';
-  const clientName = (settings && settings['Department']) || 'Growth Target';
+  const campaignId = (settings && settings['Campaign ID']) || '';
+  const clientName = (settings && settings['Department']) || '';
+  if (!clientName) return empty;
+
   const maxPersonas = Math.max(1, Math.min(3, Number(settings && settings['Personas Per Company']) || 2));
   const hasSearchResults = Boolean(searchContext && searchContext.linkedinResults && searchContext.linkedinResults.length > 0);
   const apolloEntry = b2bPlan.providers.find(function(p) { return p.name === 'Apollo.io'; });
@@ -1906,8 +2009,10 @@ function lookupEmailInB2bProviders_(persona, companyDomain, companyName, setting
   if (cachedMatch && cachedMatch.email && cachedMatch.companyMatched) return cachedMatch;
   if (!b2bPlan || !Array.isArray(b2bPlan.providers) || !b2bPlan.providers.length) return null;
 
-  const campaignId = (settings && settings['Campaign ID']) || 'CMP-DEFAULT';
-  const clientName = (settings && settings['Department']) || 'Growth Target';
+  const campaignId = (settings && settings['Campaign ID']) || '';
+  const clientName = (settings && settings['Department']) || '';
+  if (!clientName) return null;
+
   const tok = extractFirstAndLastTokens_(persona.name || '');
   const params = { name: persona.name || '', firstName: tok ? tok.first : '', lastName: tok ? tok.lastHyphen : '', title: persona.title || '', linkedinUrl: persona.linkedinUrl || '' };
 
@@ -2113,7 +2218,7 @@ function getCompanyEvidenceSnippets_(spreadsheet, campaignId, companyName) {
 }
 
 function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchContext, domainStats, b2bDiscovery) {
-  const clientOwner = settings['Department'] || 'Growth Target';
+  const clientOwner = settings['Department'];
   const senderName = settings['Sender Name'] || 'Alex Mercer';
   const senderTitle = settings['Sender Title'] || 'Solutions Consultant';
   const senderCompany = settings['Sender Company'] || 'eValuater Solutions';
@@ -2171,8 +2276,9 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
   const campaignsSheet = spreadsheet.getSheetByName('Campaigns');
   const agentSheet = spreadsheet.getSheetByName('Agent Settings');
 
+  const cleanCampId = String(campaignId || '').trim();
   const merged = {
-    'Campaign ID': campaignId || 'CMP-001', 'Campaign Name': '', 'Persona Mapper Enabled': true,
+    'Campaign ID': cleanCampId, 'Campaign Name': '', 'Persona Mapper Enabled': true,
     'AI Provider': '', 'AI Model': '', 'Department': '', 'Persona Titles': '', 'Search Keywords': '',
     'Campaign Focus': '', 'Custom Business Needs': '', 'Sender Name': 'Alex Mercer',
     'Sender Title': 'Solutions Consultant', 'Sender Company': 'eValuater Solutions',
@@ -2189,9 +2295,9 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
     'Weight Digital Transformation Relevance': 15, 'Weight Business Triggers': 15, 'Weight eValuater Solution Fit': 10
   };
 
-  if (campaignsSheet && campaignsSheet.getLastRow() > 1) {
+  if (campaignsSheet && campaignsSheet.getLastRow() > 1 && cleanCampId) {
     const campMatch = getPersonaMapperSheetRecords_(campaignsSheet).find(function(row) {
-      return String(row['Campaign ID'] || '').trim().toLowerCase() === String(campaignId).trim().toLowerCase();
+      return String(row['Campaign ID'] || '').trim().toLowerCase() === cleanCampId.toLowerCase();
     });
     if (campMatch) {
       if (campMatch['Campaign Config JSON']) {
@@ -2225,16 +2331,18 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
     }
   }
 
-  if (configSheet && configSheet.getLastRow() > 1) {
+  if (configSheet && configSheet.getLastRow() > 1 && cleanCampId) {
     const data = configSheet.getDataRange().getValues(), dict = {};
     for (let r = 1; r < data.length; r++) {
       const k = String(data[r][0] || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (k) dict[k] = data[r][1];
     }
     const activeConfigId = String(dict['CAMPAIGNID'] || '').trim();
-    if (!activeConfigId || activeConfigId.toLowerCase() === String(campaignId).trim().toLowerCase()) {
+    if (activeConfigId && activeConfigId.toLowerCase() === cleanCampId.toLowerCase()) {
       if (dict['CAMPAIGNNAME'] || dict['NAME']) merged['Campaign Name'] = String(dict['CAMPAIGNNAME'] || dict['NAME']);
-      if (dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT']) merged['Department'] = String(dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT']).trim();
+      if (!merged['Department'] && (dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT'])) {
+        merged['Department'] = String(dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT']).trim();
+      }
       if (dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']) merged['AI Provider'] = String(dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']).trim().toUpperCase();
       if (dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']) merged['AI Model'] = String(dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']).trim();
       if (dict['TARGETTITLES'] || dict['TARGETPERSONATITLES']) merged['Persona Titles'] = String(dict['TARGETTITLES'] || dict['TARGETPERSONATITLES']);
@@ -2256,17 +2364,25 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
     }
   }
 
-  if (settingsSheet && settingsSheet.getLastRow() > 1) {
+  if (settingsSheet && settingsSheet.getLastRow() > 1 && cleanCampId) {
     const match = getPersonaMapperSheetRecords_(settingsSheet).find(function(row) {
-      return String(row['Campaign ID'] || '').trim().toLowerCase() === String(campaignId).trim().toLowerCase();
+      return String(row['Campaign ID'] || '').trim().toLowerCase() === cleanCampId.toLowerCase();
     });
     if (match) Object.keys(match).forEach(function(k) { if (match[k] !== '' && match[k] !== null && match[k] !== undefined) merged[k] = match[k]; });
   }
 
-  if (!merged['Department']) merged['Department'] = typeof resolveCampaignClientName_ === 'function' ? resolveCampaignClientName_(campaignId, '', spreadsheet) : 'Growth Target';
+  // Authoritative fail-closed ownership verification (never falls back to Growth Target)
+  if (typeof resolveCampaignClientName_ === 'function') {
+    merged['Department'] = resolveCampaignClientName_(cleanCampId, merged['Department'] || '', spreadsheet, {
+      throwOnUnresolved: false,
+      throwOnMismatch: true
+    });
+  }
+
   if (!merged['Custom Business Needs'] && merged['Notes']) merged['Custom Business Needs'] = String(merged['Notes']);
 
-  if (agentSheet && agentSheet.getLastRow() > 1) {
+  // Only read Growth Target default model/provider overrides from Agent Settings for Growth Target
+  if (agentSheet && agentSheet.getLastRow() > 1 && isPersonaLocalAgencyClient_(merged['Department'])) {
     const agentData = agentSheet.getDataRange().getValues();
     for (let i = 1; i < agentData.length; i++) {
       const k = String(agentData[i][1] || agentData[i][0] || '').trim().toUpperCase();
@@ -2733,18 +2849,23 @@ function resolveVerifierApiKey_(spreadsheet, settings, options) {
   const clientName = (settings && settings['Department']) || '';
 
   if (typeof resolveClientScopedSecret_ === 'function') {
-    const isLocal = typeof isLocalAgencyClient_ === 'function' ? isLocalAgencyClient_(clientName) : true;
     const resolved = resolveClientScopedSecret_(
-      candidateKeys, { campaignId: campaignId, clientName: clientName },
-      { serviceLabel: provider + ' Email Verifier', throwOnMissing: Boolean(opts.throwOnMissing && !isLocal), allowAgentSettingsForLocal: isLocal, spreadsheet: spreadsheet }
+      candidateKeys,
+      { campaignId: campaignId, clientName: clientName },
+      {
+        serviceLabel: provider + ' Email Verifier',
+        throwOnMissing: Boolean(opts.throwOnMissing),
+        spreadsheet: spreadsheet
+      }
     );
     return isValidPersonaSecretValue_(resolved.key) ? String(resolved.key).trim() : '';
   }
 
-  const sp = PropertiesService.getScriptProperties().getProperties(), up = PropertiesService.getUserProperties().getProperties();
-  for (let i = 0; i < candidateKeys.length; i++) if (isValidPersonaSecretValue_(sp[candidateKeys[i]])) return String(sp[candidateKeys[i]]).trim();
-  for (let i = 0; i < candidateKeys.length; i++) if (isValidPersonaSecretValue_(up[candidateKeys[i]])) return String(up[candidateKeys[i]]).trim();
-  return '';
+  const fallback = resolvePersonaStandaloneScriptSecret_(candidateKeys, clientName);
+  if (!fallback.key && opts.throwOnMissing) {
+    throw new Error('Missing verifier credential "' + fallback.expectedProperty + '" in Project Settings > Script Properties.');
+  }
+  return fallback.key || '';
 }
 
 function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState) {
@@ -2752,8 +2873,11 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
   if (provider === 'None') {
     return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Email verification set to None.' };
   }
-  const campaignId = settings['Campaign ID'] || 'CMP-DEFAULT';
-  const clientName = settings['Department'] || 'Growth Target';
+  const campaignId = settings['Campaign ID'] || '';
+  const clientName = settings['Department'] || '';
+  if (!clientName) {
+    return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Client / Owner unresolved — verification skipped.' };
+  }
 
   if (runtimeState && runtimeState.verifierExhausted) {
     return { configured: false, outOfCredits: true, status: 'unverified', subStatus: '', provider: provider, notes: provider + ' bypassed (out of credits or unavailable).' };

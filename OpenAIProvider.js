@@ -4,12 +4,34 @@
  * OPENAI AI PROVIDER (WITH USAGE TRACKING, BUDGET GUARDRAILS & CLIENT ISOLATION)
  * ============================================================================
  * File: OpenAIProvider.gs / OpenAIProvider.js
- * 
+ *
  * Handles LLM calls to OpenAI Responses API & Chat Completions with
- * client-isolated budget hard-cap checks, strict client-scoped API key
- * resolution, accurate token extraction, and API usage logging.
+ * fail-closed campaign/client ownership verification, client-isolated budget
+ * hard-cap checks, strict Script Properties key resolution, accurate token
+ * extraction, and API usage logging.
  * ============================================================================
  */
+
+/**
+ * Helper: Verifies campaign/client ownership strictly (fail-closed) before budget or key access.
+ */
+function resolveVerifiedOpenAiClientName_(requestObj) {
+  const req = requestObj || {};
+  const verified = (typeof resolveCampaignClientName_ === 'function')
+    ? resolveCampaignClientName_(req.campaignId || '', req.clientName || '', null, {
+        throwOnUnresolved: true,
+        throwOnMismatch: true
+      })
+    : String(req.clientName || '').trim();
+
+  if (!verified) {
+    throw new Error(
+      'Cannot execute OpenAI request: Campaign / Client ownership could not be verified. ' +
+      '(Fail-closed security guard — local Growth Target credentials are never used as fallback.)'
+    );
+  }
+  return verified;
+}
 
 function requestOpenAIResponse_(request) {
   if (!request || !request.model) {
@@ -19,12 +41,16 @@ function requestOpenAIResponse_(request) {
     throw new Error('AI request input is required.');
   }
 
-  // 0. Pre-Flight Budget Hard Cap Check (Scoped per Client / Owner)
+  // 0A. Fail-Closed Campaign / Client Ownership Verification
+  const verifiedClientName = resolveVerifiedOpenAiClientName_(request);
+  const scopedRequest = Object.assign({}, request, { clientName: verifiedClientName });
+
+  // 0B. Pre-Flight Budget Hard Cap Check (Scoped per Verified Client / Owner)
   if (typeof checkApiBudgetGuardrails_ === 'function') {
-    checkApiBudgetGuardrails_(request.campaignId, request.clientName);
+    checkApiBudgetGuardrails_(scopedRequest.campaignId, scopedRequest.clientName);
   }
 
-  const apiKey = resolveValidOpenAiApiKey_(request);
+  const apiKey = resolveValidOpenAiApiKey_(scopedRequest);
   if (!apiKey) {
     throw new Error('The OpenAI API key is not configured in Apps Script Script Properties.');
   }
@@ -34,14 +60,14 @@ function requestOpenAIResponse_(request) {
     : 'https://api.openai.com/v1/responses';
 
   try {
-    return executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, true);
+    return executeOpenAIResponsesFetch_(responsesUrl, apiKey, scopedRequest, true);
   } catch (err) {
-    if (err && err.isWebSearchFallbackEligible && Array.isArray(request.tools) && request.tools.length > 0) {
+    if (err && err.isWebSearchFallbackEligible && Array.isArray(scopedRequest.tools) && scopedRequest.tools.length > 0) {
       Logger.log('OpenAI web_search tool unavailable for current tier/model (' + err.message + '). Retrying without web_search...');
       if (typeof checkApiBudgetGuardrails_ === 'function') {
-        checkApiBudgetGuardrails_(request.campaignId, request.clientName);
+        checkApiBudgetGuardrails_(scopedRequest.campaignId, scopedRequest.clientName);
       }
-      return executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, false);
+      return executeOpenAIResponsesFetch_(responsesUrl, apiKey, scopedRequest, false);
     }
     throw err;
   }
@@ -147,33 +173,39 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
 }
 
 /**
- * Guarded Chat Completions helper (/v1/chat/completions) with full ApiTracker budget & usage logging.
+ * Guarded Chat Completions helper (/v1/chat/completions) with fail-closed ownership
+ * verification, ApiTracker budget checks, and usage logging.
  */
 function requestOpenAIChatCompletion_(options) {
   if (!options || !options.prompt) {
     throw new Error('OpenAI Chat Completion requires a prompt.');
   }
 
+  // 0A. Fail-Closed Campaign / Client Ownership Verification
+  const verifiedClientName = resolveVerifiedOpenAiClientName_(options);
+  const scopedOptions = Object.assign({}, options, { clientName: verifiedClientName });
+
+  // 0B. Pre-Flight Budget Hard Cap Check (Scoped per Verified Client / Owner)
   if (typeof checkApiBudgetGuardrails_ === 'function') {
-    checkApiBudgetGuardrails_(options.campaignId, options.clientName);
+    checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName);
   }
 
-  const apiKey = resolveValidOpenAiApiKey_(options);
+  const apiKey = resolveValidOpenAiApiKey_(scopedOptions);
   if (!apiKey) {
     throw new Error('OPENAI_API_KEY is not configured in Project Settings (Script Properties).');
   }
 
-  const model = options.model || ((typeof APP_CONFIG !== 'undefined' && APP_CONFIG.defaultOpenAiModel) ? APP_CONFIG.defaultOpenAiModel : 'gpt-4o');
+  const model = scopedOptions.model || ((typeof APP_CONFIG !== 'undefined' && APP_CONFIG.defaultOpenAiModel) ? APP_CONFIG.defaultOpenAiModel : 'gpt-4o');
   const chatUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.openAiChatCompletionsUrl)
     ? APP_CONFIG.openAiChatCompletionsUrl
     : 'https://api.openai.com/v1/chat/completions';
 
   const payload = {
     model: model,
-    messages: [{ role: 'user', content: options.prompt }],
-    temperature: options.temperature !== undefined ? options.temperature : 0.2
+    messages: [{ role: 'user', content: scopedOptions.prompt }],
+    temperature: scopedOptions.temperature !== undefined ? scopedOptions.temperature : 0.2
   };
-  if (options.json) {
+  if (scopedOptions.json) {
     payload.response_format = { type: 'json_object' };
   }
 
@@ -191,10 +223,10 @@ function requestOpenAIChatCompletion_(options) {
   } catch (netErr) {
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({
-        campaignId: options.campaignId,
-        clientName: options.clientName,
+        campaignId: scopedOptions.campaignId,
+        clientName: scopedOptions.clientName,
         serviceName: 'OPENAI',
-        operation: options.operation || 'OpenAIChatCompletion',
+        operation: scopedOptions.operation || 'OpenAIChatCompletion',
         httpStatus: 500,
         inputUnits: 0,
         outputUnits: 0,
@@ -209,10 +241,10 @@ function requestOpenAIChatCompletion_(options) {
   if (statusCode < 200 || statusCode >= 300) {
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({
-        campaignId: options.campaignId,
-        clientName: options.clientName,
+        campaignId: scopedOptions.campaignId,
+        clientName: scopedOptions.clientName,
         serviceName: 'OPENAI',
-        operation: options.operation || 'OpenAIChatCompletion',
+        operation: scopedOptions.operation || 'OpenAIChatCompletion',
         httpStatus: statusCode,
         inputUnits: 0,
         outputUnits: 0,
@@ -231,10 +263,10 @@ function requestOpenAIChatCompletion_(options) {
 
   if (typeof logApiUsage_ === 'function') {
     logApiUsage_({
-      campaignId: options.campaignId,
-      clientName: options.clientName,
+      campaignId: scopedOptions.campaignId,
+      clientName: scopedOptions.clientName,
       serviceName: 'OPENAI',
-      operation: options.operation || 'OpenAIChatCompletion',
+      operation: scopedOptions.operation || 'OpenAIChatCompletion',
       httpStatus: statusCode,
       inputUnits: inputTokens,
       outputUnits: outputTokens,
@@ -248,7 +280,8 @@ function requestOpenAIChatCompletion_(options) {
 }
 
 /**
- * Resolves a valid OpenAI API key strictly scoped to the campaign's Client / Owner.
+ * Resolves a valid OpenAI API key strictly scoped to the campaign's Client / Owner
+ * from Apps Script Script Properties only (never UserProperties or sheet cells).
  * External clients require CLIENT_{NAME}_OPENAI_API_KEY (zero local fallback).
  */
 function resolveValidOpenAiApiKey_(context) {
@@ -265,33 +298,61 @@ function resolveValidOpenAiApiKey_(context) {
       },
       {
         serviceLabel: 'OpenAI',
-        throwOnMissing: true,
-        allowAgentSettingsForLocal: true
+        throwOnMissing: true
       }
     );
     return resolved.key || '';
   }
 
-  const scriptVal = PropertiesService.getScriptProperties().getProperty(propName);
-  if (isValidOpenAiKeyValue_(scriptVal)) return String(scriptVal).trim();
+  // Standalone Script Properties-only fallback (fail-closed)
+  const clientName = context && context.clientName ? String(context.clientName).trim() : '';
+  if (!clientName) {
+    throw new Error('Cannot resolve OpenAI API key: Client / Owner is unresolved.');
+  }
 
-  const userVal = PropertiesService.getUserProperties().getProperty(propName);
-  if (isValidOpenAiKeyValue_(userVal)) return String(userVal).trim();
+  const normClient = clientName.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const isLocal = (normClient === 'GROWTHTARGET' || normClient === 'LOCAL' || normClient === 'AGENCY' || normClient === 'DEFAULT');
+  const scriptProps = PropertiesService.getScriptProperties().getProperties();
 
-  if (typeof getStudioApiKey === 'function') {
-    const studioVal = getStudioApiKey('OPENAI', context);
-    if (isValidOpenAiKeyValue_(studioVal)) return String(studioVal).trim();
+  if (!isLocal) {
+    const prefix = 'CLIENT_' + clientName.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') + '_';
+    const targetProp = prefix + propName;
+    const normTargets = [
+      targetProp.replace(/[^A-Z0-9]/g, ''),
+      (prefix + 'OPENAI_API_KEY').replace(/[^A-Z0-9]/g, '')
+    ];
+    for (let k in scriptProps) {
+      if (normTargets.indexOf(k.toUpperCase().replace(/[^A-Z0-9]/g, '')) >= 0 && isValidOpenAiKeyValue_(scriptProps[k])) {
+        return String(scriptProps[k]).trim();
+      }
+    }
+    throw new Error('Missing client credential "' + targetProp + '" in Project Settings > Script Properties.');
+  }
+
+  const normLocalTargets = [
+    propName.toUpperCase().replace(/[^A-Z0-9]/g, ''),
+    'OPENAIAPIKEY'
+  ];
+  for (let k in scriptProps) {
+    if (String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
+    if (normLocalTargets.indexOf(k.toUpperCase().replace(/[^A-Z0-9]/g, '')) >= 0 && isValidOpenAiKeyValue_(scriptProps[k])) {
+      return String(scriptProps[k]).trim();
+    }
   }
 
   return '';
 }
 
 function isValidOpenAiKeyValue_(val) {
+  if (typeof isStudioValidSecretValue_ === 'function') {
+    return isStudioValidSecretValue_(val);
+  }
   const s = String(val || '').trim();
   if (!s) return false;
   const upper = s.toUpperCase();
-  if (upper.indexOf('PASTE_') >= 0) return false;
+  if (upper.indexOf('PASTE_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
   if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
-  if (upper.indexOf('PROTECTED') >= 0 && s.length < 35) return false;
+  if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
+  if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
   return true;
 }
