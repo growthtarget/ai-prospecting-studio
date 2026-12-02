@@ -18,8 +18,9 @@
  *    (including protected Search API & B2B Contact DB Script Property indicators),
  *    spend caps, verifier thresholds, and daily send limits.
  * 7. Filters "Agent Settings" cleanly to the active Client / Owner.
- * 8. Initializes and formats "API_Usage_Log" plus "EmailEvents" & "Email Deliverability",
- *    and ensures Dashboard includes Search API Configured (Row 15) & B2B Contact DB Configured (Row 16).
+ * 8. Initializes and formats "API_Usage_Log", repairs "Execution Logs" (6 canonical cols A:F),
+ *    initializes "EmailEvents" & "Email Deliverability", and ensures Dashboard includes
+ *    Search API Configured (Row 15) & B2B Contact DB Configured (Row 16).
  * ============================================================================
  */
 
@@ -89,10 +90,8 @@ function setupAllSheetsAndDropdowns() {
   // 13. Setup Agent Settings Tab with Local Defaults + Per-Client Blocks & Active Filter
   setupAgentSettingsTabDropdowns(ss);
 
-  // 14. Ensure Execution Logs (6 Canonical Headers)
-  setupHeaderOnlyTab_(ss, 'Execution Logs', [
-    'Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'
-  ]);
+  // 14. Ensure & Repair Execution Logs (6 Canonical Headers A:F)
+  setupExecutionLogsTab_(ss);
 
   // 15. Setup Email Performance & Deliverability Module Tabs (EmailEvents & Email Deliverability)
   if (typeof setupEmailEventsTab_ === 'function') {
@@ -115,7 +114,7 @@ function setupAllSheetsAndDropdowns() {
   }
 
   SpreadsheetApp.flush();
-  ss.toast('All tabs formatted (including Search API & B2B DB settings, tracking cols, EmailEvents & Email Deliverability), and dropdowns applied!', '✅ Setup Complete', 10);
+  ss.toast('All tabs formatted (including Execution Logs A:F repair, Search API & B2B DB settings, tracking cols, EmailEvents & Email Deliverability), and dropdowns applied!', '✅ Setup Complete', 10);
   Logger.log('>>> ALL TABS & DROPDOWNS CONFIGURED SUCCESSFULLY <<<');
 }
 
@@ -624,6 +623,126 @@ function setupHeaderOnlyTab_(ss, name, headers) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
   }
   styleHeaderRow(sheet);
+}
+
+/**
+ * Initializes, repairs & formats "Execution Logs" (6 Canonical Columns A:F).
+ * Upgrades legacy "Target Lead" (Col D) -> "Target", preserves any stray Col G+ values
+ * if Col D is blank, deletes stray trailing "Target" / empty columns beyond Col F,
+ * and realigns any active filter cleanly to A1:F.
+ */
+function setupExecutionLogsTab_(ss) {
+  const headers = ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'];
+  const sheet = getOrCreateSheet(ss, 'Execution Logs');
+
+  if (sheet.getLastRow() === 0 || sheet.getLastColumn() === 0) {
+    if (sheet.getMaxColumns() < headers.length) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
+    }
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    styleHeaderRow(sheet);
+    sheet.setColumnWidth(1, 160);
+    sheet.setColumnWidth(2, 140);
+    sheet.setColumnWidth(3, 200);
+    sheet.setColumnWidth(4, 180);
+    sheet.setColumnWidth(5, 100);
+    sheet.setColumnWidth(6, 420);
+    return;
+  }
+
+  // Capture & safely remove active filter before altering headers/columns
+  const existingFilter = sheet.getFilter();
+  let hadFilter = false;
+  let savedCol2Criteria = null;
+  if (existingFilter) {
+    hadFilter = true;
+    try {
+      savedCol2Criteria = existingFilter.getColumnFilterCriteria(2);
+    } catch (e) {}
+    try { existingFilter.remove(); } catch (e) {}
+  }
+
+  if (sheet.getMaxColumns() < headers.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  const row1 = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+
+  if (lastCol > headers.length) {
+    const strayTargetCols = [];
+    for (let c = headers.length; c < lastCol; c++) {
+      const hdrLow = row1[c].toLowerCase();
+      if (hdrLow === 'target' || hdrLow === '') {
+        strayTargetCols.push(c);
+      }
+    }
+
+    // Preserve any non-empty stray Col G+ Target values into Col D if Col D is blank
+    if (lastRow > 1 && strayTargetCols.length > 0) {
+      const allData = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+      let copiedAny = false;
+      for (let r = 0; r < allData.length; r++) {
+        const currentD = String(allData[r][3] === null || allData[r][3] === undefined ? '' : allData[r][3]).trim();
+        if (!currentD) {
+          for (let s = 0; s < strayTargetCols.length; s++) {
+            const strayVal = allData[r][strayTargetCols[s]];
+            if (String(strayVal === null || strayVal === undefined ? '' : strayVal).trim() !== '') {
+              allData[r][3] = strayVal;
+              copiedAny = true;
+              break;
+            }
+          }
+        }
+      }
+      if (copiedAny) {
+        const dVals = allData.map(function(row) { return [row[3]]; });
+        sheet.getRange(2, 4, lastRow - 1, 1).setValues(dVals);
+      }
+    }
+
+    // Remove stray trailing "Target" or empty columns beyond Col F (right-to-left)
+    for (let c = lastCol - 1; c >= headers.length; c--) {
+      const hdrLow = row1[c].toLowerCase();
+      let preserveColumn = false;
+      if (hdrLow !== 'target' && hdrLow !== '') {
+        preserveColumn = true;
+      } else if (hdrLow === '' && lastRow > 1) {
+        const colVals = sheet.getRange(2, c + 1, lastRow - 1, 1).getValues();
+        preserveColumn = colVals.some(function(cell) {
+          return String(cell[0] === null || cell[0] === undefined ? '' : cell[0]).trim() !== '';
+        });
+      }
+      if (!preserveColumn) {
+        sheet.deleteColumn(c + 1);
+      }
+    }
+  }
+
+  // Enforce exact 6 canonical headers in A1:F1 (upgrades "Target Lead" -> "Target")
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  styleHeaderRow(sheet);
+
+  sheet.setColumnWidth(1, 160);
+  sheet.setColumnWidth(2, 140);
+  sheet.setColumnWidth(3, 200);
+  sheet.setColumnWidth(4, 180);
+  sheet.setColumnWidth(5, 100);
+  sheet.setColumnWidth(6, 420);
+
+  // Re-apply Campaign ID filter cleanly across A1:F{lastRow} if a filter was previously active
+  if (hadFilter && lastRow > 1) {
+    try {
+      const finalLastCol = Math.max(headers.length, sheet.getLastColumn());
+      const newFilter = sheet.getRange(1, 1, lastRow, finalLastCol).createFilter();
+      if (savedCol2Criteria) {
+        newFilter.setColumnFilterCriteria(2, savedCol2Criteria);
+      }
+    } catch (e) {}
+  }
 }
 
 /**

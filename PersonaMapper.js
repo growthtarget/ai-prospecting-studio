@@ -116,24 +116,138 @@ function isCreditExhaustedResponse_(httpCode, responseText, parsedErrorText) {
 }
 
 /**
+ * Ensures "Execution Logs" strictly uses the 6 canonical columns (A:F):
+ * ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'].
+ * Self-heals legacy "Target Lead" (Col D) + stray trailing "Target" (Col G+) in-place
+ * without ever appending a duplicate 7th column.
+ */
+function ensureCanonicalExecutionLogsSheet_(ss) {
+  if (!ss) return null;
+  const expected = PERSONA_MAPPER_HEADERS_.logs;
+  let logSheet = ss.getSheetByName(PERSONA_MAPPER_SHEETS_.logs);
+  if (!logSheet) {
+    logSheet = ss.insertSheet(PERSONA_MAPPER_SHEETS_.logs);
+  }
+
+  if (logSheet.getLastRow() === 0 || logSheet.getLastColumn() === 0) {
+    if (logSheet.getMaxColumns() < expected.length) {
+      logSheet.insertColumnsAfter(logSheet.getMaxColumns(), expected.length - logSheet.getMaxColumns());
+    }
+    logSheet.getRange(1, 1, 1, expected.length).setValues([expected])
+      .setFontWeight('bold')
+      .setFontColor('#174ea6')
+      .setBackground('#e8f0fe')
+      .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+    logSheet.setFrozenRows(1);
+    return logSheet;
+  }
+
+  const lastCol = logSheet.getLastColumn();
+  const row1 = logSheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+
+  const headersMatch = (lastCol === expected.length) && expected.every(function(h, idx) {
+    return row1[idx] === h;
+  });
+  if (headersMatch) {
+    return logSheet;
+  }
+
+  // Safely capture & remove any active filter before normalizing headers/columns
+  const existingFilter = logSheet.getFilter();
+  let hadFilter = false;
+  let savedCol2Criteria = null;
+  if (existingFilter) {
+    hadFilter = true;
+    try {
+      savedCol2Criteria = existingFilter.getColumnFilterCriteria(2);
+    } catch (e) {}
+    try { existingFilter.remove(); } catch (e) {}
+  }
+
+  if (logSheet.getMaxColumns() < expected.length) {
+    logSheet.insertColumnsAfter(logSheet.getMaxColumns(), expected.length - logSheet.getMaxColumns());
+  }
+
+  const lastRow = logSheet.getLastRow();
+  if (lastCol > expected.length) {
+    const strayTargetCols = [];
+    for (let c = expected.length; c < lastCol; c++) {
+      const hdrLow = row1[c].toLowerCase();
+      if (hdrLow === 'target' || hdrLow === '') {
+        strayTargetCols.push(c);
+      }
+    }
+
+    if (lastRow > 1 && strayTargetCols.length > 0) {
+      const allData = logSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+      let copiedAny = false;
+      for (let r = 0; r < allData.length; r++) {
+        const currentD = String(allData[r][3] === null || allData[r][3] === undefined ? '' : allData[r][3]).trim();
+        if (!currentD) {
+          for (let s = 0; s < strayTargetCols.length; s++) {
+            const strayVal = allData[r][strayTargetCols[s]];
+            if (String(strayVal === null || strayVal === undefined ? '' : strayVal).trim() !== '') {
+              allData[r][3] = strayVal;
+              copiedAny = true;
+              break;
+            }
+          }
+        }
+      }
+      if (copiedAny) {
+        const dVals = allData.map(function(row) { return [row[3]]; });
+        logSheet.getRange(2, 4, lastRow - 1, 1).setValues(dVals);
+      }
+    }
+
+    for (let c = lastCol - 1; c >= expected.length; c--) {
+      const hdrLow = row1[c].toLowerCase();
+      let preserveColumn = false;
+      if (hdrLow !== 'target' && hdrLow !== '') {
+        preserveColumn = true;
+      } else if (hdrLow === '' && lastRow > 1) {
+        const colVals = logSheet.getRange(2, c + 1, lastRow - 1, 1).getValues();
+        preserveColumn = colVals.some(function(cell) {
+          return String(cell[0] === null || cell[0] === undefined ? '' : cell[0]).trim() !== '';
+        });
+      }
+      if (!preserveColumn) {
+        logSheet.deleteColumn(c + 1);
+      }
+    }
+  }
+
+  logSheet.getRange(1, 1, 1, expected.length).setValues([expected])
+    .setFontWeight('bold')
+    .setFontColor('#174ea6')
+    .setBackground('#e8f0fe')
+    .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+  logSheet.setFrozenRows(1);
+
+  if (hadFilter && lastRow > 1) {
+    try {
+      const finalLastCol = Math.max(expected.length, logSheet.getLastColumn());
+      const newFilter = logSheet.getRange(1, 1, lastRow, finalLastCol).createFilter();
+      if (savedCol2Criteria) {
+        newFilter.setColumnFilterCriteria(2, savedCol2Criteria);
+      }
+    } catch (e) {}
+  }
+
+  return logSheet;
+}
+
+/**
  * Ensures "Execution Logs" exists with canonical headers and safely appends an audit row
  * while keeping any active Campaign ID filter covering the new row.
  */
 function appendExecutionLogRow_(ss, campaignId, action, target, status, details) {
   if (!ss) return;
   try {
-    let logSheet = ss.getSheetByName(PERSONA_MAPPER_SHEETS_.logs);
-    if (!logSheet) {
-      logSheet = ss.insertSheet(PERSONA_MAPPER_SHEETS_.logs);
-    }
-    if (logSheet.getLastRow() === 0 || logSheet.getLastColumn() < PERSONA_MAPPER_HEADERS_.logs.length) {
-      logSheet.getRange(1, 1, 1, PERSONA_MAPPER_HEADERS_.logs.length).setValues([PERSONA_MAPPER_HEADERS_.logs])
-        .setFontWeight('bold')
-        .setFontColor('#174ea6')
-        .setBackground('#e8f0fe')
-        .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
-      logSheet.setFrozenRows(1);
-    }
+    const logSheet = ensureCanonicalExecutionLogsSheet_(ss);
+    if (!logSheet) return;
 
     const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
     logSheet.appendRow([
@@ -149,8 +263,8 @@ function appendExecutionLogRow_(ss, campaignId, action, target, status, details)
     if (existingFilter) {
       const fRange = existingFilter.getRange();
       const lastRow = logSheet.getLastRow();
-      const lastCol = logSheet.getLastColumn();
-      if (fRange.getLastRow() < lastRow && lastRow > 1) {
+      const lastCol = Math.max(PERSONA_MAPPER_HEADERS_.logs.length, logSheet.getLastColumn());
+      if ((fRange.getLastRow() < lastRow || fRange.getLastColumn() !== lastCol) && lastRow > 1) {
         existingFilter.remove();
         const newFilter = logSheet.getRange(1, 1, lastRow, lastCol).createFilter();
         const colVals = logSheet.getRange(2, 2, lastRow - 1, 1).getValues();
@@ -3088,8 +3202,7 @@ function ensurePersonaMapperSheets_(spreadsheet) {
     [PERSONA_MAPPER_SHEETS_.companies, PERSONA_MAPPER_HEADERS_.companies],
     [PERSONA_MAPPER_SHEETS_.personas, PERSONA_MAPPER_HEADERS_.personas],
     [PERSONA_MAPPER_SHEETS_.settings, PERSONA_MAPPER_HEADERS_.settings],
-    [PERSONA_MAPPER_SHEETS_.queue, PERSONA_MAPPER_HEADERS_.queue],
-    [PERSONA_MAPPER_SHEETS_.logs, PERSONA_MAPPER_HEADERS_.logs]
+    [PERSONA_MAPPER_SHEETS_.queue, PERSONA_MAPPER_HEADERS_.queue]
   ].forEach(function(d) {
     let sh = spreadsheet.getSheetByName(d[0]);
     if (!sh) sh = spreadsheet.insertSheet(d[0]);
@@ -3109,6 +3222,8 @@ function ensurePersonaMapperSheets_(spreadsheet) {
       sh.getRange(1, col + 1, 1, missing.length).setValues([missing]);
     }
   });
+
+  ensureCanonicalExecutionLogsSheet_(spreadsheet);
 
   const evSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.evidence);
   if (evSheet && evSheet.getLastColumn() > 0) {
