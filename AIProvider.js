@@ -109,6 +109,9 @@ function executeOpenAiRouting_(options) {
       if (options.json) {
         openAiPayload.text = { format: { type: 'json_object' } };
       }
+      if (Number(options.maxOutputTokens) > 0) {
+        openAiPayload.maxOutputTokens = Number(options.maxOutputTokens);
+      }
       rawOpenAi = requestOpenAIResponse_(openAiPayload);
     } catch (e) {
       const errMsg = String(e && e.message ? e.message : e);
@@ -140,7 +143,8 @@ function executeOpenAiRouting_(options) {
         model: model,
         prompt: options.prompt,
         json: options.json,
-        temperature: options.temperature
+        temperature: options.temperature,
+        maxOutputTokens: options.maxOutputTokens
       });
     } else {
       // Standalone defensive fallback if OpenAIProvider.js helper is unavailable
@@ -153,22 +157,30 @@ function executeOpenAiRouting_(options) {
         throw new Error('OPENAI_API_KEY is not configured in Project Settings (Script Properties).');
       }
 
+      const rawMaxOut = Number(options.maxOutputTokens);
+      const maxCompletionTokens = (typeof resolveOpenAiMaxOutputTokens_ === 'function')
+        ? resolveOpenAiMaxOutputTokens_(rawMaxOut)
+        : ((isFinite(rawMaxOut) && rawMaxOut > 0) ? Math.max(256, Math.min(32768, Math.floor(rawMaxOut))) : 16384);
+      const isReasoningModel = /^o\d/i.test(String(model || '').trim());
+
       const payload = {
         model: model,
         messages: [{ role: 'user', content: options.prompt }],
-        temperature: options.temperature !== undefined ? options.temperature : 0.2
+        max_completion_tokens: maxCompletionTokens
       };
+      if (!isReasoningModel) {
+        payload.temperature = options.temperature !== undefined ? options.temperature : 0.2;
+      }
       if (options.json) {
         payload.response_format = { type: 'json_object' };
       }
 
       let reserveUsd = 0.30;
       if (typeof estimateOpenAiRequestReserveUsd_ === 'function') {
-        reserveUsd = estimateOpenAiRequestReserveUsd_(model, options.prompt, '', options.maxOutputTokens, false);
+        reserveUsd = estimateOpenAiRequestReserveUsd_(model, options.prompt, '', maxCompletionTokens, false);
       } else if (typeof calculateApiCost_ === 'function') {
-        const estIn = Math.ceil(String(options.prompt || '').length / 3.5) + 300;
-        const estOut = (Number(options.maxOutputTokens) > 0) ? Number(options.maxOutputTokens) : 16384;
-        const computed = Number(calculateApiCost_(model, estIn, estOut, 'OPENAI')) || 0;
+        const estIn = Math.ceil(String(options.prompt || '').length / 2) + 250;
+        const computed = Number(calculateApiCost_(model, estIn, maxCompletionTokens, 'OPENAI')) || 0;
         if (computed > 0) reserveUsd = Number(Math.max(0.02, computed).toFixed(4));
       }
 

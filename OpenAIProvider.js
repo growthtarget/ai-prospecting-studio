@@ -7,10 +7,26 @@
  *
  * Handles LLM calls to OpenAI Responses API & Chat Completions with
  * fail-closed campaign/client ownership verification, client-isolated budget
- * hard-cap checks with per-call pre-flight reservations, strict Script
- * Properties key resolution, accurate token extraction, and API usage logging.
+ * hard-cap checks with per-call pre-flight reservations, enforced payload
+ * max_output_tokens / max_completion_tokens bounds, strict Script Properties
+ * key resolution, accurate token extraction, and API usage logging.
  * ============================================================================
  */
+
+const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS_ = 16384;
+const OPENAI_HARD_MAX_OUTPUT_TOKENS_ = 32768;
+
+/**
+ * Resolves a bounded integer output-token cap enforced in BOTH the OpenAI
+ * request payload and the pre-flight budget reservation calculation.
+ */
+function resolveOpenAiMaxOutputTokens_(requestedMax) {
+  const n = Number(requestedMax);
+  if (isFinite(n) && n > 0) {
+    return Math.max(256, Math.min(OPENAI_HARD_MAX_OUTPUT_TOKENS_, Math.floor(n)));
+  }
+  return OPENAI_DEFAULT_MAX_OUTPUT_TOKENS_;
+}
 
 /**
  * Helper: Verifies campaign/client ownership strictly (fail-closed) before budget or key access.
@@ -34,8 +50,9 @@ function resolveVerifiedOpenAiClientName_(requestObj) {
 }
 
 /**
- * Estimates a defensible upper-bound USD reserve for an OpenAI HTTP call
- * based on prompt/instructions length, optional web_search tool context, and model pricing.
+ * Estimates a conservative upper-bound USD reserve for an OpenAI HTTP call
+ * using a conservative char-to-token upper bound (~2 chars/token + framing),
+ * web_search context/fee overhead, model pricing, and the exact enforced output cap.
  */
 function estimateOpenAiRequestReserveUsd_(model, inputVal, instructionsVal, maxOutputTokens, hasWebSearch) {
   let promptChars = 0;
@@ -48,11 +65,12 @@ function estimateOpenAiRequestReserveUsd_(model, inputVal, instructionsVal, maxO
     promptChars += String(instructionsVal).length;
   }
 
-  const estInputTokens = Math.ceil(promptChars / 3.5) + (hasWebSearch ? 10000 : 300);
-  const estOutputTokens = (Number(maxOutputTokens) > 0) ? Number(maxOutputTokens) : 16384;
+  const estInputTokens = Math.ceil(promptChars / 2) + 250 + (hasWebSearch ? 20000 : 0);
+  const estOutputTokens = resolveOpenAiMaxOutputTokens_(maxOutputTokens);
+  const webSearchFeeBuffer = hasWebSearch ? 0.05 : 0;
 
   if (typeof calculateApiCost_ === 'function') {
-    const worstCaseUsd = Number(calculateApiCost_(model, estInputTokens, estOutputTokens, 'OPENAI')) || 0;
+    const worstCaseUsd = (Number(calculateApiCost_(model, estInputTokens, estOutputTokens, 'OPENAI')) || 0) + webSearchFeeBuffer;
     if (worstCaseUsd > 0) {
       return Number(Math.max(0.02, worstCaseUsd).toFixed(4));
     }
@@ -98,29 +116,29 @@ function requestOpenAIResponse_(request) {
 }
 
 /**
- * Executes a single fetch to OpenAI /v1/responses with per-call atomic budget reservation
- * and logs usage accurately.
+ * Executes a single fetch to OpenAI /v1/responses with an enforced max_output_tokens
+ * limit matching the pre-flight atomic budget reservation, and logs usage accurately.
  */
 function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTools) {
   const hasTools = Boolean(includeTools && Array.isArray(request.tools) && request.tools.length > 0);
+  const maxOutputTokens = resolveOpenAiMaxOutputTokens_(request.maxOutputTokens);
+
   const payload = {
     model: request.model,
-    input: request.input
+    input: request.input,
+    max_output_tokens: maxOutputTokens
   };
   if (request.instructions) payload.instructions = request.instructions;
   if (hasTools) {
     payload.tools = request.tools;
   }
   if (request.text) payload.text = request.text;
-  if (Number(request.maxOutputTokens) > 0) {
-    payload.max_output_tokens = Number(request.maxOutputTokens);
-  }
 
   const reserveUsd = estimateOpenAiRequestReserveUsd_(
     request.model,
     request.input,
     request.instructions,
-    request.maxOutputTokens,
+    maxOutputTokens,
     hasTools
   );
 
@@ -257,7 +275,8 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
 
 /**
  * Guarded Chat Completions helper (/v1/chat/completions) with fail-closed ownership
- * verification, ApiTracker per-call budget reservation, and usage logging.
+ * verification, enforced max_completion_tokens bound matching pre-flight budget
+ * reservation, and usage logging.
  */
 function requestOpenAIChatCompletion_(options) {
   if (!options || !options.prompt) {
@@ -283,11 +302,17 @@ function requestOpenAIChatCompletion_(options) {
     ? APP_CONFIG.openAiChatCompletionsUrl
     : 'https://api.openai.com/v1/chat/completions';
 
+  const maxCompletionTokens = resolveOpenAiMaxOutputTokens_(scopedOptions.maxOutputTokens);
+  const isReasoningModel = /^o\d/i.test(String(model || '').trim());
+
   const payload = {
     model: model,
     messages: [{ role: 'user', content: scopedOptions.prompt }],
-    temperature: scopedOptions.temperature !== undefined ? scopedOptions.temperature : 0.2
+    max_completion_tokens: maxCompletionTokens
   };
+  if (!isReasoningModel) {
+    payload.temperature = scopedOptions.temperature !== undefined ? scopedOptions.temperature : 0.2;
+  }
   if (scopedOptions.json) {
     payload.response_format = { type: 'json_object' };
   }
@@ -296,7 +321,7 @@ function requestOpenAIChatCompletion_(options) {
     model,
     scopedOptions.prompt,
     '',
-    scopedOptions.maxOutputTokens,
+    maxCompletionTokens,
     false
   );
 
