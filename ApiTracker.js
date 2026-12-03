@@ -8,18 +8,22 @@
  * PURPOSE:
  * 1. Logs every external API call (LLMs, Search APIs, B2B DBs, Verifiers)
  *    to "API_Usage_Log" (10 canonical cols) with unique [LogID: ...] tags.
- * 2. Zero-Drop Temporary Queue: If ScriptLock times out, persists unlogged
+ * 2. O(1) Daily Spend Ledger in Script Properties:
+ *    - Stores global state in API_LEDGER_META ({ dateIso, sheetLastRow }) and
+ *      per-client totals in API_LEDGER_C_{clientKey} ({ dateIso, todaySpend,
+ *      callsToday, recentLogIds }), keeping normal budget checks O(1).
+ *    - Automatically rebuilds from API_Usage_Log (order-independent Column A
+ *      scan) on day rollover or when sheetLastRow changes (deletions/clears/
+ *      external writes), and exposes rebuildApiDailyLedger() for manual edits.
+ * 3. Zero-Drop Temporary Queue: If ScriptLock times out, persists unlogged
  *    records under individual API_LOG_Q_{usageId} Script Properties (with
- *    500 KB quota failure alerts), drains & deduplicates under lock, and deletes
- *    temporary keys immediately after flush.
- * 3. Atomic Pre-Flight Budget Reservation: Checks effective spend (logged +
+ *    500 KB quota failure alerts), drains & deduplicates under lock, updates the
+ *    ledger once per usageId, and deletes temporary keys only after flush.
+ * 4. Atomic Pre-Flight Budget Reservation: Checks effective spend (ledger +
  *    queued + non-expired active reservations), enforces full required reserve
  *    against remaining daily budget (never clamping down via Math.min), writes
  *    an in-flight hold before making a paid request, replaces it with actual
  *    cost on logApiUsage_(), and expires stale reservations after 3 minutes.
- * 4. Order-Independent Today Spend Scan: Reads lightweight Column A timestamps
- *    to locate all today rows regardless of how API_Usage_Log is sorted, then
- *    batch-reads only matching row spans.
  * 5. Runs $0.00 read-only Connection & Budget Audits for ControlPanel.html without
  *    spending AI/search/B2B/verifier credits, sending emails, or exposing raw secrets.
  * ============================================================================
@@ -27,6 +31,9 @@
 
 const API_LOG_QUEUE_PREFIX_ = 'API_LOG_Q_';
 const API_BUDGET_RES_PREFIX_ = 'API_BUDGET_RES_';
+const API_LEDGER_META_KEY_ = 'API_LEDGER_META';
+const API_LEDGER_CLIENT_PREFIX_ = 'API_LEDGER_C_';
+const API_LEDGER_MAX_RECENT_IDS_ = 120;
 const API_DEFAULT_RESERVATION_USD_ = 0.30;
 const API_RESERVATION_TTL_MS_ = 3 * 60 * 1000; // 3-minute stale reservation expiration
 const API_TAIL_SCAN_CHUNK_ROWS_ = 250;
@@ -328,6 +335,356 @@ function alertApiLogQueueFailure_(clientName, campaignId, usageId, cost, err) {
 }
 
 /**
+ * ============================================================================
+ * O(1) DAILY SPEND LEDGER HELPERS (SCRIPT PROPERTIES)
+ * ============================================================================
+ */
+
+function readLedgerMeta_(allProps) {
+  let raw = '';
+  try {
+    raw = allProps
+      ? (allProps[API_LEDGER_META_KEY_] || '')
+      : (PropertiesService.getScriptProperties().getProperty(API_LEDGER_META_KEY_) || '');
+  } catch (e) {}
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.dateIso) {
+      return parsed;
+    }
+  } catch (e2) {}
+  return null;
+}
+
+function readClientLedger_(clientKey, todayIso, allProps) {
+  const empty = {
+    dateIso: todayIso,
+    todaySpend: 0,
+    callsToday: 0,
+    recentLogIds: []
+  };
+  if (!clientKey) return empty;
+
+  const propKey = API_LEDGER_CLIENT_PREFIX_ + clientKey;
+  let raw = '';
+  try {
+    raw = allProps
+      ? (allProps[propKey] || '')
+      : (PropertiesService.getScriptProperties().getProperty(propKey) || '');
+  } catch (e) {}
+  if (!raw) return empty;
+
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && String(parsed.dateIso || '') === todayIso) {
+      return {
+        dateIso: todayIso,
+        todaySpend: Number(parsed.todaySpend) || 0,
+        callsToday: Math.max(0, parseInt(parsed.callsToday, 10) || 0),
+        recentLogIds: Array.isArray(parsed.recentLogIds) ? parsed.recentLogIds.slice() : []
+      };
+    }
+  } catch (e2) {}
+  return empty;
+}
+
+function ledgerHasLogId_(ledger, usageId) {
+  if (!ledger || !usageId || !Array.isArray(ledger.recentLogIds)) return false;
+  return ledger.recentLogIds.indexOf(usageId) >= 0;
+}
+
+function writeClientLedgerSafe_(clientKey, ledgerObj) {
+  if (!clientKey || !ledgerObj) return;
+  const clean = {
+    dateIso: String(ledgerObj.dateIso || ''),
+    todaySpend: Number((Number(ledgerObj.todaySpend) || 0).toFixed(6)),
+    callsToday: Math.max(0, parseInt(ledgerObj.callsToday, 10) || 0),
+    recentLogIds: Array.isArray(ledgerObj.recentLogIds)
+      ? ledgerObj.recentLogIds.slice(-API_LEDGER_MAX_RECENT_IDS_)
+      : []
+  };
+
+  let jsonStr = JSON.stringify(clean);
+  while (jsonStr.length > 7500 && clean.recentLogIds.length > 0) {
+    clean.recentLogIds.shift();
+    jsonStr = JSON.stringify(clean);
+  }
+  PropertiesService.getScriptProperties().setProperty(API_LEDGER_CLIENT_PREFIX_ + clientKey, jsonStr);
+}
+
+/**
+ * Order-independent full-day scan across all clients on API_Usage_Log.
+ * Used during initial daily ledger creation or reconciliation after row count changes.
+ */
+function scanAllClientsTodayApiUsage_(ss, logSheet, tz, todayIso) {
+  const byClient = {};
+  const seenAllTodayLogIds = {};
+
+  if (!logSheet || logSheet.getLastRow() <= 1) {
+    return {
+      byClient: byClient,
+      seenAllTodayLogIds: seenAllTodayLogIds,
+      sheetLastRow: logSheet ? logSheet.getLastRow() : 0
+    };
+  }
+
+  const lastRow = logSheet.getLastRow();
+  const approxMiddayMs = Date.parse(todayIso + 'T12:00:00Z');
+  const hasValidWindow = !isNaN(approxMiddayMs);
+  const windowPadMs = 48 * 60 * 60 * 1000;
+  const minWindowMs = hasValidWindow ? (approxMiddayMs - windowPadMs) : -Infinity;
+  const maxWindowMs = hasValidWindow ? (approxMiddayMs + windowPadMs) : Infinity;
+
+  const matchingRows = [];
+  const colAChunkSize = 10000;
+  for (let start = 2; start <= lastRow; start += colAChunkSize) {
+    const count = Math.min(colAChunkSize, lastRow - start + 1);
+    const tsCol = logSheet.getRange(start, 1, count, 1).getValues();
+    for (let i = 0; i < tsCol.length; i++) {
+      const rawDate = tsCol[i][0];
+      if (!rawDate) continue;
+      const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate);
+      const rowMs = rowDate.getTime();
+      if (isNaN(rowMs)) continue;
+      if (rowMs < minWindowMs || rowMs > maxWindowMs) continue;
+      const rowIso = Utilities.formatDate(rowDate, tz, 'yyyy-MM-dd');
+      if (rowIso === todayIso) {
+        matchingRows.push(start + i);
+      }
+    }
+  }
+
+  if (matchingRows.length === 0) {
+    return {
+      byClient: byClient,
+      seenAllTodayLogIds: seenAllTodayLogIds,
+      sheetLastRow: lastRow
+    };
+  }
+
+  const spans = groupRowIndicesIntoSpans_(matchingRows, 25);
+  let campaignMap = null;
+
+  for (let s = 0; s < spans.length; s++) {
+    const span = spans[s];
+    const chunk = logSheet.getRange(span.startRow, 1, span.numRows, 10).getValues();
+
+    for (let r = 0; r < chunk.length; r++) {
+      const rawDate = chunk[r][0];
+      if (!rawDate) continue;
+
+      const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate);
+      if (isNaN(rowDate.getTime())) continue;
+
+      const rowIso = Utilities.formatDate(rowDate, tz, 'yyyy-MM-dd');
+      if (rowIso !== todayIso) continue;
+
+      const rowDetails = String(chunk[r][9] || '');
+      const lid = extractLogIdFromDetails_(rowDetails);
+      if (lid) {
+        if (seenAllTodayLogIds[lid]) {
+          continue;
+        }
+        seenAllTodayLogIds[lid] = true;
+      }
+
+      const rowCampId = String(chunk[r][1] || '').trim().toLowerCase();
+      let rowClientKey = '';
+
+      const tagMatch = rowDetails.match(/\[Client:\s*([^\]]+)\]/i);
+      if (tagMatch && tagMatch[1]) {
+        rowClientKey = normalizeTrackerClientKey_(tagMatch[1]);
+      } else if (rowCampId) {
+        if (campaignMap === null) {
+          campaignMap = getCachedCampaignToClientKeyMap_(ss);
+        }
+        if (campaignMap[rowCampId]) {
+          rowClientKey = campaignMap[rowCampId];
+        }
+      }
+
+      if (rowClientKey) {
+        if (!byClient[rowClientKey]) {
+          byClient[rowClientKey] = {
+            dateIso: todayIso,
+            todaySpend: 0,
+            callsToday: 0,
+            recentLogIds: []
+          };
+        }
+        const entry = byClient[rowClientKey];
+        entry.callsToday++;
+        entry.todaySpend = Number((entry.todaySpend + (parseFloat(chunk[r][7]) || 0)).toFixed(6));
+        if (lid) {
+          entry.recentLogIds.push(lid);
+          if (entry.recentLogIds.length > API_LEDGER_MAX_RECENT_IDS_) {
+            entry.recentLogIds.shift();
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    byClient: byClient,
+    seenAllTodayLogIds: seenAllTodayLogIds,
+    sheetLastRow: lastRow
+  };
+}
+
+/**
+ * Rebuilds the entire daily spend ledger across all clients from API_Usage_Log
+ * and prunes stale previous-day client ledger entries (must be called under ScriptLock).
+ */
+function rebuildDailyUsageLedger_(ss, existingLogSheet, allProps, tz, todayIso) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const timeZone = tz || ((spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone());
+  const dateIso = todayIso || Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd');
+  const logSheet = existingLogSheet || (spreadsheet ? spreadsheet.getSheetByName('API_Usage_Log') : null);
+  const propsMap = allProps || PropertiesService.getScriptProperties().getProperties();
+  const propsSvc = PropertiesService.getScriptProperties();
+
+  const scan = scanAllClientsTodayApiUsage_(spreadsheet, logSheet, timeZone, dateIso);
+
+  // Prune any stale or empty client ledger properties from prior days
+  for (let k in propsMap) {
+    if (String(k).indexOf(API_LEDGER_CLIENT_PREFIX_) !== 0) continue;
+    const cKey = String(k).slice(API_LEDGER_CLIENT_PREFIX_.length);
+    if (!scan.byClient[cKey]) {
+      try { propsSvc.deleteProperty(k); } catch (e) {}
+    }
+  }
+
+  const clientKeys = Object.keys(scan.byClient);
+  clientKeys.forEach(function(cKey) {
+    writeClientLedgerSafe_(cKey, scan.byClient[cKey]);
+  });
+
+  const meta = {
+    dateIso: dateIso,
+    sheetLastRow: scan.sheetLastRow,
+    rebuiltAt: Date.now()
+  };
+  propsSvc.setProperty(API_LEDGER_META_KEY_, JSON.stringify(meta));
+
+  return {
+    meta: meta,
+    clientLedgers: scan.byClient,
+    seenAllTodayLogIds: scan.seenAllTodayLogIds
+  };
+}
+
+/**
+ * Ensures the daily spend ledger matches todayIso and logSheet.getLastRow() (must be called under ScriptLock).
+ * Returns true if a rebuild was performed, false if O(1) ledger was already up-to-date.
+ */
+function ensureDailyLedgerUpToDate_(ss, existingLogSheet, allProps, tz, todayIso) {
+  const propsMap = allProps || PropertiesService.getScriptProperties().getProperties();
+  const meta = readLedgerMeta_(propsMap);
+  const currentLastRow = existingLogSheet ? existingLogSheet.getLastRow() : 0;
+
+  if (meta && String(meta.dateIso || '') === todayIso && Number(meta.sheetLastRow) === currentLastRow) {
+    return false;
+  }
+
+  rebuildDailyUsageLedger_(ss, existingLogSheet, propsMap, tz, todayIso);
+  return true;
+}
+
+/**
+ * Incrementally applies newly written usage records to the O(1) daily spend ledger
+ * once per usageId and advances API_LEDGER_META.sheetLastRow (must be called under ScriptLock).
+ */
+function applyUsageRecordsToLedger_(ss, tz, todayIso, records, newSheetLastRow) {
+  const recs = Array.isArray(records) ? records : [];
+  const propsSvc = PropertiesService.getScriptProperties();
+  const allProps = propsSvc.getProperties();
+  const dirtyLedgers = {};
+
+  recs.forEach(function(rec) {
+    if (!rec || !rec.clientKey || String(rec.dateIso || '') !== todayIso) return;
+    const cKey = String(rec.clientKey);
+    const uId = String(rec.usageId || '').trim();
+    const cost = Number(rec.cost) || 0;
+
+    if (!dirtyLedgers[cKey]) {
+      dirtyLedgers[cKey] = readClientLedger_(cKey, todayIso, allProps);
+    }
+    const ledger = dirtyLedgers[cKey];
+    if (uId && ledgerHasLogId_(ledger, uId)) {
+      return;
+    }
+
+    ledger.todaySpend = Number((ledger.todaySpend + cost).toFixed(6));
+    ledger.callsToday += 1;
+    if (uId) {
+      ledger.recentLogIds.push(uId);
+      if (ledger.recentLogIds.length > API_LEDGER_MAX_RECENT_IDS_) {
+        ledger.recentLogIds.shift();
+      }
+    }
+  });
+
+  Object.keys(dirtyLedgers).forEach(function(cKey) {
+    writeClientLedgerSafe_(cKey, dirtyLedgers[cKey]);
+  });
+
+  const existingMeta = readLedgerMeta_(allProps) || {};
+  const meta = {
+    dateIso: todayIso,
+    sheetLastRow: Number(newSheetLastRow) || 0,
+    rebuiltAt: existingMeta.rebuiltAt || Date.now(),
+    updatedAt: Date.now()
+  };
+  propsSvc.setProperty(API_LEDGER_META_KEY_, JSON.stringify(meta));
+}
+
+/**
+ * Public reconciliation entry point for manual cost edits in API_Usage_Log
+ * or optional scheduled reconciliation triggers.
+ */
+function rebuildApiDailyLedger() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!ss) {
+    return { success: false, error: 'Spreadsheet not accessible.' };
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return { success: false, error: 'Could not acquire ScriptLock to rebuild daily API ledger.' };
+  }
+
+  try {
+    const tz = ss.getSpreadsheetTimeZone ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+    const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+    const sheet = ensureApiUsageLogSheet_(ss);
+    let allProps = PropertiesService.getScriptProperties().getProperties();
+
+    const rebuilt = rebuildDailyUsageLedger_(ss, sheet, allProps, tz, todayIso);
+    let drainedCount = 0;
+    if (loadPendingApiLogQueueItems_(allProps).length > 0) {
+      allProps = PropertiesService.getScriptProperties().getProperties();
+      const drainRes = drainPendingApiUsageQueue_(ss, sheet, allProps, tz);
+      drainedCount = drainRes ? (drainRes.drained || 0) : 0;
+    }
+
+    const finalMeta = readLedgerMeta_(null) || rebuilt.meta;
+    const summary = {
+      success: true,
+      dateIso: todayIso,
+      sheetLastRow: finalMeta.sheetLastRow,
+      clientsReconciled: Object.keys(rebuilt.clientLedgers || {}).length,
+      drainedQueueCount: drainedCount
+    };
+    Logger.log('>>> rebuildApiDailyLedger() complete: ' + JSON.stringify(summary));
+    return summary;
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+/**
  * Reads all pending API_LOG_Q_* items from Script Properties without holding ScriptLock.
  */
 function loadPendingApiLogQueueItems_(allProps) {
@@ -477,11 +834,12 @@ function releaseApiBudgetReservation_(campaignId, explicitClientName, reservatio
 
 /**
  * Drains pending API_LOG_Q_* queue items into API_Usage_Log under ScriptLock,
- * deduplicating by [LogID: ...] in a row-order-independent manner and deleting
- * temporary queue keys only after flush.
+ * reconciles/updates the O(1) daily spend ledger once per usageId, and deletes
+ * temporary queue keys ONLY after rows are flushed and accounted for.
  */
 function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
-  const items = loadPendingApiLogQueueItems_(allProps);
+  const propsMap = allProps || PropertiesService.getScriptProperties().getProperties();
+  const items = loadPendingApiLogQueueItems_(propsMap);
   if (items.length === 0) {
     return { drained: 0, deduped: 0, seenLogIds: {} };
   }
@@ -495,6 +853,12 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
   if (!sheet) {
     return { drained: 0, deduped: 0, seenLogIds: {} };
   }
+
+  const timeZone = tz || (spreadsheet.getSpreadsheetTimeZone ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone());
+  const todayIso = Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd');
+
+  // Ensure ledger matches current sheet rows before draining new queue items
+  ensureDailyLedgerUpToDate_(spreadsheet, sheet, propsMap, timeZone, todayIso);
 
   const existingLogIds = {};
   const lastRow = sheet.getLastRow();
@@ -548,19 +912,35 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
     }
   }
 
+  // Also include recentLogIds from today's client ledgers
+  const freshProps = PropertiesService.getScriptProperties().getProperties();
+  const ledgerByClientCache = {};
+  function getLedgerCached(cKey) {
+    if (!cKey) return null;
+    if (!ledgerByClientCache[cKey]) {
+      ledgerByClientCache[cKey] = readClientLedger_(cKey, todayIso, freshProps);
+    }
+    return ledgerByClientCache[cKey];
+  }
+
   const rowsToAppend = [];
+  const ledgerRecordsToApply = [];
   const propsToDelete = [];
   const resIdsByClient = {};
   let deduped = 0;
 
   items.forEach(function(item) {
     const uId = String(item.usageId || '').trim();
-    if (item.clientKey && item.replacesReservationId) {
-      if (!resIdsByClient[item.clientKey]) resIdsByClient[item.clientKey] = [];
-      resIdsByClient[item.clientKey].push(item.replacesReservationId);
+    const cKey = String(item.clientKey || '').trim();
+    const cLedger = getLedgerCached(cKey);
+    const seenInSheetOrLedger = Boolean(uId && (existingLogIds[uId] || (cLedger && ledgerHasLogId_(cLedger, uId))));
+
+    if (cKey && item.replacesReservationId) {
+      if (!resIdsByClient[cKey]) resIdsByClient[cKey] = [];
+      resIdsByClient[cKey].push(item.replacesReservationId);
     }
 
-    if (uId && existingLogIds[uId]) {
+    if (seenInSheetOrLedger) {
       deduped++;
       propsToDelete.push(item.propKey);
       return;
@@ -570,6 +950,12 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
       const rowCopy = item.row.slice();
       rowCopy[0] = item.timestampMs ? new Date(Number(item.timestampMs)) : new Date();
       rowsToAppend.push(rowCopy);
+      ledgerRecordsToApply.push({
+        usageId: uId,
+        clientKey: cKey,
+        dateIso: String(item.dateIso || Utilities.formatDate(rowCopy[0], timeZone, 'yyyy-MM-dd')),
+        cost: Number(item.cost) || 0
+      });
       if (uId) existingLogIds[uId] = true;
       propsToDelete.push(item.propKey);
     } else {
@@ -581,15 +967,16 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
     const appendStart = sheet.getLastRow() + 1;
     sheet.getRange(appendStart, 1, rowsToAppend.length, 10).setValues(rowsToAppend);
     SpreadsheetApp.flush();
+    const postFlushLastRow = sheet.getLastRow();
+    applyUsageRecordsToLedger_(spreadsheet, timeZone, todayIso, ledgerRecordsToApply, postFlushLastRow);
   }
 
+  // Only delete temporary queue keys and release superseded holds AFTER flush + ledger update
   const props = PropertiesService.getScriptProperties();
   propsToDelete.forEach(function(pk) {
     try { props.deleteProperty(pk); } catch (e) {}
   });
 
-  const timeZone = tz || (spreadsheet.getSpreadsheetTimeZone ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone());
-  const todayIso = Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd');
   Object.keys(resIdsByClient).forEach(function(cKey) {
     releaseClientReservationsByIds_(cKey, resIdsByClient[cKey], todayIso);
   });
@@ -602,105 +989,27 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
 }
 
 /**
- * Order-independent today spend scan on API_Usage_Log:
- * Reads lightweight Column A (Timestamp) across all rows to find every row matching
- * todayIso regardless of sheet sorting, then batch-reads only those matching row spans.
+ * Order-independent today spend scan on API_Usage_Log for one client.
+ * Retained for compatibility and read-only lock-busy fallbacks; normal checks use the O(1) ledger.
  */
 function tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey) {
-  let todaySpend = 0;
-  let callsToday = 0;
-  const seenTodayLogIds = {};
-
-  if (!logSheet || logSheet.getLastRow() <= 1) {
-    return { todaySpend: 0, callsToday: 0, seenTodayLogIds: seenTodayLogIds };
-  }
-
-  const lastRow = logSheet.getLastRow();
-  const approxMiddayMs = Date.parse(todayIso + 'T12:00:00Z');
-  const hasValidWindow = !isNaN(approxMiddayMs);
-  const windowPadMs = 48 * 60 * 60 * 1000;
-  const minWindowMs = hasValidWindow ? (approxMiddayMs - windowPadMs) : -Infinity;
-  const maxWindowMs = hasValidWindow ? (approxMiddayMs + windowPadMs) : Infinity;
-
-  const matchingRows = [];
-  const colAChunkSize = 10000;
-  for (let start = 2; start <= lastRow; start += colAChunkSize) {
-    const count = Math.min(colAChunkSize, lastRow - start + 1);
-    const tsCol = logSheet.getRange(start, 1, count, 1).getValues();
-    for (let i = 0; i < tsCol.length; i++) {
-      const rawDate = tsCol[i][0];
-      if (!rawDate) continue;
-      const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate);
-      const rowMs = rowDate.getTime();
-      if (isNaN(rowMs)) continue;
-      if (rowMs < minWindowMs || rowMs > maxWindowMs) continue;
-      const rowIso = Utilities.formatDate(rowDate, tz, 'yyyy-MM-dd');
-      if (rowIso === todayIso) {
-        matchingRows.push(start + i);
-      }
-    }
-  }
-
-  if (matchingRows.length === 0) {
-    return { todaySpend: 0, callsToday: 0, seenTodayLogIds: seenTodayLogIds };
-  }
-
-  const spans = groupRowIndicesIntoSpans_(matchingRows, 25);
-  let campaignMap = null;
-
-  for (let s = 0; s < spans.length; s++) {
-    const span = spans[s];
-    const chunk = logSheet.getRange(span.startRow, 1, span.numRows, 10).getValues();
-
-    for (let r = 0; r < chunk.length; r++) {
-      const rawDate = chunk[r][0];
-      if (!rawDate) continue;
-
-      const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate);
-      if (isNaN(rowDate.getTime())) continue;
-
-      const rowIso = Utilities.formatDate(rowDate, tz, 'yyyy-MM-dd');
-      if (rowIso !== todayIso) continue;
-
-      const rowDetails = String(chunk[r][9] || '');
-      const lid = extractLogIdFromDetails_(rowDetails);
-      if (lid) seenTodayLogIds[lid] = true;
-
-      const rowCampId = String(chunk[r][1] || '').trim().toLowerCase();
-      let rowClientKey = '';
-
-      const tagMatch = rowDetails.match(/\[Client:\s*([^\]]+)\]/i);
-      if (tagMatch && tagMatch[1]) {
-        rowClientKey = normalizeTrackerClientKey_(tagMatch[1]);
-      } else if (rowCampId) {
-        if (campaignMap === null) {
-          campaignMap = getCachedCampaignToClientKeyMap_(ss);
-        }
-        if (campaignMap[rowCampId]) {
-          rowClientKey = campaignMap[rowCampId];
-        }
-      }
-
-      if (rowClientKey && rowClientKey === targetClientKey) {
-        callsToday++;
-        const cost = parseFloat(chunk[r][7]) || 0;
-        todaySpend += cost;
-      }
-    }
-  }
-
+  const scan = scanAllClientsTodayApiUsage_(ss, logSheet, tz, todayIso);
+  const entry = (scan.byClient && targetClientKey && scan.byClient[targetClientKey])
+    ? scan.byClient[targetClientKey]
+    : { todaySpend: 0, callsToday: 0 };
   return {
-    todaySpend: todaySpend,
-    callsToday: callsToday,
-    seenTodayLogIds: seenTodayLogIds
+    todaySpend: Number(entry.todaySpend) || 0,
+    callsToday: Number(entry.callsToday) || 0,
+    seenTodayLogIds: scan.seenAllTodayLogIds || {}
   };
 }
 
 /**
  * Centralized logging function for any external API request.
- * Assigns a unique [LogID: ...], drains any overflow queue items, flushes inside lock,
- * clears matching in-flight budget reservation, and falls back to an individual
- * API_LOG_Q_{usageId} Script Property if ScriptLock times out.
+ * Assigns a unique [LogID: ...], reconciles/updates the O(1) daily spend ledger,
+ * drains any overflow queue items, flushes inside lock, clears matching in-flight
+ * budget reservation, and falls back to an individual API_LOG_Q_{usageId} Script
+ * Property if ScriptLock times out.
  */
 function logApiUsage_(data) {
   const payload = data || {};
@@ -730,7 +1039,10 @@ function logApiUsage_(data) {
   const status = payload.status || 'SUCCESS';
   const modelName = payload.modelName || serviceName;
 
-  const usageId = String(payload.usageId || '').trim() || ('LOG-' + Utilities.getUuid().slice(0, 12).toUpperCase());
+  const hasExplicitUsageId = Boolean(payload.usageId && String(payload.usageId).trim());
+  const usageId = hasExplicitUsageId
+    ? String(payload.usageId).trim()
+    : ('LOG-' + Utilities.getUuid().slice(0, 12).toUpperCase());
   const rawDetails = String(payload.details || '');
   let details = rawDetails.indexOf('[Client:') >= 0
     ? rawDetails
@@ -770,28 +1082,34 @@ function logApiUsage_(data) {
     try {
       if (ss) {
         const sheet = ensureApiUsageLogSheet_(ss);
-        const allProps = PropertiesService.getScriptProperties().getProperties();
-        const drainInfo = drainPendingApiUsageQueue_(ss, sheet, allProps, tz);
+        let allProps = PropertiesService.getScriptProperties().getProperties();
 
-        // Guard against duplicate write if already drained/present
-        let alreadyWritten = Boolean(drainInfo.seenLogIds && drainInfo.seenLogIds[usageId]);
-        if (!alreadyWritten && sheet && sheet.getLastRow() > 1) {
-          if (sheet.getLastRow() - 1 <= 300) {
-            const recentColJ = sheet.getRange(2, 10, sheet.getLastRow() - 1, 1).getValues();
-            for (let i = recentColJ.length - 1; i >= 0; i--) {
-              if (extractLogIdFromDetails_(recentColJ[i][0]) === usageId) {
-                alreadyWritten = true;
-                break;
-              }
-            }
-          } else {
-            const checkStart = sheet.getLastRow() - 300 + 1;
-            const recentColJ = sheet.getRange(checkStart, 10, 300, 1).getValues();
-            for (let i = recentColJ.length - 1; i >= 0; i--) {
-              if (extractLogIdFromDetails_(recentColJ[i][0]) === usageId) {
-                alreadyWritten = true;
-                break;
-              }
+        // Keep O(1) ledger aligned with sheet BEFORE draining/appending
+        const rebuilt = ensureDailyLedgerUpToDate_(ss, sheet, allProps, tz, todayIso);
+        if (rebuilt) {
+          allProps = PropertiesService.getScriptProperties().getProperties();
+        }
+
+        const drainInfo = drainPendingApiUsageQueue_(ss, sheet, allProps, tz);
+        if (drainInfo.drained > 0) {
+          allProps = PropertiesService.getScriptProperties().getProperties();
+        }
+
+        const clientLedger = clientKey ? readClientLedger_(clientKey, todayIso, allProps) : null;
+        let alreadyWritten = Boolean(
+          (drainInfo.seenLogIds && drainInfo.seenLogIds[usageId]) ||
+          (clientLedger && ledgerHasLogId_(clientLedger, usageId))
+        );
+
+        // If caller explicitly supplied a custom usageId not seen in recentLogIds, check recent sheet rows too
+        if (!alreadyWritten && hasExplicitUsageId && sheet && sheet.getLastRow() > 1) {
+          const checkCount = Math.min(sheet.getLastRow() - 1, 300);
+          const checkStart = sheet.getLastRow() - checkCount + 1;
+          const recentColJ = sheet.getRange(checkStart, 10, checkCount, 1).getValues();
+          for (let i = recentColJ.length - 1; i >= 0; i--) {
+            if (extractLogIdFromDetails_(recentColJ[i][0]) === usageId) {
+              alreadyWritten = true;
+              break;
             }
           }
         }
@@ -799,6 +1117,13 @@ function logApiUsage_(data) {
         if (sheet && !alreadyWritten) {
           sheet.appendRow(row);
           SpreadsheetApp.flush();
+          const postAppendLastRow = sheet.getLastRow();
+          applyUsageRecordsToLedger_(ss, tz, todayIso, [{
+            usageId: usageId,
+            clientKey: clientKey,
+            dateIso: todayIso,
+            cost: cost
+          }], postAppendLastRow);
         }
       }
 
@@ -1001,8 +1326,9 @@ function estimateApiReserveUsd_(options, defaultReserve) {
 }
 
 /**
- * Computes today's spend (order-independent API_Usage_Log scan + pending API_LOG_Q_* queue +
- * active non-expired in-flight reservations), daily cap, and remaining budget
+ * Computes today's spend in O(1) from the Script Properties daily ledger
+ * (rebuilding automatically from API_Usage_Log only on day rollover or row-count
+ * mismatch) + pending API_LOG_Q_* queue + active non-expired in-flight reservations,
  * strictly scoped to one verified Client / Owner. Fails closed on unresolved ownership.
  */
 function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, options) {
@@ -1019,7 +1345,7 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, op
     throw new Error('Cannot compute client budget summary: Client / Owner could not be resolved.');
   }
 
-  const allProps = opts._prefetchedProps || PropertiesService.getScriptProperties().getProperties();
+  let allProps = opts._prefetchedProps || PropertiesService.getScriptProperties().getProperties();
   const isExternalClient = (targetClientKey !== 'GROWTHTARGET');
   const clientCapProp = isExternalClient ? (getTrackerClientPrefix_(targetClientName) + 'DAILY_SPEND_CAP_USD') : '';
   const normClientCapKey = clientCapProp.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -1072,11 +1398,69 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, op
   const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
 
   const logSheet = ss ? ss.getSheetByName('API_Usage_Log') : null;
-  const tailStats = tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey);
-  let todaySpend = tailStats.todaySpend;
-  let callsToday = tailStats.callsToday;
+  const currentLastRow = logSheet ? logSheet.getLastRow() : 0;
+  const meta = readLedgerMeta_(allProps);
+  const needsRebuild = !meta || String(meta.dateIso || '') !== todayIso || Number(meta.sheetLastRow) !== currentLastRow;
 
-  // Include any un-drained API_LOG_Q_* items for today (deduplicating against sheet rows)
+  let clientLedger = null;
+  let seenTodayLogIds = {};
+
+  if (!needsRebuild) {
+    // Fast O(1) path: zero API_Usage_Log row scans
+    clientLedger = readClientLedger_(targetClientKey, todayIso, allProps);
+    (clientLedger.recentLogIds || []).forEach(function(lid) {
+      if (lid) seenTodayLogIds[lid] = true;
+    });
+  } else {
+    const lock = LockService.getScriptLock();
+    const alreadyHeld = lock.hasLock();
+    const gotLock = alreadyHeld || lock.tryLock(5000);
+
+    if (gotLock) {
+      try {
+        const freshProps = PropertiesService.getScriptProperties().getProperties();
+        const freshLastRow = logSheet ? logSheet.getLastRow() : 0;
+        const freshMeta = readLedgerMeta_(freshProps);
+        let rebuilt = null;
+
+        if (!freshMeta || String(freshMeta.dateIso || '') !== todayIso || Number(freshMeta.sheetLastRow) !== freshLastRow) {
+          rebuilt = rebuildDailyUsageLedger_(ss, logSheet, freshProps, tz, todayIso);
+        }
+
+        allProps = PropertiesService.getScriptProperties().getProperties();
+        clientLedger = (rebuilt && rebuilt.clientLedgers && rebuilt.clientLedgers[targetClientKey])
+          ? rebuilt.clientLedgers[targetClientKey]
+          : readClientLedger_(targetClientKey, todayIso, allProps);
+
+        if (rebuilt && rebuilt.seenAllTodayLogIds) {
+          seenTodayLogIds = rebuilt.seenAllTodayLogIds;
+        } else {
+          (clientLedger.recentLogIds || []).forEach(function(lid) {
+            if (lid) seenTodayLogIds[lid] = true;
+          });
+        }
+      } finally {
+        if (!alreadyHeld) {
+          try { lock.releaseLock(); } catch (eUnlock) {}
+        }
+      }
+    } else {
+      // Lock busy (another batch run is mid-write): read-only fallback without mutating Script Properties
+      const fallbackStats = tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey);
+      clientLedger = {
+        dateIso: todayIso,
+        todaySpend: fallbackStats.todaySpend,
+        callsToday: fallbackStats.callsToday,
+        recentLogIds: []
+      };
+      seenTodayLogIds = fallbackStats.seenTodayLogIds || {};
+    }
+  }
+
+  let todaySpend = Number(clientLedger && clientLedger.todaySpend) || 0;
+  let callsToday = Number(clientLedger && clientLedger.callsToday) || 0;
+
+  // Include any un-drained API_LOG_Q_* items for today (deduplicating against ledger LogIDs)
   const pendingItems = loadPendingApiLogQueueItems_(allProps);
   const supersededResIds = {};
   let pendingQueueCount = 0;
@@ -1087,7 +1471,7 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, op
       supersededResIds[item.replacesReservationId] = true;
     }
     const uId = String(item.usageId || '').trim();
-    if (uId && tailStats.seenTodayLogIds[uId]) return;
+    if (uId && seenTodayLogIds[uId]) return;
     if (String(item.dateIso || '') !== todayIso) return;
     if (String(item.clientKey || '') === targetClientKey) {
       callsToday++;
@@ -1127,7 +1511,7 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, op
 
 /**
  * Pre-Flight Guardrail with Strict Atomic Budget Reservation:
- * Atomically checks effective spend (logged + queued + active reservations),
+ * Atomically checks effective spend (O(1) ledger + queued + active reservations),
  * expires stale reservations, rejects whenever requiredReserve exceeds remaining
  * daily budget (never clamping via Math.min), writes the full in-flight hold under
  * ScriptLock before making the paid request, and returns the reservation ID.
@@ -1154,12 +1538,21 @@ function checkApiBudgetGuardrails_(campaignId, explicitClientName, options) {
 
   try {
     const tz = (ss && ss.getSpreadsheetTimeZone) ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+    const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
     let allProps = PropertiesService.getScriptProperties().getProperties();
 
-    // Drain any temporary queue entries right away when any exist
-    if (loadPendingApiLogQueueItems_(allProps).length > 0 && ss) {
-      drainPendingApiUsageQueue_(ss, ensureApiUsageLogSheet_(ss), allProps, tz);
-      allProps = PropertiesService.getScriptProperties().getProperties();
+    if (ss) {
+      const logSheet = ss.getSheetByName('API_Usage_Log');
+      const rebuilt = ensureDailyLedgerUpToDate_(ss, logSheet, allProps, tz, todayIso);
+      if (rebuilt) {
+        allProps = PropertiesService.getScriptProperties().getProperties();
+      }
+      if (loadPendingApiLogQueueItems_(allProps).length > 0) {
+        const drainInfo = drainPendingApiUsageQueue_(ss, ensureApiUsageLogSheet_(ss), allProps, tz);
+        if (drainInfo.drained > 0 || drainInfo.deduped > 0) {
+          allProps = PropertiesService.getScriptProperties().getProperties();
+        }
+      }
     }
 
     const existingExecResId = ACTIVE_API_EXEC_RESERVATIONS_[targetClientKey] || '';
@@ -1770,7 +2163,7 @@ function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
 }
 
 /**
- * Returns live today spend vs cap for the Control Panel meter (fast, zero external API calls).
+ * Returns live today spend vs cap for the Control Panel meter (fast O(1) ledger lookup).
  * Fails closed if saved campaign ownership mismatches or lacks Department; allows unsaved
  * campaign ID previews only when clientName is explicitly selected in ControlPanel.
  */
