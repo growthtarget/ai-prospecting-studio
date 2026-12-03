@@ -14,9 +14,10 @@
  *    local keys, UserProperties, sheet cells, or personal Gmail).
  * 3. Active Campaign Scope Guard: Requires a valid Active Campaign and processes
  *    ONLY that campaign so approved leads from other clients are never dispatched.
- * 4. Concurrency Lock, In-Flight Row Reservation & Post-Dispatch Write Safety:
- *    Prevents overlapping double-sends, prevents post-send sheet write errors from
- *    marking sent rows as "Draft Failed", and keeps Daily Send Limits accurate.
+ * 4. Concurrency Lock, In-Flight Row Reservation, Ambiguous-Error Auto-Retry Block
+ *    & Post-Dispatch Write Safety: Prevents overlapping double-sends, blocks blind
+ *    retries after ambiguous network/timeout errors, prevents post-send sheet errors
+ *    from marking sent rows "Draft Failed", and keeps Daily Send Limits accurate.
  * 5. Runtime Suppression, Duplicate-Send & Daily Send-Limit Guardrails + Pacing.
  * 6. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
  *    sender identification and an opt-out instruction when not already present.
@@ -58,6 +59,104 @@ function isSenderLocalAgencyClient_(clientName) {
   }
   const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
   return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
+}
+
+/**
+ * Creates a tagged Error distinguishing definite pre-send failures (safe to mark Draft Failed
+ * and retry once fixed) from ambiguous outcomes (timeouts/5xx/network drops where the provider
+ * may already have accepted the send).
+ */
+function createOutreachDispatchError_(message, isAmbiguous) {
+  const err = new Error(String(message || 'Outreach dispatch failed.'));
+  err.isAmbiguousDispatch = Boolean(isAmbiguous);
+  return err;
+}
+
+/**
+ * Identifies HTTP status codes that represent explicit server rejection BEFORE dispatch acceptance.
+ */
+function isDefinitePreSendHttpStatus_(statusCode) {
+  const code = Number(statusCode) || 0;
+  return (
+    code === 400 ||
+    code === 401 ||
+    code === 403 ||
+    code === 404 ||
+    code === 405 ||
+    code === 410 ||
+    code === 413 ||
+    code === 415 ||
+    code === 422 ||
+    code === 429
+  );
+}
+
+/**
+ * Identifies deterministic GmailApp pre-send rejections (quota/auth/invalid input)
+ * vs. ambiguous runtime/service/timeout errors.
+ */
+function isDeterministicGmailPreSendError_(err) {
+  const msg = String(err && err.message ? err.message : err || '').toLowerCase();
+  return (
+    msg.indexOf('limit exceeded') >= 0 ||
+    msg.indexOf('service invoked too many times') >= 0 ||
+    msg.indexOf('authorization is required') >= 0 ||
+    msg.indexOf('invalid argument') >= 0 ||
+    msg.indexOf('invalid email') >= 0 ||
+    msg.indexOf('recipient address rejected') >= 0
+  );
+}
+
+/**
+ * Fail-safe classifier: returns true unless the error is explicitly tagged non-ambiguous
+ * or matches a deterministic pre-send config/ownership error.
+ */
+function isAmbiguousDispatchError_(err) {
+  if (err && typeof err.isAmbiguousDispatch === 'boolean') {
+    return err.isAmbiguousDispatch;
+  }
+  const msg = String(err && err.message ? err.message : err || '').toLowerCase();
+  if (!msg) return true;
+  if (
+    msg.indexOf('not found in project settings') >= 0 ||
+    msg.indexOf('missing client credential') >= 0 ||
+    msg.indexOf('missing local agency credential') >= 0 ||
+    msg.indexOf('missing microsoft 365 credentials') >= 0 ||
+    msg.indexOf('is unresolved') >= 0 ||
+    msg.indexOf('ownership') >= 0 ||
+    msg.indexOf('fail-closed') >= 0 ||
+    msg.indexOf('unsupported email sender provider') >= 0 ||
+    msg.indexOf('must start with https://') >= 0 ||
+    msg.indexOf('valid https webhook endpoint is required') >= 0 ||
+    msg.indexOf('campaign id is missing') >= 0 ||
+    msg.indexOf('requires a valid "sender email') >= 0 ||
+    msg.indexOf('oauth authentication failed') >= 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Executes an HTTP POST and preserves transport/5xx/408 ambiguity classification.
+ */
+function executeOutreachHttpPost_(url, fetchOptions, providerLabel) {
+  let res;
+  try {
+    res = UrlFetchApp.fetch(url, fetchOptions);
+  } catch (fetchErr) {
+    const errMsg = String(fetchErr && fetchErr.message ? fetchErr.message : fetchErr);
+    throw createOutreachDispatchError_(providerLabel + ' transport/timeout error: ' + errMsg, true);
+  }
+  const code = res.getResponseCode();
+  const text = res.getContentText() || '';
+  if (code >= 300) {
+    throw createOutreachDispatchError_(
+      providerLabel + ' API error (' + code + '): ' + text,
+      !isDefinitePreSendHttpStatus_(code)
+    );
+  }
+  return { code: code, text: text };
 }
 
 /**
@@ -244,7 +343,7 @@ function isBlockedUncertainSendError_(sendErrorText) {
 
 /**
  * Loads durable fallback dispatch guards from Script Properties (tiny bounded cache for rows
- * whose post-dispatch sheet status write failed or crashed mid-flight).
+ * whose post-dispatch sheet status write failed, crashed mid-flight, or hit an ambiguous error).
  */
 function loadOutreachPersistedGuards_() {
   const guards = {};
@@ -393,12 +492,14 @@ function recoverStaleOutreachInflightReservation_(ss, sheet, cols) {
     } catch (e) {}
   }
 
-  if (!sheetMarked && dedupKey) {
+  if ((!sheetMarked || inflight.isLiveSend) && dedupKey) {
     saveOutreachPersistedGuard_(dedupKey, {
       clientName: String(inflight.clientName || ''),
       campaignId: campId,
       email: email,
       status: 'Uncertain',
+      sheetMarked: sheetMarked,
+      mode: String(inflight.mode || ''),
       dateIso: String(inflight.dateIso || ''),
       isLiveSend: Boolean(inflight.isLiveSend)
     });
@@ -857,12 +958,27 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
       continue;
     }
 
-    // 3. Guard interrupted/uncertain rows (human can clear Send Error after verifying mailbox to retry)
+    // 3. Guard interrupted/ambiguous rows (human can clear Send Error after verifying mailbox to retry)
     if (isBlockedUncertainSendError_(sendError)) {
       blockedUncertainCount++;
       continue;
     } else if (guard && guard.status === 'Uncertain') {
-      // User manually cleared the Send Error warning note on an Uncertain row -> allow retry
+      if (guard.sheetMarked === false) {
+        if (mutateBlockedRows && cols.sendErrorCol >= 0) {
+          try {
+            const healWarn = 'DO NOT AUTO-RETRY: Previous dispatch had an uncertain/interrupted outcome (' +
+              String(guard.mode || 'Unknown') + (guard.dateIso ? ', ' + guard.dateIso : '') +
+              ') — verify mailbox Sent/Drafts before clearing this note to retry.';
+            writeSenderCellWithRetry_(sheet, rowIndex, cols.sendErrorCol, healWarn);
+            guard.sheetMarked = true;
+            saveOutreachPersistedGuard_(dedupKey, guard);
+          } catch (healWarnErr) {}
+        }
+        blockedUncertainCount++;
+        continue;
+      }
+      // User manually cleared the Send Error warning note on a sheet-marked Uncertain row -> allow retry
+      delete persistedGuards[dedupKey];
       if (mutateBlockedRows) {
         saveOutreachPersistedGuard_(dedupKey, null);
       }
@@ -935,9 +1051,9 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
 /**
  * Core outreach processor.
  * Enforces Active Campaign scoping, fail-closed ownership resolution, ScriptLock concurrency
- * protection, pre-dispatch row reservation, isolated post-dispatch sheet updates,
- * runtime suppression checks, duplicate-send protection, daily send limits,
- * CASL/opt-out footer compliance, pacing, and Execution Logs auditing.
+ * protection, pre-dispatch row reservation, ambiguous-error retry blocking, isolated
+ * post-dispatch sheet updates, runtime suppression checks, duplicate-send protection,
+ * daily send limits, CASL/opt-out footer compliance, pacing, and Execution Logs auditing.
  *
  * @param {boolean} forceDrafts When true, routes all approved prospects to Drafts Only mode
  */
@@ -1022,7 +1138,7 @@ function processOutreachQueue_(forceDrafts) {
         noReadyMsg += '• Blocked as duplicates already sent in this campaign: ' + preview.duplicateBlockedCount + '\n';
       }
       if (preview.blockedUncertainCount > 0) {
-        noReadyMsg += '• Paused by interrupted-dispatch guard (see "Send Error"): ' + preview.blockedUncertainCount + '\n';
+        noReadyMsg += '• Paused by interrupted/ambiguous-dispatch guard (see "Send Error"): ' + preview.blockedUncertainCount + '\n';
       }
       noReadyMsg += '\nTo approve a prospect:\n' +
         '1. Set Human Approval Status or Review Status to "Approved"\n' +
@@ -1107,6 +1223,7 @@ function processOutreachQueue_(forceDrafts) {
   const runStartMs = Date.now();
   let successCount = 0;
   let failCount = 0;
+  let ambiguousFailCount = 0;
   let pausedByLimitCount = 0;
   let stoppedByTimeBudgetCount = 0;
   let postWriteWarnCount = 0;
@@ -1142,7 +1259,7 @@ function processOutreachQueue_(forceDrafts) {
           'WARN',
           '[' + verifiedActiveClient + '] 0 dispatched — Blocked by Suppression/Invalid: ' + blockedSuppressedCount +
             ', Blocked Duplicates: ' + duplicateBlockedCount +
-            ', Interrupted/Uncertain Guard: ' + blockedUncertainCount
+            ', Interrupted/Ambiguous Guard: ' + blockedUncertainCount
         );
       }
 
@@ -1157,7 +1274,7 @@ function processOutreachQueue_(forceDrafts) {
         msg += '• Blocked as duplicates already sent in this campaign: ' + duplicateBlockedCount + '\n';
       }
       if (blockedUncertainCount > 0) {
-        msg += '• Paused by interrupted-dispatch guard (see "Send Error"): ' + blockedUncertainCount + '\n';
+        msg += '• Paused by interrupted/ambiguous-dispatch guard (see "Send Error"): ' + blockedUncertainCount + '\n';
       }
       msg += '\nTo approve a prospect:\n' +
         '1. Set Human Approval Status or Review Status to "Approved"\n' +
@@ -1355,15 +1472,69 @@ function processOutreachQueue_(forceDrafts) {
         }
       }
 
-      // 1. ISOLATED DISPATCH CALL: Only pre-send failures caught here can ever become "Draft Failed"
+      // 1. ISOLATED DISPATCH CALL: Distinguish definite pre-send failures from ambiguous errors
       let dispatchResult = null;
       try {
         dispatchResult = dispatchOutreach_(dispatchItem, rawProvider, campaignConfig, spreadsheet, msTokenCache) || {};
       } catch (dispatchErr) {
-        clearOutreachInflightReservation_();
-        failCount++;
         const errMsg = String(dispatchErr && dispatchErr.message ? dispatchErr.message : dispatchErr);
-        Logger.log('Dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
+        const isAmbiguous = isAmbiguousDispatchError_(dispatchErr);
+
+        if (isAmbiguous) {
+          ambiguousFailCount++;
+          if (isRowLiveSend) {
+            liveSendsInBatch++;
+            clientSendsUsedToday[clientName] = (clientSendsUsedToday[clientName] || 0) + 1;
+          } else {
+            draftsInBatch++;
+          }
+
+          const uncertainWarn = 'DO NOT AUTO-RETRY: Ambiguous dispatch error via ' + rawProvider +
+            ' (' + todayIso + ') — provider may have accepted the send. Verify mailbox Sent/Drafts before clearing this note to retry. Error: ' +
+            errMsg.slice(0, 260);
+          Logger.log('Ambiguous dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
+
+          let uncertainSheetMarked = false;
+          if (cols.sendErrorCol >= 0) {
+            try {
+              writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendErrorCol, uncertainWarn);
+              SpreadsheetApp.flush();
+              uncertainSheetMarked = true;
+            } catch (eWarnWrite) {}
+          }
+
+          // Commit durable guard before clearing in-flight lock if sheet mark failed OR if live send must count toward today's cap
+          if (!uncertainSheetMarked || isRowLiveSend) {
+            saveOutreachPersistedGuard_(item.dedupKey, {
+              clientName: clientName,
+              campaignId: item.campaignId,
+              email: item.email,
+              status: 'Uncertain',
+              sheetMarked: uncertainSheetMarked,
+              mode: rawProvider,
+              dateIso: todayIso,
+              isLiveSend: isRowLiveSend
+            });
+          }
+
+          clearOutreachInflightReservation_();
+
+          logSenderExecutionEvent_(
+            spreadsheet,
+            cId,
+            'DISPATCH_AMBIGUOUS_PAUSED',
+            rawProvider,
+            'WARN',
+            '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email +
+              ') auto-retry blocked after ambiguous error (verify mailbox before clearing Send Error): ' +
+              errMsg.slice(0, 320)
+          );
+          continue;
+        }
+
+        // Definite pre-send failure: safe to mark "Draft Failed" and allow retry once resolved
+        failCount++;
+        Logger.log('Definite pre-send dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
         if (cols.sendErrorCol >= 0) {
           try { writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendErrorCol, errMsg); } catch (e1) {}
         }
@@ -1371,6 +1542,7 @@ function processOutreachQueue_(forceDrafts) {
           try { writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendStatusCol, 'Draft Failed'); } catch (e2) {}
         }
         try { SpreadsheetApp.flush(); } catch (eFlush) {}
+        clearOutreachInflightReservation_();
 
         const errLow = errMsg.toLowerCase();
         const isMissingOrAuth = (
@@ -1545,12 +1717,14 @@ function processOutreachQueue_(forceDrafts) {
     const summaryAction = forceDrafts
       ? 'OUTREACH_DRAFTS_CREATED'
       : (isLiveSendRun ? 'OUTREACH_EMAILS_SENT' : 'OUTREACH_DRAFTS_CREATED');
-    const summaryStatus = (failCount > 0 && successCount === 0)
+    const summaryStatus = ((failCount > 0 || ambiguousFailCount > 0) && successCount === 0)
       ? 'ERROR'
-      : ((failCount > 0 || pausedByLimitCount > 0 || blockedSuppressedCount > 0 || duplicateBlockedCount > 0 ||
-          blockedUncertainCount > 0 || stoppedByTimeBudgetCount > 0 || postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
+      : ((failCount > 0 || ambiguousFailCount > 0 || pausedByLimitCount > 0 || blockedSuppressedCount > 0 ||
+          duplicateBlockedCount > 0 || blockedUncertainCount > 0 || stoppedByTimeBudgetCount > 0 ||
+          postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
     const summaryDetails = '[' + primaryClient + '] Processed: ' + successCount +
-      ', Failed: ' + failCount +
+      ', Failed(PreSend): ' + failCount +
+      (ambiguousFailCount > 0 ? (', Paused(AmbiguousError): ' + ambiguousFailCount) : '') +
       (pausedByLimitCount > 0 ? (', Paused(Limit): ' + pausedByLimitCount) : '') +
       (stoppedByTimeBudgetCount > 0 ? (', Paused(TimeBudget): ' + stoppedByTimeBudgetCount) : '') +
       (postWriteWarnCount > 0 ? (', PostWriteWarnings: ' + postWriteWarnCount) : '') +
@@ -1583,6 +1757,10 @@ function processOutreachQueue_(forceDrafts) {
     if (failCount > 0) {
       completionMsg += '• Failed (Pre-Send): ' + failCount + ' (Check "Send Error" column for details)\n';
     }
+    if (ambiguousFailCount > 0) {
+      completionMsg += '• Paused on Ambiguous Error (Auto-Retry Blocked): ' + ambiguousFailCount +
+        ' (Verify mailbox Sent/Drafts before clearing "Send Error")\n';
+    }
     if (postWriteWarnCount > 0) {
       completionMsg += '• Post-Dispatch Sheet Write Warnings: ' + postWriteWarnCount + ' (Dispatched safely; protected against retry)\n';
     }
@@ -1599,12 +1777,12 @@ function processOutreachQueue_(forceDrafts) {
       completionMsg += '• Blocked Duplicates: ' + duplicateBlockedCount + '\n';
     }
     if (blockedUncertainCount > 0) {
-      completionMsg += '• Paused by Interrupted-Dispatch Guard: ' + blockedUncertainCount + ' (Verify mailbox before clearing "Send Error")\n';
+      completionMsg += '• Paused by Interrupted/Ambiguous Guard: ' + blockedUncertainCount + ' (Verify mailbox before clearing "Send Error")\n';
     }
     if (otherCampaignReadyCount > 0) {
       completionMsg += '• Excluded from other campaigns: ' + otherCampaignReadyCount + '\n';
     }
-    if (failCount === 0 && pausedByLimitCount === 0 && stoppedByTimeBudgetCount === 0 && postWriteWarnCount === 0) {
+    if (failCount === 0 && ambiguousFailCount === 0 && pausedByLimitCount === 0 && stoppedByTimeBudgetCount === 0 && postWriteWarnCount === 0) {
       completionMsg += '• All eligible active-campaign records processed cleanly.';
     }
 
@@ -1654,7 +1832,10 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
   const clientName = String(cfg.clientName || '').trim();
 
   if (!clientName) {
-    throw new Error('Cannot dispatch outreach: Client / Owner is unresolved (fail-closed security guard).');
+    throw createOutreachDispatchError_(
+      'Cannot dispatch outreach: Client / Owner is unresolved (fail-closed security guard).',
+      false
+    );
   }
   const isLocal = isSenderLocalAgencyClient_(clientName);
 
@@ -1686,11 +1867,18 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
         try {
           draft = GmailApp.createDraft(item.email, item.subject, item.body, mailOptions);
         } catch (aliasErr) {
-          if (mailOptions.from) {
+          const aliasErrMsg = String(aliasErr && aliasErr.message ? aliasErr.message : aliasErr);
+          const isAliasRejection = /alias|from\s+address|invalid\s+argument|not\s+authorized/i.test(aliasErrMsg);
+          if (mailOptions.from && isAliasRejection) {
             delete mailOptions.from;
-            draft = GmailApp.createDraft(item.email, item.subject, item.body, mailOptions);
+            try {
+              draft = GmailApp.createDraft(item.email, item.subject, item.body, mailOptions);
+            } catch (retryDraftErr) {
+              const retryMsg = String(retryDraftErr && retryDraftErr.message ? retryDraftErr.message : retryDraftErr);
+              throw createOutreachDispatchError_(retryMsg, !isDeterministicGmailPreSendError_(retryDraftErr));
+            }
           } else {
-            throw aliasErr;
+            throw createOutreachDispatchError_(aliasErrMsg, !isDeterministicGmailPreSendError_(aliasErr));
           }
         }
         const draftId = draft ? draft.getId() : '';
@@ -1703,20 +1891,41 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
         };
       }
 
-      // Direct Send via createDraft().send() so we capture GmailMessage ID & RFC Message-ID
+      // Direct Send via createDraft().send() so we capture GmailMessage ID & RFC Message-ID.
+      // Any failure creating the draft BEFORE .send() is invoked is a definite pre-send failure.
       let draftToSend;
       try {
         draftToSend = GmailApp.createDraft(item.email, item.subject, item.body, mailOptions);
       } catch (aliasErr) {
-        if (mailOptions.from) {
+        const aliasErrMsg = String(aliasErr && aliasErr.message ? aliasErr.message : aliasErr);
+        const isAliasRejection = /alias|from\s+address|invalid\s+argument|not\s+authorized/i.test(aliasErrMsg);
+        if (mailOptions.from && isAliasRejection) {
           delete mailOptions.from;
-          draftToSend = GmailApp.createDraft(item.email, item.subject, item.body, mailOptions);
+          try {
+            draftToSend = GmailApp.createDraft(item.email, item.subject, item.body, mailOptions);
+          } catch (retryDraftErr) {
+            throw createOutreachDispatchError_(
+              String(retryDraftErr && retryDraftErr.message ? retryDraftErr.message : retryDraftErr),
+              false
+            );
+          }
         } else {
-          throw aliasErr;
+          throw createOutreachDispatchError_(aliasErrMsg, false);
         }
       }
 
-      const sentMsg = draftToSend.send();
+      if (!draftToSend) {
+        throw createOutreachDispatchError_('Failed to create local Gmail draft before sending.', false);
+      }
+
+      let sentMsg;
+      try {
+        sentMsg = draftToSend.send();
+      } catch (sendErr) {
+        const sendErrMsg = String(sendErr && sendErr.message ? sendErr.message : sendErr);
+        throw createOutreachDispatchError_(sendErrMsg, !isDeterministicGmailPreSendError_(sendErr));
+      }
+
       let sentMsgId = '';
       let rfcMsgId = '';
       try {
@@ -1740,7 +1949,7 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
     const relaySecret = getSenderApiKey_('GMAIL_RELAY_SECRET', spreadsheet, cfg);
 
     if (!/^https:\/\//i.test(relayUrl)) {
-      throw new Error('Client Gmail Relay URL for "' + clientName + '" must start with https://.');
+      throw createOutreachDispatchError_('Client Gmail Relay URL for "' + clientName + '" must start with https://.', false);
     }
 
     const relayPayload = {
@@ -1756,32 +1965,70 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       clientName: clientName
     };
 
-    const relayRes = UrlFetchApp.fetch(relayUrl, {
-      method: 'post',
-      contentType: 'application/json',
-      payload: JSON.stringify(relayPayload),
-      muteHttpExceptions: true
-    });
+    let relayRes;
+    try {
+      relayRes = UrlFetchApp.fetch(relayUrl, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify(relayPayload),
+        muteHttpExceptions: true
+      });
+    } catch (fetchErr) {
+      const fetchMsg = String(fetchErr && fetchErr.message ? fetchErr.message : fetchErr);
+      throw createOutreachDispatchError_('Client Gmail Relay transport/timeout error: ' + fetchMsg, true);
+    }
 
     const relayCode = relayRes.getResponseCode();
     const relayText = relayRes.getContentText() || '';
 
     if (relayCode >= 300) {
-      throw new Error('Client Gmail Relay HTTP ' + relayCode + ': ' + relayText.slice(0, 200));
+      throw createOutreachDispatchError_(
+        'Client Gmail Relay HTTP ' + relayCode + ': ' + relayText.slice(0, 200),
+        !isDefinitePreSendHttpStatus_(relayCode)
+      );
     }
 
     let parsedRelay;
     try {
       parsedRelay = JSON.parse(relayText);
     } catch (parseErr) {
-      throw new Error(
+      const lowerRelayHtml = relayText.toLowerCase();
+      const isDeploymentAuthHtml = (
+        lowerRelayHtml.indexOf('accounts.google.com') >= 0 ||
+        lowerRelayHtml.indexOf('authorization is required') >= 0 ||
+        lowerRelayHtml.indexOf('you need permission') >= 0 ||
+        lowerRelayHtml.indexOf('sorry, unable to open the file') >= 0 ||
+        lowerRelayHtml.indexOf('<title>sign in') >= 0
+      );
+      throw createOutreachDispatchError_(
         'Client Gmail Relay for "' + clientName + '" returned non-JSON response. ' +
-        'Ensure the client\'s Relay Web App is deployed with "Execute as: Me" and "Who has access: Anyone".'
+        'Ensure the client\'s Relay Web App is deployed with "Execute as: Me" and "Who has access: Anyone".',
+        !isDeploymentAuthHtml
       );
     }
 
     if (!parsedRelay || parsedRelay.success !== true) {
-      throw new Error('Client Gmail Relay error: ' + (parsedRelay && parsedRelay.error ? parsedRelay.error : relayText.slice(0, 200)));
+      const relayErrMsg = (parsedRelay && parsedRelay.error ? String(parsedRelay.error) : relayText.slice(0, 200));
+      let isRelayAmbiguous = true;
+      if (parsedRelay && typeof parsedRelay.ambiguous === 'boolean') {
+        isRelayAmbiguous = parsedRelay.ambiguous;
+      } else {
+        const lowRelayErr = relayErrMsg.toLowerCase();
+        if (
+          lowRelayErr.indexOf('unauthorized') >= 0 ||
+          lowRelayErr.indexOf('invalid secret') >= 0 ||
+          lowRelayErr.indexOf('secret mismatch') >= 0 ||
+          lowRelayErr.indexOf('missing required') >= 0 ||
+          lowRelayErr.indexOf('unsupported action') >= 0 ||
+          lowRelayErr.indexOf('limit exceeded') >= 0 ||
+          lowRelayErr.indexOf('service invoked too many times') >= 0 ||
+          lowRelayErr.indexOf('invalid email') >= 0 ||
+          lowRelayErr.indexOf('invalid argument') >= 0
+        ) {
+          isRelayAmbiguous = false;
+        }
+      }
+      throw createOutreachDispatchError_('Client Gmail Relay error: ' + relayErrMsg, isRelayAmbiguous);
     }
 
     const relayDraftId = parsedRelay.draftId || '';
@@ -1799,8 +2046,8 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
   if (p.indexOf('smartlead') >= 0) {
     const apiKey = getSenderApiKey_('SMARTLEAD_API_KEY', spreadsheet, cfg);
     const campaignId = String(cfg.emailSenderEndpoint || cfg['Smartlead Campaign ID'] || '').trim();
-    if (!apiKey) throw new Error('SMARTLEAD_API_KEY not found in Project Settings > Script Properties.');
-    if (!campaignId) throw new Error('Smartlead Campaign ID is missing in Email Sender Endpoint.');
+    if (!apiKey) throw createOutreachDispatchError_('SMARTLEAD_API_KEY not found in Project Settings > Script Properties.', false);
+    if (!campaignId) throw createOutreachDispatchError_('Smartlead Campaign ID is missing in Email Sender Endpoint.', false);
 
     const url = 'https://server.smartlead.ai/api/v1/campaigns/' + encodeURIComponent(campaignId) + '/leads?api_key=' + encodeURIComponent(apiKey);
     const nameParts = (item.leadName || '').trim().split(' ');
@@ -1824,16 +2071,12 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       }]
     };
 
-    const res = UrlFetchApp.fetch(url, {
+    executeOutreachHttpPost_(url, {
       method: 'post',
       contentType: 'application/json',
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
-    });
-
-    if (res.getResponseCode() >= 300) {
-      throw new Error('Smartlead API error (' + res.getResponseCode() + '): ' + res.getContentText());
-    }
+    }, 'Smartlead');
     return { status: 'pushed_smartlead' };
   }
 
@@ -1841,8 +2084,8 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
   if (p.indexOf('instantly') >= 0) {
     const apiKey = getSenderApiKey_('INSTANTLY_API_KEY', spreadsheet, cfg);
     const campaignId = String(cfg.emailSenderEndpoint || cfg['Instantly Campaign ID'] || '').trim();
-    if (!apiKey) throw new Error('INSTANTLY_API_KEY not found in Project Settings > Script Properties.');
-    if (!campaignId) throw new Error('Instantly Campaign ID is missing in Email Sender Endpoint.');
+    if (!apiKey) throw createOutreachDispatchError_('INSTANTLY_API_KEY not found in Project Settings > Script Properties.', false);
+    if (!campaignId) throw createOutreachDispatchError_('Instantly Campaign ID is missing in Email Sender Endpoint.', false);
 
     const url = 'https://api.instantly.ai/api/v1/lead/add';
     const nameParts = (item.leadName || '').trim().split(' ');
@@ -1866,16 +2109,12 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       }
     };
 
-    const res = UrlFetchApp.fetch(url, {
+    executeOutreachHttpPost_(url, {
       method: 'post',
       contentType: 'application/json',
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
-    });
-
-    if (res.getResponseCode() >= 300) {
-      throw new Error('Instantly API error (' + res.getResponseCode() + '): ' + res.getContentText());
-    }
+    }, 'Instantly');
     return { status: 'pushed_instantly' };
   }
 
@@ -1892,7 +2131,7 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
     }
 
     if (!webhookUrl || !/^https:\/\//i.test(webhookUrl)) {
-      throw new Error('A valid HTTPS Webhook Endpoint is required in Email Sender Endpoint.');
+      throw createOutreachDispatchError_('A valid HTTPS Webhook Endpoint is required in Email Sender Endpoint.', false);
     }
 
     const headers = {};
@@ -1923,21 +2162,17 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       timestamp: new Date().toISOString()
     };
 
-    const res = UrlFetchApp.fetch(webhookUrl, {
+    executeOutreachHttpPost_(webhookUrl, {
       method: 'post',
       contentType: 'application/json',
       headers: headers,
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
-    });
-
-    if (res.getResponseCode() >= 300) {
-      throw new Error('Webhook error (' + res.getResponseCode() + '): ' + res.getContentText());
-    }
+    }, 'Webhook');
     return { status: 'pushed_webhook' };
   }
 
-  throw new Error('Unsupported email sender provider: ' + provider);
+  throw createOutreachDispatchError_('Unsupported email sender provider: ' + provider, false);
 }
 
 /**
@@ -1949,7 +2184,7 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
   const cfg = config || {};
   const clientName = String(cfg.clientName || '').trim();
   if (!clientName) {
-    throw new Error('Cannot dispatch Microsoft 365 outreach: Client / Owner is unresolved.');
+    throw createOutreachDispatchError_('Cannot dispatch Microsoft 365 outreach: Client / Owner is unresolved.', false);
   }
 
   const isLocal = isSenderLocalAgencyClient_(clientName);
@@ -1962,10 +2197,11 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
   const clientSecret = getSenderApiKey_('MS_CLIENT_SECRET', spreadsheet, cfg);
 
   if (!tenantId || !clientId || !clientSecret) {
-    throw new Error(
+    throw createOutreachDispatchError_(
       'Missing Microsoft 365 credentials for "' + clientName + '". ' +
       'Set "' + prefix + 'MS_TENANT_ID", "' + prefix + 'MS_CLIENT_ID", and "' + prefix + 'MS_CLIENT_SECRET" ' +
-      'in Project Settings > Script Properties.'
+      'in Project Settings > Script Properties.',
+      false
     );
   }
 
@@ -1982,9 +2218,10 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
   }
 
   if (!senderEmail || senderEmail.indexOf('@') < 1) {
-    throw new Error(
+    throw createOutreachDispatchError_(
       'Microsoft 365 requires a valid "Sender Email / Mailbox" (Exchange Online mailbox address, e.g. sales@clientdomain.com) ' +
-      'in the Campaign Control Panel Sender Profile.'
+      'in the Campaign Control Panel Sender Profile.',
+      false
     );
   }
 
@@ -2021,16 +2258,26 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
   // Create draft first (works for Drafts Only AND captures internetMessageId for Direct Send)
   const createDraftPayload = Object.assign({}, messageObj, { isDraft: true });
   const draftUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(senderEmail) + '/messages';
-  const draftRes = UrlFetchApp.fetch(draftUrl, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: {
-      Authorization: 'Bearer ' + accessToken,
-      Prefer: 'IdType="ImmutableId"'
-    },
-    payload: JSON.stringify(createDraftPayload),
-    muteHttpExceptions: true
-  });
+
+  let draftRes;
+  try {
+    draftRes = UrlFetchApp.fetch(draftUrl, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: {
+        Authorization: 'Bearer ' + accessToken,
+        Prefer: 'IdType="ImmutableId"'
+      },
+      payload: JSON.stringify(createDraftPayload),
+      muteHttpExceptions: true
+    });
+  } catch (draftFetchErr) {
+    const draftFetchMsg = String(draftFetchErr && draftFetchErr.message ? draftFetchErr.message : draftFetchErr);
+    throw createOutreachDispatchError_(
+      'Microsoft Graph transport/timeout while creating draft: ' + draftFetchMsg,
+      isDraftMode
+    );
+  }
 
   const draftCode = draftRes.getResponseCode();
   const draftText = draftRes.getContentText() || '';
@@ -2056,21 +2303,40 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
       };
     }
 
+    if (!draftId) {
+      throw createOutreachDispatchError_(
+        'Microsoft Graph created draft without returning an id; message was not sent.',
+        false
+      );
+    }
+
     const sendDraftUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(senderEmail) +
       '/messages/' + encodeURIComponent(draftId) + '/send';
-    const sendDraftRes = UrlFetchApp.fetch(sendDraftUrl, {
-      method: 'post',
-      headers: {
-        Authorization: 'Bearer ' + accessToken
-      },
-      payload: '',
-      muteHttpExceptions: true
-    });
+    let sendDraftRes;
+    try {
+      sendDraftRes = UrlFetchApp.fetch(sendDraftUrl, {
+        method: 'post',
+        headers: {
+          Authorization: 'Bearer ' + accessToken
+        },
+        payload: '',
+        muteHttpExceptions: true
+      });
+    } catch (sendDraftFetchErr) {
+      const sendDraftFetchMsg = String(sendDraftFetchErr && sendDraftFetchErr.message ? sendDraftFetchErr.message : sendDraftFetchErr);
+      throw createOutreachDispatchError_(
+        'Microsoft Graph transport/timeout while sending draft ' + draftId + ': ' + sendDraftFetchMsg,
+        true
+      );
+    }
 
     const sendDraftCode = sendDraftRes.getResponseCode();
     const sendDraftText = sendDraftRes.getContentText() || '';
     if (sendDraftCode < 200 || sendDraftCode >= 300) {
-      throw new Error(parseMicrosoftGraphError_(sendDraftCode, sendDraftText, 'send created draft', senderEmail));
+      throw createOutreachDispatchError_(
+        parseMicrosoftGraphError_(sendDraftCode, sendDraftText, 'send created draft', senderEmail),
+        !isDefinitePreSendHttpStatus_(sendDraftCode)
+      );
     }
 
     const finalMsgId = internetMessageId || draftId;
@@ -2085,28 +2351,43 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
   }
 
   if (isDraftMode) {
-    throw new Error(parseMicrosoftGraphError_(draftCode, draftText, 'create draft', senderEmail));
+    throw createOutreachDispatchError_(
+      parseMicrosoftGraphError_(draftCode, draftText, 'create draft', senderEmail),
+      !isDefinitePreSendHttpStatus_(draftCode)
+    );
   }
 
   if (draftCode === 403) {
     const sendUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(senderEmail) + '/sendMail';
-    const sendRes = UrlFetchApp.fetch(sendUrl, {
-      method: 'post',
-      contentType: 'application/json',
-      headers: {
-        Authorization: 'Bearer ' + accessToken
-      },
-      payload: JSON.stringify({
-        message: messageObj,
-        saveToSentItems: true
-      }),
-      muteHttpExceptions: true
-    });
+    let sendRes;
+    try {
+      sendRes = UrlFetchApp.fetch(sendUrl, {
+        method: 'post',
+        contentType: 'application/json',
+        headers: {
+          Authorization: 'Bearer ' + accessToken
+        },
+        payload: JSON.stringify({
+          message: messageObj,
+          saveToSentItems: true
+        }),
+        muteHttpExceptions: true
+      });
+    } catch (sendMailFetchErr) {
+      const sendMailFetchMsg = String(sendMailFetchErr && sendMailFetchErr.message ? sendMailFetchErr.message : sendMailFetchErr);
+      throw createOutreachDispatchError_(
+        'Microsoft Graph transport/timeout during sendMail: ' + sendMailFetchMsg,
+        true
+      );
+    }
 
     const sendCode = sendRes.getResponseCode();
     const sendText = sendRes.getContentText() || '';
     if (sendCode < 200 || sendCode >= 300) {
-      throw new Error(parseMicrosoftGraphError_(sendCode, sendText, 'send email', senderEmail));
+      throw createOutreachDispatchError_(
+        parseMicrosoftGraphError_(sendCode, sendText, 'send email', senderEmail),
+        !isDefinitePreSendHttpStatus_(sendCode)
+      );
     }
 
     const fallbackId = 'm365-' + Utilities.getUuid();
@@ -2118,11 +2399,15 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
     };
   }
 
-  throw new Error(parseMicrosoftGraphError_(draftCode, draftText, 'create message before send', senderEmail));
+  throw createOutreachDispatchError_(
+    parseMicrosoftGraphError_(draftCode, draftText, 'create message before send', senderEmail),
+    false
+  );
 }
 
 /**
  * Retrieves and caches an App-Only Microsoft Graph OAuth2 token via client_credentials flow.
+ * Always pre-send (never dispatches messages or creates drafts).
  */
 function getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache) {
   const cache = msTokenCache || {};
@@ -2134,16 +2419,25 @@ function getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientN
   }
 
   const tokenUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(tenantId) + '/oauth2/v2.0/token';
-  const res = UrlFetchApp.fetch(tokenUrl, {
-    method: 'post',
-    payload: {
-      client_id: clientId,
-      client_secret: clientSecret,
-      scope: 'https://graph.microsoft.com/.default',
-      grant_type: 'client_credentials'
-    },
-    muteHttpExceptions: true
-  });
+  let res;
+  try {
+    res = UrlFetchApp.fetch(tokenUrl, {
+      method: 'post',
+      payload: {
+        client_id: clientId,
+        client_secret: clientSecret,
+        scope: 'https://graph.microsoft.com/.default',
+        grant_type: 'client_credentials'
+      },
+      muteHttpExceptions: true
+    });
+  } catch (oauthFetchErr) {
+    throw createOutreachDispatchError_(
+      'Microsoft 365 OAuth authentication failed for "' + clientName + '": ' +
+      String(oauthFetchErr && oauthFetchErr.message ? oauthFetchErr.message : oauthFetchErr),
+      false
+    );
+  }
 
   const code = res.getResponseCode();
   const text = res.getContentText() || '';
@@ -2154,9 +2448,10 @@ function getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientN
 
   if (code < 200 || code >= 300 || !parsed.access_token) {
     const oauthErr = parsed.error_description || parsed.error || text.slice(0, 220);
-    throw new Error(
+    throw createOutreachDispatchError_(
       'Microsoft 365 OAuth authentication failed for "' + clientName + '" (HTTP ' + code + '): ' +
-      String(oauthErr).replace(/\s+/g, ' ').trim()
+      String(oauthErr).replace(/\s+/g, ' ').trim(),
+      false
     );
   }
 
@@ -2338,21 +2633,31 @@ function getSenderApiKey_(keyName, spreadsheet, config) {
   };
 
   if (typeof resolveClientScopedSecret_ === 'function') {
-    const resolved = resolveClientScopedSecret_(
-      [keyName],
-      ctx,
-      {
-        serviceLabel: 'Email Sender (' + keyName + ')',
-        throwOnMissing: true,
-        spreadsheet: spreadsheet
-      }
-    );
-    return resolved.key || '';
+    try {
+      const resolved = resolveClientScopedSecret_(
+        [keyName],
+        ctx,
+        {
+          serviceLabel: 'Email Sender (' + keyName + ')',
+          throwOnMissing: true,
+          spreadsheet: spreadsheet
+        }
+      );
+      return resolved.key || '';
+    } catch (secretErr) {
+      throw createOutreachDispatchError_(
+        String(secretErr && secretErr.message ? secretErr.message : secretErr),
+        false
+      );
+    }
   }
 
   const clientName = String(ctx.clientName || '').trim();
   if (!clientName) {
-    throw new Error('Cannot resolve sender credential "' + keyName + '": Client / Owner is unresolved.');
+    throw createOutreachDispatchError_(
+      'Cannot resolve sender credential "' + keyName + '": Client / Owner is unresolved.',
+      false
+    );
   }
 
   const isLocal = isSenderLocalAgencyClient_(clientName);
@@ -2368,7 +2673,10 @@ function getSenderApiKey_(keyName, spreadsheet, config) {
         return String(scriptProps[k]).trim();
       }
     }
-    throw new Error('Missing client credential "' + prefix + keyName + '" in Project Settings > Script Properties.');
+    throw createOutreachDispatchError_(
+      'Missing client credential "' + prefix + keyName + '" in Project Settings > Script Properties.',
+      false
+    );
   }
 
   const targetKey = String(keyName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -2379,5 +2687,8 @@ function getSenderApiKey_(keyName, spreadsheet, config) {
     }
   }
 
-  throw new Error('Missing local agency credential "' + keyName + '" in Project Settings > Script Properties.');
+  throw createOutreachDispatchError_(
+    'Missing local agency credential "' + keyName + '" in Project Settings > Script Properties.',
+    false
+  );
 }
