@@ -7,8 +7,8 @@
  *
  * Handles LLM calls to OpenAI Responses API & Chat Completions with
  * fail-closed campaign/client ownership verification, client-isolated budget
- * hard-cap checks, strict Script Properties key resolution, accurate token
- * extraction, and API usage logging.
+ * hard-cap checks with per-call pre-flight reservations, strict Script
+ * Properties key resolution, accurate token extraction, and API usage logging.
  * ============================================================================
  */
 
@@ -33,6 +33,33 @@ function resolveVerifiedOpenAiClientName_(requestObj) {
   return verified;
 }
 
+/**
+ * Estimates a defensible upper-bound USD reserve for an OpenAI HTTP call
+ * based on prompt/instructions length, optional web_search tool context, and model pricing.
+ */
+function estimateOpenAiRequestReserveUsd_(model, inputVal, instructionsVal, maxOutputTokens, hasWebSearch) {
+  let promptChars = 0;
+  try {
+    promptChars += (typeof inputVal === 'string') ? inputVal.length : JSON.stringify(inputVal || '').length;
+  } catch (e) {
+    promptChars += 4000;
+  }
+  if (instructionsVal) {
+    promptChars += String(instructionsVal).length;
+  }
+
+  const estInputTokens = Math.ceil(promptChars / 3.5) + (hasWebSearch ? 10000 : 300);
+  const estOutputTokens = (Number(maxOutputTokens) > 0) ? Number(maxOutputTokens) : 16384;
+
+  if (typeof calculateApiCost_ === 'function') {
+    const worstCaseUsd = Number(calculateApiCost_(model, estInputTokens, estOutputTokens, 'OPENAI')) || 0;
+    if (worstCaseUsd > 0) {
+      return Number(Math.max(0.02, worstCaseUsd).toFixed(4));
+    }
+  }
+  return 0.30;
+}
+
 function requestOpenAIResponse_(request) {
   if (!request || !request.model) {
     throw new Error('Choose a model in the campaign or agent settings before sending an OpenAI request.');
@@ -45,9 +72,9 @@ function requestOpenAIResponse_(request) {
   const verifiedClientName = resolveVerifiedOpenAiClientName_(request);
   const scopedRequest = Object.assign({}, request, { clientName: verifiedClientName });
 
-  // 0B. Pre-Flight Budget Hard Cap Check (Scoped per Verified Client / Owner)
+  // 0B. Fast Cap-Already-Reached Check (Scoped per Verified Client / Owner; per-request reserve enforced inside executeOpenAIResponsesFetch_)
   if (typeof checkApiBudgetGuardrails_ === 'function') {
-    checkApiBudgetGuardrails_(scopedRequest.campaignId, scopedRequest.clientName);
+    checkApiBudgetGuardrails_(scopedRequest.campaignId, scopedRequest.clientName, { reserveBudget: false });
   }
 
   const apiKey = resolveValidOpenAiApiKey_(scopedRequest);
@@ -64,9 +91,6 @@ function requestOpenAIResponse_(request) {
   } catch (err) {
     if (err && err.isWebSearchFallbackEligible && Array.isArray(scopedRequest.tools) && scopedRequest.tools.length > 0) {
       Logger.log('OpenAI web_search tool unavailable for current tier/model (' + err.message + '). Retrying without web_search...');
-      if (typeof checkApiBudgetGuardrails_ === 'function') {
-        checkApiBudgetGuardrails_(scopedRequest.campaignId, scopedRequest.clientName);
-      }
       return executeOpenAIResponsesFetch_(responsesUrl, apiKey, scopedRequest, false);
     }
     throw err;
@@ -74,18 +98,48 @@ function requestOpenAIResponse_(request) {
 }
 
 /**
- * Executes a single fetch to OpenAI /v1/responses and logs usage accurately.
+ * Executes a single fetch to OpenAI /v1/responses with per-call atomic budget reservation
+ * and logs usage accurately.
  */
 function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTools) {
+  const hasTools = Boolean(includeTools && Array.isArray(request.tools) && request.tools.length > 0);
   const payload = {
     model: request.model,
     input: request.input
   };
   if (request.instructions) payload.instructions = request.instructions;
-  if (includeTools && Array.isArray(request.tools) && request.tools.length > 0) {
+  if (hasTools) {
     payload.tools = request.tools;
   }
   if (request.text) payload.text = request.text;
+  if (Number(request.maxOutputTokens) > 0) {
+    payload.max_output_tokens = Number(request.maxOutputTokens);
+  }
+
+  const reserveUsd = estimateOpenAiRequestReserveUsd_(
+    request.model,
+    request.input,
+    request.instructions,
+    request.maxOutputTokens,
+    hasTools
+  );
+
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(request.campaignId, request.clientName, {
+      reserveUsd: reserveUsd
+    });
+  }
+
+  let serializedPayload = '';
+  try {
+    serializedPayload = JSON.stringify(payload);
+  } catch (prepErr) {
+    if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(request.campaignId, request.clientName, reservationId);
+    }
+    throw prepErr;
+  }
 
   let response, status, rawText;
   try {
@@ -93,7 +147,7 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
       method: 'post',
       contentType: 'application/json',
       headers: { Authorization: 'Bearer ' + apiKey },
-      payload: JSON.stringify(payload),
+      payload: serializedPayload,
       muteHttpExceptions: true
     });
     status = response.getResponseCode();
@@ -110,8 +164,11 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
         outputUnits: 0,
         status: 'ERROR',
         details: netErr.toString(),
-        modelName: request.model
+        modelName: request.model,
+        reservationId: reservationId
       });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(request.campaignId, request.clientName, reservationId);
     }
     throw new Error('OpenAI Network Error: ' + netErr.toString());
   }
@@ -128,8 +185,11 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
         outputUnits: 0,
         status: 'ERROR',
         details: rawText.slice(0, 300),
-        modelName: request.model
+        modelName: request.model,
+        reservationId: reservationId
       });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(request.campaignId, request.clientName, reservationId);
     }
 
     const err = new Error(
@@ -143,7 +203,29 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
     throw err;
   }
 
-  const parsed = JSON.parse(rawText || '{}');
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText || '{}');
+  } catch (parseErr) {
+    if (typeof logApiUsage_ === 'function') {
+      logApiUsage_({
+        campaignId: request.campaignId,
+        clientName: request.clientName,
+        serviceName: 'OPENAI',
+        operation: request.operation || 'OpenAIResponse',
+        httpStatus: status,
+        inputUnits: 0,
+        outputUnits: 0,
+        status: 'PARSE_ERROR',
+        details: 'Invalid JSON response from OpenAI: ' + String(rawText || '').slice(0, 300),
+        modelName: request.model,
+        reservationId: reservationId
+      });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(request.campaignId, request.clientName, reservationId);
+    }
+    throw new Error('OpenAI returned invalid JSON (HTTP ' + status + '): ' + parseErr.message);
+  }
 
   // OpenAI /v1/responses returns input_tokens & output_tokens (fallback to prompt/completion_tokens)
   const usage = parsed.usage || {};
@@ -165,7 +247,8 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
       outputUnits: outputTokens,
       status: 'SUCCESS',
       details: 'Input tokens: ' + inputTokens + ', Output tokens: ' + outputTokens,
-      modelName: request.model
+      modelName: request.model,
+      reservationId: reservationId
     });
   }
 
@@ -174,7 +257,7 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
 
 /**
  * Guarded Chat Completions helper (/v1/chat/completions) with fail-closed ownership
- * verification, ApiTracker budget checks, and usage logging.
+ * verification, ApiTracker per-call budget reservation, and usage logging.
  */
 function requestOpenAIChatCompletion_(options) {
   if (!options || !options.prompt) {
@@ -185,9 +268,9 @@ function requestOpenAIChatCompletion_(options) {
   const verifiedClientName = resolveVerifiedOpenAiClientName_(options);
   const scopedOptions = Object.assign({}, options, { clientName: verifiedClientName });
 
-  // 0B. Pre-Flight Budget Hard Cap Check (Scoped per Verified Client / Owner)
+  // 0B. Fast Cap-Already-Reached Check (Scoped per Verified Client / Owner)
   if (typeof checkApiBudgetGuardrails_ === 'function') {
-    checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName);
+    checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName, { reserveBudget: false });
   }
 
   const apiKey = resolveValidOpenAiApiKey_(scopedOptions);
@@ -209,13 +292,38 @@ function requestOpenAIChatCompletion_(options) {
     payload.response_format = { type: 'json_object' };
   }
 
+  const reserveUsd = estimateOpenAiRequestReserveUsd_(
+    model,
+    scopedOptions.prompt,
+    '',
+    scopedOptions.maxOutputTokens,
+    false
+  );
+
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName, {
+      reserveUsd: reserveUsd
+    });
+  }
+
+  let serializedPayload = '';
+  try {
+    serializedPayload = JSON.stringify(payload);
+  } catch (prepErr) {
+    if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(scopedOptions.campaignId, scopedOptions.clientName, reservationId);
+    }
+    throw prepErr;
+  }
+
   let res, statusCode, rawText;
   try {
     res = UrlFetchApp.fetch(chatUrl, {
       method: 'post',
       contentType: 'application/json',
       headers: { Authorization: 'Bearer ' + apiKey },
-      payload: JSON.stringify(payload),
+      payload: serializedPayload,
       muteHttpExceptions: true
     });
     statusCode = res.getResponseCode();
@@ -232,8 +340,11 @@ function requestOpenAIChatCompletion_(options) {
         outputUnits: 0,
         status: 'ERROR',
         details: netErr.toString(),
-        modelName: model
+        modelName: model,
+        reservationId: reservationId
       });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(scopedOptions.campaignId, scopedOptions.clientName, reservationId);
     }
     throw new Error('OpenAI Network Error: ' + netErr.toString());
   }
@@ -250,13 +361,39 @@ function requestOpenAIChatCompletion_(options) {
         outputUnits: 0,
         status: 'ERROR',
         details: rawText.slice(0, 300),
-        modelName: model
+        modelName: model,
+        reservationId: reservationId
       });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(scopedOptions.campaignId, scopedOptions.clientName, reservationId);
     }
     throw new Error('OpenAI HTTP ' + statusCode + ': ' + rawText.slice(0, 250));
   }
 
-  const parsed = JSON.parse(rawText || '{}');
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText || '{}');
+  } catch (parseErr) {
+    if (typeof logApiUsage_ === 'function') {
+      logApiUsage_({
+        campaignId: scopedOptions.campaignId,
+        clientName: scopedOptions.clientName,
+        serviceName: 'OPENAI',
+        operation: scopedOptions.operation || 'OpenAIChatCompletion',
+        httpStatus: statusCode,
+        inputUnits: 0,
+        outputUnits: 0,
+        status: 'PARSE_ERROR',
+        details: 'Invalid JSON response from OpenAI: ' + String(rawText || '').slice(0, 300),
+        modelName: model,
+        reservationId: reservationId
+      });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(scopedOptions.campaignId, scopedOptions.clientName, reservationId);
+    }
+    throw new Error('OpenAI returned invalid JSON (HTTP ' + statusCode + '): ' + parseErr.message);
+  }
+
   const usage = parsed.usage || {};
   const inputTokens = Number(usage.prompt_tokens !== undefined ? usage.prompt_tokens : (usage.input_tokens || 0)) || 0;
   const outputTokens = Number(usage.completion_tokens !== undefined ? usage.completion_tokens : (usage.output_tokens || 0)) || 0;
@@ -272,7 +409,8 @@ function requestOpenAIChatCompletion_(options) {
       outputUnits: outputTokens,
       status: 'SUCCESS',
       details: 'Prompt tokens: ' + inputTokens + ', Completion tokens: ' + outputTokens,
-      modelName: model
+      modelName: model,
+      reservationId: reservationId
     });
   }
 

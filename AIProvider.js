@@ -145,7 +145,7 @@ function executeOpenAiRouting_(options) {
     } else {
       // Standalone defensive fallback if OpenAIProvider.js helper is unavailable
       if (typeof checkApiBudgetGuardrails_ === 'function') {
-        checkApiBudgetGuardrails_(options.campaignId, options.clientName);
+        checkApiBudgetGuardrails_(options.campaignId, options.clientName, { reserveBudget: false });
       }
 
       const apiKey = resolveAiProviderOpenAiKey_(options);
@@ -162,16 +162,63 @@ function executeOpenAiRouting_(options) {
         payload.response_format = { type: 'json_object' };
       }
 
-      const res = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'post',
-        contentType: 'application/json',
-        headers: { 'Authorization': 'Bearer ' + apiKey },
-        payload: JSON.stringify(payload),
-        muteHttpExceptions: true
-      });
+      let reserveUsd = 0.30;
+      if (typeof estimateOpenAiRequestReserveUsd_ === 'function') {
+        reserveUsd = estimateOpenAiRequestReserveUsd_(model, options.prompt, '', options.maxOutputTokens, false);
+      } else if (typeof calculateApiCost_ === 'function') {
+        const estIn = Math.ceil(String(options.prompt || '').length / 3.5) + 300;
+        const estOut = (Number(options.maxOutputTokens) > 0) ? Number(options.maxOutputTokens) : 16384;
+        const computed = Number(calculateApiCost_(model, estIn, estOut, 'OPENAI')) || 0;
+        if (computed > 0) reserveUsd = Number(Math.max(0.02, computed).toFixed(4));
+      }
 
-      const statusCode = res.getResponseCode();
-      const rawText = res.getContentText() || '{}';
+      let reservationId = '';
+      if (typeof checkApiBudgetGuardrails_ === 'function') {
+        reservationId = checkApiBudgetGuardrails_(options.campaignId, options.clientName, { reserveUsd: reserveUsd });
+      }
+
+      let serializedPayload = '';
+      try {
+        serializedPayload = JSON.stringify(payload);
+      } catch (prepErr) {
+        if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+          releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
+        }
+        throw prepErr;
+      }
+
+      let res, statusCode, rawText;
+      try {
+        res = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'post',
+          contentType: 'application/json',
+          headers: { 'Authorization': 'Bearer ' + apiKey },
+          payload: serializedPayload,
+          muteHttpExceptions: true
+        });
+        statusCode = res.getResponseCode();
+        rawText = res.getContentText() || '{}';
+      } catch (netErr) {
+        if (typeof logApiUsage_ === 'function') {
+          logApiUsage_({
+            campaignId: options.campaignId,
+            clientName: options.clientName,
+            serviceName: 'OPENAI',
+            operation: options.operation || 'OpenAIChatCompletion',
+            httpStatus: 500,
+            inputUnits: 0,
+            outputUnits: 0,
+            status: 'ERROR',
+            details: netErr.toString(),
+            modelName: model,
+            reservationId: reservationId
+          });
+        } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+          releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
+        }
+        throw new Error('OpenAI Network Error: ' + netErr.toString());
+      }
+
       if (statusCode < 200 || statusCode >= 300) {
         if (typeof logApiUsage_ === 'function') {
           logApiUsage_({
@@ -184,13 +231,56 @@ function executeOpenAiRouting_(options) {
             outputUnits: 0,
             status: 'ERROR',
             details: rawText.slice(0, 300),
-            modelName: model
+            modelName: model,
+            reservationId: reservationId
           });
+        } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+          releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
         }
         throw new Error('OpenAI HTTP ' + statusCode + ': ' + rawText);
       }
 
-      rawOpenAi = JSON.parse(rawText);
+      try {
+        rawOpenAi = JSON.parse(rawText);
+      } catch (parseErr) {
+        if (typeof logApiUsage_ === 'function') {
+          logApiUsage_({
+            campaignId: options.campaignId,
+            clientName: options.clientName,
+            serviceName: 'OPENAI',
+            operation: options.operation || 'OpenAIChatCompletion',
+            httpStatus: statusCode,
+            inputUnits: 0,
+            outputUnits: 0,
+            status: 'PARSE_ERROR',
+            details: 'Invalid JSON response from OpenAI: ' + String(rawText || '').slice(0, 300),
+            modelName: model,
+            reservationId: reservationId
+          });
+        } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+          releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
+        }
+        throw new Error('OpenAI returned invalid JSON (HTTP ' + statusCode + '): ' + parseErr.message);
+      }
+
+      const usage = (rawOpenAi && rawOpenAi.usage) ? rawOpenAi.usage : {};
+      const inputTokens = Number(usage.prompt_tokens !== undefined ? usage.prompt_tokens : (usage.input_tokens || 0)) || 0;
+      const outputTokens = Number(usage.completion_tokens !== undefined ? usage.completion_tokens : (usage.output_tokens || 0)) || 0;
+      if (typeof logApiUsage_ === 'function') {
+        logApiUsage_({
+          campaignId: options.campaignId,
+          clientName: options.clientName,
+          serviceName: 'OPENAI',
+          operation: options.operation || 'OpenAIChatCompletion',
+          httpStatus: statusCode,
+          inputUnits: inputTokens,
+          outputUnits: outputTokens,
+          status: 'SUCCESS',
+          details: 'Prompt tokens: ' + inputTokens + ', Completion tokens: ' + outputTokens,
+          modelName: model,
+          reservationId: reservationId
+        });
+      }
     }
   }
 

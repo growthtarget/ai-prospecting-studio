@@ -56,7 +56,8 @@ function resolveVerifiedPersonaClientName_(spreadsheet, campaignId, settings) {
 }
 
 /**
- * Validates ownership, budget hard cap & AI key before spending tokens.
+ * Validates ownership, cap-not-already-reached check & AI key before spending tokens.
+ * Individual paid calls reserve their exact per-request amounts immediately before fetching.
  * Optional enrichment/verification tools (Search, B2B, Verifier) warn and bypass cleanly.
  */
 function validatePersonaPreRunGuardrails_(spreadsheet, campaignId, settings, options) {
@@ -67,7 +68,7 @@ function validatePersonaPreRunGuardrails_(spreadsheet, campaignId, settings, opt
   }
 
   if (typeof checkApiBudgetGuardrails_ === 'function') {
-    checkApiBudgetGuardrails_(campaignId, clientName);
+    checkApiBudgetGuardrails_(campaignId, clientName, { reserveBudget: false });
   }
 
   if (opts.requireAi !== false) {
@@ -553,10 +554,12 @@ function verifySelectedProspectEmails() {
   const todayIso = new Date().toISOString().split('T')[0];
 
   let validCount = 0, softWarnCount = 0, invalidCount = 0, rescuedCount = 0, errorCount = 0;
+  let budgetAbortMsg = '';
   const invalidEmailsToSuppress = [], staleDraftWarnings = [], personaSyncUpdates = [], checkedCampaignClients = {};
   const runtimeState = { spreadsheet: ss, verifierExhausted: false, warnings: [], warnedServices: {} };
 
-  targetRows.forEach(function(rowNum) {
+  for (let tIdx = 0; tIdx < targetRows.length; tIdx++) {
+    const rowNum = targetRows[tIdx];
     const row = allRows[rowNum - 2] || [];
     const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid;
     const settings = settingsCache[cid];
@@ -605,13 +608,22 @@ function verifySelectedProspectEmails() {
       blockedByGuardType = 'suppression';
       notesText = isSuppressedEmail ? 'Skipped verification: email is on active suppression list.' : 'Skipped verification: domain is on active suppression list.';
     } else {
-      const verif = callConfiguredEmailVerifier_(rawEmail, settings, ss, runtimeState);
-      providerUsed = verif.provider || providerUsed;
-      normStatus = normalizeEmailVerificationStatus_(verif.configured ? verif.status : 'unverified');
-      notesText = verif.notes || '';
-      const nLow = notesText.toLowerCase();
-      if ((!verif.configured || nLow.indexOf('verification request error') >= 0 || nLow.indexOf('bypassed') >= 0 || nLow.indexOf(' status ') >= 0 || nLow.indexOf(' http ') >= 0 || verif.outOfCredits) && normStatus === 'unverified') {
-        isApiError = true;
+      try {
+        const verif = callConfiguredEmailVerifier_(rawEmail, settings, ss, runtimeState);
+        providerUsed = verif.provider || providerUsed;
+        normStatus = normalizeEmailVerificationStatus_(verif.configured ? verif.status : 'unverified');
+        notesText = verif.notes || '';
+        const nLow = notesText.toLowerCase();
+        if ((!verif.configured || nLow.indexOf('verification request error') >= 0 || nLow.indexOf('bypassed') >= 0 || nLow.indexOf(' status ') >= 0 || nLow.indexOf(' http ') >= 0 || verif.outOfCredits) && normStatus === 'unverified') {
+          isApiError = true;
+        }
+      } catch (verifErr) {
+        const vErrMsg = String(verifErr && verifErr.message ? verifErr.message : verifErr);
+        if (vErrMsg.indexOf('RUNAWAY LOOP ABORTED') >= 0) {
+          budgetAbortMsg = vErrMsg;
+          break;
+        }
+        throw verifErr;
       }
     }
 
@@ -715,7 +727,7 @@ function verifySelectedProspectEmails() {
         provider: providerUsed, notes: notesText, rejectPersona: false, unblockPersona: true
       });
     }
-  });
+  }
 
   if (invalidEmailsToSuppress.length > 0) {
     if (typeof appendSuppressedEmailsToLists_ === 'function') {
@@ -734,6 +746,13 @@ function verifySelectedProspectEmails() {
   }
 
   SpreadsheetApp.flush();
+
+  if (budgetAbortMsg) {
+    const partialMsg = budgetAbortMsg +
+      '\n\nCompleted before cap stop: Valid: ' + validCount + ', Soft Warning: ' + softWarnCount + ', Invalid: ' + invalidCount + '.';
+    if (ui) ui.alert('Verification Stopped at Daily Spend Cap', partialMsg, ui.ButtonSet.OK); else Logger.log(partialMsg);
+    return;
+  }
 
   let summary = 'Verified ' + targetRows.length + ' selected prospect email(s) via ' + primaryProvider + ':\n\n' +
     '• Valid: ' + validCount + '\n• Soft Warning (catch-all / risky): ' + softWarnCount + '\n• Invalid / Blocked: ' + invalidCount + '\n';
@@ -1457,7 +1476,6 @@ function buildSerperCompanyQueries_(company, settings) {
 
 function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, queryText, glCode, campaignId, clientName, operationLabel, runtimeState, companyDomain, companyName) {
   if (runtimeState && runtimeState.searchExhausted) return [];
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
 
   const pLow = String(searchProviderName || '').toLowerCase();
   let serviceLogName = 'Serper', url = '', fetchOpts = {};
@@ -1492,6 +1510,14 @@ function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, qu
     fetchOpts = { method: 'post', contentType: 'application/json', headers: { 'X-API-KEY': apiKey }, payload: JSON.stringify(payload), muteHttpExceptions: true };
   }
 
+  const searchReserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_(serviceLogName, 1, 0, serviceLogName)) || 0.015)
+    : 0.015;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: searchReserveUsd });
+  }
+
   let res, code, text;
   try {
     res = UrlFetchApp.fetch(url, fetchOpts);
@@ -1499,7 +1525,9 @@ function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, qu
     text = res.getContentText() || '';
   } catch (netErr) {
     if (typeof logApiUsage_ === 'function') {
-      logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: 500, inputUnits: 0, outputUnits: 0, status: 'ERROR', details: 'Network error: ' + netErr.toString().slice(0, 160), modelName: serviceLogName });
+      logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: 500, inputUnits: 0, outputUnits: 0, status: 'ERROR', details: 'Network error: ' + netErr.toString().slice(0, 160), modelName: serviceLogName, reservationId: reservationId });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(campaignId, clientName, reservationId);
     }
     handleServiceBypassWarning_(runtimeState, serviceLogName, clientName, campaignId, (operationLabel || 'GoogleSearch') + ' bypassed (Network error: ' + netErr.toString().slice(0, 120) + ')', false);
     return [];
@@ -1512,7 +1540,9 @@ function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, qu
     const errText = parsed.error ? String(parsed.error) : (parsed.message ? String(parsed.message) : text.slice(0, 180));
     const exhausted = isCreditExhaustedResponse_(code, text, errText);
     if (typeof logApiUsage_ === 'function') {
-      logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: code, inputUnits: 0, outputUnits: 0, status: exhausted ? 'OUT_OF_CREDITS' : 'ERROR', details: 'Query: ' + queryText.slice(0, 100) + ' | HTTP ' + code + ': ' + errText.slice(0, 130), modelName: serviceLogName });
+      logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: code, inputUnits: 0, outputUnits: 0, status: exhausted ? 'OUT_OF_CREDITS' : 'ERROR', details: 'Query: ' + queryText.slice(0, 100) + ' | HTTP ' + code + ': ' + errText.slice(0, 130), modelName: serviceLogName, reservationId: reservationId });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(campaignId, clientName, reservationId);
     }
     if (runtimeState) {
       if (exhausted || code === 401 || code === 403) {
@@ -1536,7 +1566,9 @@ function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, qu
   }).filter(function(item) { return Boolean(item.link); });
 
   if (typeof logApiUsage_ === 'function') {
-    logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: code, inputUnits: 1, outputUnits: normalized.length, status: 'SUCCESS', details: 'Query: ' + queryText.slice(0, 120) + ' | Results: ' + normalized.length, modelName: serviceLogName });
+    logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: serviceLogName, operation: operationLabel || 'GoogleSearch', httpStatus: code, inputUnits: 1, outputUnits: normalized.length, status: 'SUCCESS', details: 'Query: ' + queryText.slice(0, 120) + ' | Results: ' + normalized.length, modelName: serviceLogName, reservationId: reservationId });
+  } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+    releaseApiBudgetReservation_(campaignId, clientName, reservationId);
   }
   return normalized;
 }
@@ -1713,20 +1745,23 @@ function resolveActiveB2bProvidersPlan_(spreadsheet, settings, runtimeState, cam
   return { mode: rawChoice, providers: [{ name: rawChoice, key: res.key, endpoint: customEndpoint }] };
 }
 
-function logB2bUsage_(campaignId, clientName, serviceName, op, code, units, outUnits, status, details) {
+function logB2bUsage_(campaignId, clientName, serviceName, op, code, units, outUnits, status, details, reservationId) {
   if (typeof logApiUsage_ === 'function') {
     logApiUsage_({
       campaignId: campaignId, clientName: clientName, serviceName: serviceName,
       operation: op, httpStatus: code, inputUnits: units, outputUnits: outUnits,
-      status: status, details: details, modelName: serviceName
+      status: status, details: details, modelName: serviceName,
+      reservationId: reservationId || ''
     });
+  } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+    releaseApiBudgetReservation_(campaignId, clientName, reservationId);
   }
 }
 
-function handleB2bHttpFailure_(providerName, op, code, text, errRaw, targetLabel, campaignId, clientName, runtimeState) {
+function handleB2bHttpFailure_(providerName, op, code, text, errRaw, targetLabel, campaignId, clientName, runtimeState, reservationId) {
   const errText = String(errRaw || text || '').slice(0, 180);
   const exhausted = isCreditExhaustedResponse_(code, text, errText);
-  logB2bUsage_(campaignId, clientName, providerName, op, code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'Target: ' + targetLabel + ' | HTTP ' + code + ': ' + errText.slice(0, 130));
+  logB2bUsage_(campaignId, clientName, providerName, op, code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'Target: ' + targetLabel + ' | HTTP ' + code + ': ' + errText.slice(0, 130), reservationId);
   if (runtimeState) {
     if (exhausted || code === 401 || code === 403) {
       runtimeState.b2bExhausted[providerName] = true;
@@ -1759,7 +1794,8 @@ function isB2bCompanyMatch_(returnedDomain, returnedCompanyName, targetDomain, t
 
 function callApolloPeopleSearch_(apiKey, companyDomain, targetTitlesStr, campaignId, clientName, runtimeState) {
   if (!apiKey || !companyDomain || (runtimeState && runtimeState.b2bExhausted['Apollo.io'])) return [];
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
+  // Apollo People Search consumes 0 credits; enforce cap-already-reached check only
+  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName, { reserveBudget: false });
 
   const searchUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.apolloPeopleSearchUrl) ? APP_CONFIG.apolloPeopleSearchUrl : 'https://api.apollo.io/api/v1/mixed_people/api_search';
   const titlesArr = String(targetTitlesStr || '').split(/[;,\n]+/).map(function(t) { return t.trim(); }).filter(Boolean).slice(0, 6);
@@ -1778,17 +1814,24 @@ function callApolloPeopleSearch_(apiKey, companyDomain, targetTitlesStr, campaig
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
   if (code < 200 || code >= 300 || parsed.error) {
-    handleB2bHttpFailure_('Apollo.io', 'ApolloPeopleSearch', code, text, parsed.error || parsed.message, companyDomain, campaignId, clientName, runtimeState);
+    handleB2bHttpFailure_('Apollo.io', 'ApolloPeopleSearch', code, text, parsed.error || parsed.message, companyDomain, campaignId, clientName, runtimeState, '');
     return [];
   }
   const people = Array.isArray(parsed.people) ? parsed.people : [];
-  logB2bUsage_(campaignId, clientName, 'Apollo Search', 'ApolloPeopleSearch', code, 0, people.length, 'SUCCESS', 'Domain: ' + companyDomain + ' | Found: ' + people.length + ' (0 credits)');
+  logB2bUsage_(campaignId, clientName, 'Apollo Search', 'ApolloPeopleSearch', code, 0, people.length, 'SUCCESS', 'Domain: ' + companyDomain + ' | Found: ' + people.length + ' (0 credits)', '');
   return people;
 }
 
 function callApolloPeopleMatch_(apiKey, params, companyDomain, companyName, campaignId, clientName, runtimeState) {
   if (!apiKey || (runtimeState && runtimeState.b2bExhausted['Apollo.io'])) return null;
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
+
+  const reserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_('Apollo.io', 1, 0, 'Apollo.io')) || 0.020)
+    : 0.020;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: reserveUsd });
+  }
 
   const matchUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.apolloPeopleMatchUrl) ? APP_CONFIG.apolloPeopleMatchUrl : 'https://api.apollo.io/api/v1/people/match';
   const body = { reveal_personal_emails: false, reveal_phone_number: false };
@@ -1807,6 +1850,7 @@ function callApolloPeopleMatch_(apiKey, params, companyDomain, companyName, camp
     res = UrlFetchApp.fetch(matchUrl, { method: 'post', contentType: 'application/json', headers: { 'x-api-key': apiKey, Accept: 'application/json' }, payload: JSON.stringify(body), muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
   } catch (e) {
+    logB2bUsage_(campaignId, clientName, 'Apollo.io', 'ApolloPeopleMatch', 500, 0, 0, 'ERROR', 'Network error: ' + e.message.slice(0, 150), reservationId);
     handleServiceBypassWarning_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloPeopleMatch network error: ' + e.message, false);
     return null;
   }
@@ -1814,14 +1858,14 @@ function callApolloPeopleMatch_(apiKey, params, companyDomain, companyName, camp
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
   if (code < 200 || code >= 300 || parsed.error) {
-    handleB2bHttpFailure_('Apollo.io', 'ApolloPeopleMatch', code, text, parsed.error || parsed.message, params.name || params.apolloId || companyDomain, campaignId, clientName, runtimeState);
+    handleB2bHttpFailure_('Apollo.io', 'ApolloPeopleMatch', code, text, parsed.error || parsed.message, params.name || params.apolloId || companyDomain, campaignId, clientName, runtimeState, reservationId);
     return null;
   }
 
   const person = parsed.person || null;
   const rawEmail = person && person.email ? String(person.email).trim().toLowerCase() : '';
   const hasRealEmail = Boolean(rawEmail && /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(rawEmail) && rawEmail.indexOf('email_not_unlocked') < 0);
-  logB2bUsage_(campaignId, clientName, 'Apollo.io', 'ApolloPeopleMatch', code, hasRealEmail ? 1 : 0, person ? 1 : 0, 'SUCCESS', 'Person: ' + ((person && person.name) || params.name || params.apolloId) + ' | Email: ' + (hasRealEmail ? rawEmail : 'none') + ' | Status: ' + ((person && person.email_status) || 'n/a'));
+  logB2bUsage_(campaignId, clientName, 'Apollo.io', 'ApolloPeopleMatch', code, hasRealEmail ? 1 : 0, person ? 1 : 0, 'SUCCESS', 'Person: ' + ((person && person.name) || params.name || params.apolloId) + ' | Email: ' + (hasRealEmail ? rawEmail : 'none') + ' | Status: ' + ((person && person.email_status) || 'n/a'), reservationId);
   if (!person) return null;
 
   const org = person.organization || {};
@@ -1846,7 +1890,14 @@ function callApolloPeopleMatch_(apiKey, params, companyDomain, companyName, camp
 
 function callHunterEmailFinder_(apiKey, params, companyDomain, companyName, campaignId, clientName, runtimeState) {
   if (!apiKey || !companyDomain || (runtimeState && runtimeState.b2bExhausted['Hunter.io'])) return null;
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
+
+  const reserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_('Hunter.io', 1, 0, 'Hunter.io')) || 0.025)
+    : 0.025;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: reserveUsd });
+  }
 
   const baseUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.hunterEmailFinderUrl) ? APP_CONFIG.hunterEmailFinderUrl : 'https://api.hunter.io/v2/email-finder';
   const queryParts = ['domain=' + encodeURIComponent(companyDomain)];
@@ -1858,6 +1909,7 @@ function callHunterEmailFinder_(apiKey, params, companyDomain, companyName, camp
     res = UrlFetchApp.fetch(baseUrl + '?' + queryParts.join('&'), { method: 'get', headers: { 'X-API-KEY': apiKey, Accept: 'application/json' }, muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
   } catch (e) {
+    logB2bUsage_(campaignId, clientName, 'Hunter.io', 'HunterEmailFinder', 500, 0, 0, 'ERROR', 'Network error: ' + e.message.slice(0, 150), reservationId);
     handleServiceBypassWarning_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterEmailFinder network error: ' + e.message, false);
     return null;
   }
@@ -1865,7 +1917,7 @@ function callHunterEmailFinder_(apiKey, params, companyDomain, companyName, camp
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
   if (code < 200 || code >= 300 || parsed.errors) {
-    handleB2bHttpFailure_('Hunter.io', 'HunterEmailFinder', code, text, parsed.errors ? JSON.stringify(parsed.errors) : '', params.name || companyDomain, campaignId, clientName, runtimeState);
+    handleB2bHttpFailure_('Hunter.io', 'HunterEmailFinder', code, text, parsed.errors ? JSON.stringify(parsed.errors) : '', params.name || companyDomain, campaignId, clientName, runtimeState, reservationId);
     return null;
   }
 
@@ -1877,7 +1929,7 @@ function callHunterEmailFinder_(apiKey, params, companyDomain, companyName, camp
   const verifRaw = data.verification && data.verification.status ? String(data.verification.status).trim().toLowerCase() : '';
   const isAcceptAll = Boolean(data.accept_all || verifRaw === 'accept_all');
 
-  logB2bUsage_(campaignId, clientName, 'Hunter.io', 'HunterEmailFinder', code, creditsUsed, email ? 1 : 0, 'SUCCESS', 'Person: ' + (params.name || '') + ' | Email: ' + (email || 'none') + ' | Verif: ' + (verifRaw || 'n/a'));
+  logB2bUsage_(campaignId, clientName, 'Hunter.io', 'HunterEmailFinder', code, creditsUsed, email ? 1 : 0, 'SUCCESS', 'Person: ' + (params.name || '') + ' | Email: ' + (email || 'none') + ' | Verif: ' + (verifRaw || 'n/a'), reservationId);
   if (!email) return null;
 
   let normStatus = 'unverified', b2bVerified = false;
@@ -1900,7 +1952,14 @@ function callHunterEmailFinder_(apiKey, params, companyDomain, companyName, camp
 
 function callHunterDomainSearch_(apiKey, companyDomain, companyName, campaignId, clientName, runtimeState) {
   if (!apiKey || !companyDomain || (runtimeState && runtimeState.b2bExhausted['Hunter.io'])) return null;
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
+
+  const reserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_('Hunter.io', 1, 0, 'Hunter.io')) || 0.025)
+    : 0.025;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: reserveUsd });
+  }
 
   const baseUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.hunterDomainSearchUrl) ? APP_CONFIG.hunterDomainSearchUrl : 'https://api.hunter.io/v2/domain-search';
   let res, code, text;
@@ -1908,6 +1967,7 @@ function callHunterDomainSearch_(apiKey, companyDomain, companyName, campaignId,
     res = UrlFetchApp.fetch(baseUrl + '?domain=' + encodeURIComponent(companyDomain) + '&limit=5&type=personal', { method: 'get', headers: { 'X-API-KEY': apiKey, Accept: 'application/json' }, muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
   } catch (e) {
+    logB2bUsage_(campaignId, clientName, 'Hunter.io', 'HunterDomainSearch', 500, 0, 0, 'ERROR', 'Network error: ' + e.message.slice(0, 150), reservationId);
     handleServiceBypassWarning_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDomainSearch network error: ' + e.message, false);
     return null;
   }
@@ -1915,13 +1975,13 @@ function callHunterDomainSearch_(apiKey, companyDomain, companyName, campaignId,
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
   if (code < 200 || code >= 300 || parsed.errors) {
-    handleB2bHttpFailure_('Hunter.io', 'HunterDomainSearch', code, text, parsed.errors ? JSON.stringify(parsed.errors) : '', companyDomain, campaignId, clientName, runtimeState);
+    handleB2bHttpFailure_('Hunter.io', 'HunterDomainSearch', code, text, parsed.errors ? JSON.stringify(parsed.errors) : '', companyDomain, campaignId, clientName, runtimeState, reservationId);
     return null;
   }
 
   const data = parsed.data || {};
   const emails = Array.isArray(data.emails) ? data.emails : [];
-  logB2bUsage_(campaignId, clientName, 'Hunter.io', 'HunterDomainSearch', code, emails.length > 0 ? 1 : 0, emails.length, 'SUCCESS', 'Domain: ' + companyDomain + ' | Contacts: ' + emails.length);
+  logB2bUsage_(campaignId, clientName, 'Hunter.io', 'HunterDomainSearch', code, emails.length > 0 ? 1 : 0, emails.length, 'SUCCESS', 'Domain: ' + companyDomain + ' | Contacts: ' + emails.length, reservationId);
 
   return {
     pattern: String(data.pattern || '').trim(),
@@ -1946,7 +2006,14 @@ function callHunterDomainSearch_(apiKey, companyDomain, companyName, campaignId,
 
 function callPdlPersonEnrich_(apiKey, params, companyDomain, companyName, campaignId, clientName, runtimeState) {
   if (!apiKey || (runtimeState && runtimeState.b2bExhausted['People Data Labs'])) return null;
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
+
+  const reserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_('People Data Labs', 1, 0, 'People Data Labs')) || 0.280)
+    : 0.280;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: reserveUsd });
+  }
 
   const enrichUrl = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.pdlPersonEnrichUrl) ? APP_CONFIG.pdlPersonEnrichUrl : 'https://api.peopledatalabs.com/v5/person/enrich';
   const body = { required: 'emails', min_likelihood: 6 };
@@ -1961,18 +2028,19 @@ function callPdlPersonEnrich_(apiKey, params, companyDomain, companyName, campai
     res = UrlFetchApp.fetch(enrichUrl, { method: 'post', contentType: 'application/json', headers: { 'X-Api-Key': apiKey, Accept: 'application/json' }, payload: JSON.stringify(body), muteHttpExceptions: true });
     code = res.getResponseCode(); text = res.getContentText() || '';
   } catch (e) {
+    logB2bUsage_(campaignId, clientName, 'People Data Labs', 'PdlPersonEnrich', 500, 0, 0, 'ERROR', 'Network error: ' + e.message.slice(0, 150), reservationId);
     handleServiceBypassWarning_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlPersonEnrich network error: ' + e.message, false);
     return null;
   }
 
   if (code === 404) {
-    logB2bUsage_(campaignId, clientName, 'People Data Labs', 'PdlPersonEnrich', 404, 0, 0, 'MISS', 'No PDL match (0 credits)');
+    logB2bUsage_(campaignId, clientName, 'People Data Labs', 'PdlPersonEnrich', 404, 0, 0, 'MISS', 'No PDL match (0 credits)', reservationId);
     return null;
   }
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
   if (code < 200 || code >= 300 || parsed.error) {
-    handleB2bHttpFailure_('People Data Labs', 'PdlPersonEnrich', code, text, parsed.error ? JSON.stringify(parsed.error) : '', params.name || companyDomain, campaignId, clientName, runtimeState);
+    handleB2bHttpFailure_('People Data Labs', 'PdlPersonEnrich', code, text, parsed.error ? JSON.stringify(parsed.error) : '', params.name || companyDomain, campaignId, clientName, runtimeState, reservationId);
     return null;
   }
 
@@ -1989,7 +2057,7 @@ function callPdlPersonEnrich_(apiKey, params, companyDomain, companyName, campai
   if (data.work_email === true || (typeof data.work_email === 'string' && data.work_email.indexOf('***') >= 0)) {
     handleServiceBypassWarning_(runtimeState, 'People Data Labs', clientName, campaignId, 'PDL Free tier obfuscates emails — Pro key required.', false);
   }
-  logB2bUsage_(campaignId, clientName, 'People Data Labs', 'PdlPersonEnrich', code, 1, candidateWorkEmail ? 1 : 0, 'SUCCESS', 'Person: ' + (data.full_name || params.name || '') + ' | Email: ' + (candidateWorkEmail || 'none'));
+  logB2bUsage_(campaignId, clientName, 'People Data Labs', 'PdlPersonEnrich', code, 1, candidateWorkEmail ? 1 : 0, 'SUCCESS', 'Person: ' + (data.full_name || params.name || '') + ' | Email: ' + (candidateWorkEmail || 'none'), reservationId);
   if (!candidateWorkEmail) return null;
 
   const liUrl = data.linkedin_url ? sanitizeHttpUrl_('https://' + String(data.linkedin_url).replace(/^https?:\/\//i, '')) : '';
@@ -2005,7 +2073,14 @@ function callPdlPersonEnrich_(apiKey, params, companyDomain, companyName, campai
 
 function callCustomB2bEnrich_(apiKey, endpointUrl, params, companyDomain, companyName, campaignId, clientName, runtimeState) {
   if (!apiKey || !endpointUrl || (runtimeState && runtimeState.b2bExhausted['Custom B2B'])) return null;
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
+
+  const reserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_('Custom B2B', 1, 0, 'Custom B2B')) || 0.025)
+    : 0.025;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: reserveUsd });
+  }
 
   let res, code, text;
   try {
@@ -2016,6 +2091,7 @@ function callCustomB2bEnrich_(apiKey, endpointUrl, params, companyDomain, compan
     });
     code = res.getResponseCode(); text = res.getContentText() || '';
   } catch (e) {
+    logB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bEnrich', 500, 0, 0, 'ERROR', 'Network error: ' + e.message.slice(0, 150), reservationId);
     handleServiceBypassWarning_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bEnrich network error: ' + e.message, false);
     return null;
   }
@@ -2023,12 +2099,12 @@ function callCustomB2bEnrich_(apiKey, endpointUrl, params, companyDomain, compan
   let parsed = {};
   try { parsed = JSON.parse(text || '{}'); } catch (e) {}
   if (code < 200 || code >= 300 || parsed.error) {
-    handleB2bHttpFailure_('Custom B2B', 'CustomB2bEnrich', code, text, parsed.error, params.name || companyDomain, campaignId, clientName, runtimeState);
+    handleB2bHttpFailure_('Custom B2B', 'CustomB2bEnrich', code, text, parsed.error, params.name || companyDomain, campaignId, clientName, runtimeState, reservationId);
     return null;
   }
 
   const email = parsed.email ? String(parsed.email).trim().toLowerCase() : '';
-  logB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bEnrich', code, email ? 1 : 0, email ? 1 : 0, 'SUCCESS', 'Email: ' + (email || 'none'));
+  logB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bEnrich', code, email ? 1 : 0, email ? 1 : 0, 'SUCCESS', 'Email: ' + (email || 'none'), reservationId);
   if (!email) return null;
 
   const rawSt = String(parsed.verificationStatus || parsed.status || '').trim().toLowerCase();
@@ -3004,41 +3080,49 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
     return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Verifier key not set; held as unverified.' };
   }
 
-  if (typeof checkApiBudgetGuardrails_ === 'function') checkApiBudgetGuardrails_(campaignId, clientName);
+  const p = provider.toLowerCase();
+  let url = '', reqOpts = { method: 'get', muteHttpExceptions: true }, svcLabel = provider;
+  if (p.indexOf('zerobounce') >= 0) {
+    svcLabel = 'ZeroBounce';
+    url = 'https://api.zerobounce.net/v2/validate?api_key=' + encodeURIComponent(apiKey) + '&email=' + encodeURIComponent(email) + '&ip_address=';
+  } else if (p.indexOf('millionverifier') >= 0) {
+    svcLabel = 'MillionVerifier';
+    url = 'https://api.millionverifier.com/api/v3/?api=' + encodeURIComponent(apiKey) + '&email=' + encodeURIComponent(email);
+  } else if (p.indexOf('neverbounce') >= 0) {
+    svcLabel = 'NeverBounce';
+    url = 'https://api.neverbounce.com/v4/single/check?key=' + encodeURIComponent(apiKey) + '&email=' + encodeURIComponent(email);
+  } else if (p.indexOf('custom') >= 0) {
+    svcLabel = 'Custom HTTPS';
+    const customEp = String(settings['Email Verification Endpoint'] || '').trim();
+    if (!customEp || !/^https:\/\//i.test(customEp)) {
+      handleServiceBypassWarning_(runtimeState, svcLabel, clientName, campaignId, 'Custom HTTPS endpoint missing or invalid — held as unverified.', false);
+      if (runtimeState) runtimeState.verifierExhausted = true;
+      return { configured: false, status: 'unverified', subStatus: '', provider: 'Custom HTTPS', notes: 'Custom HTTPS endpoint missing; queued unverified.' };
+    }
+    url = customEp + (customEp.indexOf('?') >= 0 ? '&' : '?') + 'email=' + encodeURIComponent(email);
+    reqOpts = { method: 'get', headers: { Authorization: 'Bearer ' + apiKey }, muteHttpExceptions: true };
+  } else {
+    handleServiceBypassWarning_(runtimeState, provider, clientName, campaignId, 'Verifier not mapped — held as unverified.', false);
+    return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Verifier not mapped; queued unverified.' };
+  }
+
+  const verifReserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_(svcLabel, 1, 0, svcLabel)) || 0.01)
+    : 0.01;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: verifReserveUsd });
+  }
 
   function logVerif(svcName, code, statusStr, detailsText) {
     if (typeof logApiUsage_ === 'function') {
-      logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: svcName, operation: 'EmailVerification', httpStatus: code, inputUnits: statusStr === 'SUCCESS' ? 1 : 0, outputUnits: 0, status: statusStr, details: detailsText, modelName: svcName });
+      logApiUsage_({ campaignId: campaignId, clientName: clientName, serviceName: svcName, operation: 'EmailVerification', httpStatus: code, inputUnits: statusStr === 'SUCCESS' ? 1 : 0, outputUnits: 0, status: statusStr, details: detailsText, modelName: svcName, reservationId: reservationId });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(campaignId, clientName, reservationId);
     }
   }
 
-  const p = provider.toLowerCase();
   try {
-    let url = '', reqOpts = { method: 'get', muteHttpExceptions: true }, svcLabel = provider;
-    if (p.indexOf('zerobounce') >= 0) {
-      svcLabel = 'ZeroBounce';
-      url = 'https://api.zerobounce.net/v2/validate?api_key=' + encodeURIComponent(apiKey) + '&email=' + encodeURIComponent(email) + '&ip_address=';
-    } else if (p.indexOf('millionverifier') >= 0) {
-      svcLabel = 'MillionVerifier';
-      url = 'https://api.millionverifier.com/api/v3/?api=' + encodeURIComponent(apiKey) + '&email=' + encodeURIComponent(email);
-    } else if (p.indexOf('neverbounce') >= 0) {
-      svcLabel = 'NeverBounce';
-      url = 'https://api.neverbounce.com/v4/single/check?key=' + encodeURIComponent(apiKey) + '&email=' + encodeURIComponent(email);
-    } else if (p.indexOf('custom') >= 0) {
-      svcLabel = 'Custom HTTPS';
-      const customEp = String(settings['Email Verification Endpoint'] || '').trim();
-      if (!customEp || !/^https:\/\//i.test(customEp)) {
-        handleServiceBypassWarning_(runtimeState, svcLabel, clientName, campaignId, 'Custom HTTPS endpoint missing or invalid — held as unverified.', false);
-        if (runtimeState) runtimeState.verifierExhausted = true;
-        return { configured: false, status: 'unverified', subStatus: '', provider: 'Custom HTTPS', notes: 'Custom HTTPS endpoint missing; queued unverified.' };
-      }
-      url = customEp + (customEp.indexOf('?') >= 0 ? '&' : '?') + 'email=' + encodeURIComponent(email);
-      reqOpts = { method: 'get', headers: { Authorization: 'Bearer ' + apiKey }, muteHttpExceptions: true };
-    } else {
-      handleServiceBypassWarning_(runtimeState, provider, clientName, campaignId, 'Verifier not mapped — held as unverified.', false);
-      return { configured: false, status: 'unverified', subStatus: '', provider: provider, notes: 'Verifier not mapped; queued unverified.' };
-    }
-
     const response = UrlFetchApp.fetch(url, reqOpts);
     const code = response.getResponseCode();
     const text = response.getContentText() || '';
@@ -3083,9 +3167,9 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
     };
   } catch (err) {
     if (String(err && err.message ? err.message : err).indexOf('RUNAWAY LOOP ABORTED') >= 0) throw err;
-    logVerif(provider, 500, 'ERROR', err.toString().slice(0, 180));
-    handleServiceBypassWarning_(runtimeState, provider, clientName, campaignId, 'Verification request error: ' + err.message, false);
-    return { configured: true, status: 'unverified', subStatus: '', provider: provider, notes: 'Verification request error: ' + err.message };
+    logVerif(svcLabel, 500, 'ERROR', err.toString().slice(0, 180));
+    handleServiceBypassWarning_(runtimeState, svcLabel, clientName, campaignId, 'Verification request error: ' + err.message, false);
+    return { configured: true, status: 'unverified', subStatus: '', provider: svcLabel, notes: 'Verification request error: ' + err.message };
   }
 }
 

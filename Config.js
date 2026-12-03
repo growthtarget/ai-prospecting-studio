@@ -83,6 +83,7 @@ const APP_CONFIG = Object.freeze({
   // API Financial & Guardrail Defaults (Configurable per Client in Agent Settings / Script Properties)
   guardrails: Object.freeze({
     defaultDailySpendCapUsd: 10.00,        // Max daily spend limit in USD before hard exit
+    defaultApiReservationUsd: 0.30,        // Default pre-flight hold when caller omits reserveUsd / sizing
     defaultMinVerifierCredits: 500,        // Minimum email verification credits before email alert
     defaultMinSearchCredits: 100,          // Minimum Search API credits before low-credit warning
     defaultMinB2bCredits: 50,              // Minimum B2B DB credits before low-credit warning

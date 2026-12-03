@@ -13,11 +13,13 @@
  *    500 KB quota failure alerts), drains & deduplicates under lock, and deletes
  *    temporary keys immediately after flush.
  * 3. Atomic Pre-Flight Budget Reservation: Checks effective spend (logged +
- *    queued + non-expired active reservations), writes an in-flight hold before
- *    making a paid request, replaces it with actual cost on logApiUsage_(),
- *    and expires stale reservations after 3 minutes on crashed runs.
- * 4. Fast Bottom-Up Tail Scan: Scans API_Usage_Log from newest rows upward in
- *    250-row chunks and stops at older historical dates.
+ *    queued + non-expired active reservations), enforces full required reserve
+ *    against remaining daily budget (never clamping down via Math.min), writes
+ *    an in-flight hold before making a paid request, replaces it with actual
+ *    cost on logApiUsage_(), and expires stale reservations after 3 minutes.
+ * 4. Order-Independent Today Spend Scan: Reads lightweight Column A timestamps
+ *    to locate all today rows regardless of how API_Usage_Log is sorted, then
+ *    batch-reads only matching row spans.
  * 5. Runs $0.00 read-only Connection & Budget Audits for ControlPanel.html without
  *    spending AI/search/B2B/verifier credits, sending emails, or exposing raw secrets.
  * ============================================================================
@@ -25,7 +27,7 @@
 
 const API_LOG_QUEUE_PREFIX_ = 'API_LOG_Q_';
 const API_BUDGET_RES_PREFIX_ = 'API_BUDGET_RES_';
-const API_DEFAULT_RESERVATION_USD_ = 0.02;
+const API_DEFAULT_RESERVATION_USD_ = 0.30;
 const API_RESERVATION_TTL_MS_ = 3 * 60 * 1000; // 3-minute stale reservation expiration
 const API_TAIL_SCAN_CHUNK_ROWS_ = 250;
 const ACTIVE_API_EXEC_RESERVATIONS_ = {};
@@ -249,6 +251,30 @@ function extractLogIdFromDetails_(detailsStr) {
 }
 
 /**
+ * Groups sorted 1-based sheet row indices into contiguous spans, merging tiny gaps
+ * to minimize Sheets API getRange() round-trips.
+ */
+function groupRowIndicesIntoSpans_(sortedRows, maxGapToMerge) {
+  const spans = [];
+  if (!sortedRows || sortedRows.length === 0) return spans;
+  const gapLimit = Math.max(0, Number(maxGapToMerge) || 0);
+  let start = sortedRows[0];
+  let end = sortedRows[0];
+  for (let i = 1; i < sortedRows.length; i++) {
+    const r = sortedRows[i];
+    if (r <= end + 1 + gapLimit) {
+      if (r > end) end = r;
+    } else {
+      spans.push({ startRow: start, numRows: end - start + 1 });
+      start = r;
+      end = r;
+    }
+  }
+  spans.push({ startRow: start, numRows: end - start + 1 });
+  return spans;
+}
+
+/**
  * Ensures "API_Usage_Log" sheet exists with its 10 canonical headers.
  */
 function ensureApiUsageLogSheet_(ss) {
@@ -411,8 +437,48 @@ function releaseClientReservationsByIds_(clientKey, resIdsToRemove, todayIso) {
 }
 
 /**
+ * Explicitly releases an in-flight reservation when a guarded call fails before making an external request.
+ */
+function releaseApiBudgetReservation_(campaignId, explicitClientName, reservationId) {
+  const resId = String(reservationId || '').trim();
+  if (!resId) return;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  let clientName = '';
+  try {
+    clientName = resolveTrackerClientName_(ss, campaignId, explicitClientName, {
+      throwOnUnresolved: false,
+      throwOnMismatch: false,
+      allowExplicitClientWhenUnregistered: true
+    });
+  } catch (e) {}
+  const clientKey = normalizeTrackerClientKey_(clientName);
+  if (!clientKey) return;
+
+  if (ACTIVE_API_EXEC_RESERVATIONS_[clientKey] === resId) {
+    delete ACTIVE_API_EXEC_RESERVATIONS_[clientKey];
+  }
+
+  const tz = (ss && ss.getSpreadsheetTimeZone) ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+  const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+
+  const lock = LockService.getScriptLock();
+  const alreadyHeld = lock.hasLock();
+  if (alreadyHeld || lock.tryLock(5000)) {
+    try {
+      releaseClientReservationsByIds_(clientKey, [resId], todayIso);
+    } finally {
+      if (!alreadyHeld) {
+        try { lock.releaseLock(); } catch (eUnlock) {}
+      }
+    }
+  }
+}
+
+/**
  * Drains pending API_LOG_Q_* queue items into API_Usage_Log under ScriptLock,
- * deduplicating by [LogID: ...] and deleting temporary queue keys only after flush.
+ * deduplicating by [LogID: ...] in a row-order-independent manner and deleting
+ * temporary queue keys only after flush.
  */
 function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
   const items = loadPendingApiLogQueueItems_(allProps);
@@ -433,12 +499,52 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
   const existingLogIds = {};
   const lastRow = sheet.getLastRow();
   if (lastRow > 1) {
-    const scanCount = Math.min(lastRow - 1, 300);
-    const startRow = lastRow - scanCount + 1;
-    const colJ = sheet.getRange(startRow, 10, scanCount, 1).getValues();
-    for (let i = 0; i < colJ.length; i++) {
-      const lid = extractLogIdFromDetails_(colJ[i][0]);
-      if (lid) existingLogIds[lid] = true;
+    if (lastRow - 1 <= 1000) {
+      const colJ = sheet.getRange(2, 10, lastRow - 1, 1).getValues();
+      for (let i = 0; i < colJ.length; i++) {
+        const lid = extractLogIdFromDetails_(colJ[i][0]);
+        if (lid) existingLogIds[lid] = true;
+      }
+    } else {
+      let minQueuedMs = Infinity;
+      let maxQueuedMs = -Infinity;
+      items.forEach(function(item) {
+        const t = Number(item.timestampMs) || Date.now();
+        if (t < minQueuedMs) minQueuedMs = t;
+        if (t > maxQueuedMs) maxQueuedMs = t;
+      });
+      const padMs = 48 * 60 * 60 * 1000;
+      const minW = minQueuedMs - padMs;
+      const maxW = maxQueuedMs + padMs;
+      const candidateRows = [];
+      const tailStart = Math.max(2, lastRow - 300 + 1);
+      const colAChunkSize = 10000;
+      for (let start = 2; start <= lastRow; start += colAChunkSize) {
+        const count = Math.min(colAChunkSize, lastRow - start + 1);
+        const tsCol = sheet.getRange(start, 1, count, 1).getValues();
+        for (let i = 0; i < tsCol.length; i++) {
+          const rowNum = start + i;
+          if (rowNum >= tailStart) {
+            candidateRows.push(rowNum);
+            continue;
+          }
+          const rawDate = tsCol[i][0];
+          if (!rawDate) continue;
+          const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate);
+          const rowMs = rowDate.getTime();
+          if (!isNaN(rowMs) && rowMs >= minW && rowMs <= maxW) {
+            candidateRows.push(rowNum);
+          }
+        }
+      }
+      const idSpans = groupRowIndicesIntoSpans_(candidateRows, 25);
+      for (let s = 0; s < idSpans.length; s++) {
+        const colJ = sheet.getRange(idSpans[s].startRow, 10, idSpans[s].numRows, 1).getValues();
+        for (let i = 0; i < colJ.length; i++) {
+          const lid = extractLogIdFromDetails_(colJ[i][0]);
+          if (lid) existingLogIds[lid] = true;
+        }
+      }
     }
   }
 
@@ -496,8 +602,9 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
 }
 
 /**
- * Tail-scans API_Usage_Log from bottom up in 250-row chunks and stops once it hits
- * a contiguous streak of historical rows older than 2 days ago.
+ * Order-independent today spend scan on API_Usage_Log:
+ * Reads lightweight Column A (Timestamp) across all rows to find every row matching
+ * todayIso regardless of sheet sorting, then batch-reads only those matching row spans.
  */
 function tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey) {
   let todaySpend = 0;
@@ -508,19 +615,44 @@ function tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey) {
     return { todaySpend: 0, callsToday: 0, seenTodayLogIds: seenTodayLogIds };
   }
 
-  const nowMs = Date.now();
-  const twoDaysAgoIso = Utilities.formatDate(new Date(nowMs - (2 * 24 * 60 * 60 * 1000)), tz, 'yyyy-MM-dd');
+  const lastRow = logSheet.getLastRow();
+  const approxMiddayMs = Date.parse(todayIso + 'T12:00:00Z');
+  const hasValidWindow = !isNaN(approxMiddayMs);
+  const windowPadMs = 48 * 60 * 60 * 1000;
+  const minWindowMs = hasValidWindow ? (approxMiddayMs - windowPadMs) : -Infinity;
+  const maxWindowMs = hasValidWindow ? (approxMiddayMs + windowPadMs) : Infinity;
+
+  const matchingRows = [];
+  const colAChunkSize = 10000;
+  for (let start = 2; start <= lastRow; start += colAChunkSize) {
+    const count = Math.min(colAChunkSize, lastRow - start + 1);
+    const tsCol = logSheet.getRange(start, 1, count, 1).getValues();
+    for (let i = 0; i < tsCol.length; i++) {
+      const rawDate = tsCol[i][0];
+      if (!rawDate) continue;
+      const rowDate = (rawDate instanceof Date) ? rawDate : new Date(rawDate);
+      const rowMs = rowDate.getTime();
+      if (isNaN(rowMs)) continue;
+      if (rowMs < minWindowMs || rowMs > maxWindowMs) continue;
+      const rowIso = Utilities.formatDate(rowDate, tz, 'yyyy-MM-dd');
+      if (rowIso === todayIso) {
+        matchingRows.push(start + i);
+      }
+    }
+  }
+
+  if (matchingRows.length === 0) {
+    return { todaySpend: 0, callsToday: 0, seenTodayLogIds: seenTodayLogIds };
+  }
+
+  const spans = groupRowIndicesIntoSpans_(matchingRows, 25);
   let campaignMap = null;
-  let endRow = logSheet.getLastRow();
-  let olderStreak = 0;
-  let stopScan = false;
 
-  while (endRow >= 2 && !stopScan) {
-    const startRow = Math.max(2, endRow - API_TAIL_SCAN_CHUNK_ROWS_ + 1);
-    const numRows = endRow - startRow + 1;
-    const chunk = logSheet.getRange(startRow, 1, numRows, 10).getValues();
+  for (let s = 0; s < spans.length; s++) {
+    const span = spans[s];
+    const chunk = logSheet.getRange(span.startRow, 1, span.numRows, 10).getValues();
 
-    for (let r = chunk.length - 1; r >= 0; r--) {
+    for (let r = 0; r < chunk.length; r++) {
       const rawDate = chunk[r][0];
       if (!rawDate) continue;
 
@@ -528,46 +660,33 @@ function tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey) {
       if (isNaN(rowDate.getTime())) continue;
 
       const rowIso = Utilities.formatDate(rowDate, tz, 'yyyy-MM-dd');
+      if (rowIso !== todayIso) continue;
+
       const rowDetails = String(chunk[r][9] || '');
+      const lid = extractLogIdFromDetails_(rowDetails);
+      if (lid) seenTodayLogIds[lid] = true;
 
-      if (rowIso === todayIso) {
-        olderStreak = 0;
+      const rowCampId = String(chunk[r][1] || '').trim().toLowerCase();
+      let rowClientKey = '';
 
-        const lid = extractLogIdFromDetails_(rowDetails);
-        if (lid) seenTodayLogIds[lid] = true;
-
-        const rowCampId = String(chunk[r][1] || '').trim().toLowerCase();
-        let rowClientKey = '';
-
-        const tagMatch = rowDetails.match(/\[Client:\s*([^\]]+)\]/i);
-        if (tagMatch && tagMatch[1]) {
-          rowClientKey = normalizeTrackerClientKey_(tagMatch[1]);
-        } else if (rowCampId) {
-          if (campaignMap === null) {
-            campaignMap = getCachedCampaignToClientKeyMap_(ss);
-          }
-          if (campaignMap[rowCampId]) {
-            rowClientKey = campaignMap[rowCampId];
-          }
+      const tagMatch = rowDetails.match(/\[Client:\s*([^\]]+)\]/i);
+      if (tagMatch && tagMatch[1]) {
+        rowClientKey = normalizeTrackerClientKey_(tagMatch[1]);
+      } else if (rowCampId) {
+        if (campaignMap === null) {
+          campaignMap = getCachedCampaignToClientKeyMap_(ss);
         }
-
-        if (rowClientKey && rowClientKey === targetClientKey) {
-          callsToday++;
-          const cost = parseFloat(chunk[r][7]) || 0;
-          todaySpend += cost;
-        }
-      } else if (rowIso >= twoDaysAgoIso) {
-        olderStreak = 0;
-      } else {
-        olderStreak++;
-        if (olderStreak >= 25) {
-          stopScan = true;
-          break;
+        if (campaignMap[rowCampId]) {
+          rowClientKey = campaignMap[rowCampId];
         }
       }
-    }
 
-    endRow = startRow - 1;
+      if (rowClientKey && rowClientKey === targetClientKey) {
+        callsToday++;
+        const cost = parseFloat(chunk[r][7]) || 0;
+        todaySpend += cost;
+      }
+    }
   }
 
   return {
@@ -657,13 +776,22 @@ function logApiUsage_(data) {
         // Guard against duplicate write if already drained/present
         let alreadyWritten = Boolean(drainInfo.seenLogIds && drainInfo.seenLogIds[usageId]);
         if (!alreadyWritten && sheet && sheet.getLastRow() > 1) {
-          const checkCount = Math.min(sheet.getLastRow() - 1, 100);
-          const checkStart = sheet.getLastRow() - checkCount + 1;
-          const recentColJ = sheet.getRange(checkStart, 10, checkCount, 1).getValues();
-          for (let i = recentColJ.length - 1; i >= 0; i--) {
-            if (extractLogIdFromDetails_(recentColJ[i][0]) === usageId) {
-              alreadyWritten = true;
-              break;
+          if (sheet.getLastRow() - 1 <= 300) {
+            const recentColJ = sheet.getRange(2, 10, sheet.getLastRow() - 1, 1).getValues();
+            for (let i = recentColJ.length - 1; i >= 0; i--) {
+              if (extractLogIdFromDetails_(recentColJ[i][0]) === usageId) {
+                alreadyWritten = true;
+                break;
+              }
+            }
+          } else {
+            const checkStart = sheet.getLastRow() - 300 + 1;
+            const recentColJ = sheet.getRange(checkStart, 10, 300, 1).getValues();
+            for (let i = recentColJ.length - 1; i >= 0; i--) {
+              if (extractLogIdFromDetails_(recentColJ[i][0]) === usageId) {
+                alreadyWritten = true;
+                break;
+              }
             }
           }
         }
@@ -835,7 +963,45 @@ function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
 }
 
 /**
- * Computes today's spend (tail-scanned API_Usage_Log + pending API_LOG_Q_* queue +
+ * Computes a defensible upper-bound reservation USD amount from explicit options,
+ * unit/token estimation parameters, or the safe default reservation ceiling.
+ */
+function estimateApiReserveUsd_(options, defaultReserve) {
+  const opts = options || {};
+  const fallback = (Number(defaultReserve) > 0) ? Number(defaultReserve) : API_DEFAULT_RESERVATION_USD_;
+
+  if (opts.reserveUsd !== undefined && opts.reserveUsd !== null && opts.reserveUsd !== '') {
+    const explicit = Number(opts.reserveUsd);
+    if (isFinite(explicit) && explicit > 0) {
+      return Number(explicit.toFixed(6));
+    }
+  }
+
+  const svc = String(opts.serviceName || '').trim();
+  const mdl = String(opts.modelName || '').trim();
+  if (svc || mdl) {
+    if (opts.estimatedUnits !== undefined && Number(opts.estimatedUnits) > 0) {
+      const unitCost = calculateApiCost_(mdl || svc, Number(opts.estimatedUnits), 0, svc);
+      if (unitCost > 0) return Number(unitCost.toFixed(6));
+    }
+    if (opts.estimatedInputTokens !== undefined || opts.estimatedMaxOutputTokens !== undefined) {
+      const inTok = Math.max(0, Number(opts.estimatedInputTokens) || 0);
+      const outTok = Math.max(0, Number(opts.estimatedMaxOutputTokens) || 0);
+      if (inTok > 0 || outTok > 0) {
+        const llmCost = calculateApiCost_(mdl || svc, inTok, outTok, svc);
+        if (llmCost > 0) {
+          // 25% buffer for grounding/thinking/system token overhead, minimum $0.005
+          return Number(Math.max(0.005, llmCost * 1.25).toFixed(6));
+        }
+      }
+    }
+  }
+
+  return Number(fallback.toFixed(6));
+}
+
+/**
+ * Computes today's spend (order-independent API_Usage_Log scan + pending API_LOG_Q_* queue +
  * active non-expired in-flight reservations), daily cap, and remaining budget
  * strictly scoped to one verified Client / Owner. Fails closed on unresolved ownership.
  */
@@ -910,7 +1076,7 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, op
   let todaySpend = tailStats.todaySpend;
   let callsToday = tailStats.callsToday;
 
-  // Include any un-drained API_LOG_Q_* items for today (deduplicating against sheet tail)
+  // Include any un-drained API_LOG_Q_* items for today (deduplicating against sheet rows)
   const pendingItems = loadPendingApiLogQueueItems_(allProps);
   const supersededResIds = {};
   let pendingQueueCount = 0;
@@ -960,10 +1126,11 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, op
 }
 
 /**
- * Pre-Flight Guardrail with Atomic Budget Reservation:
+ * Pre-Flight Guardrail with Strict Atomic Budget Reservation:
  * Atomically checks effective spend (logged + queued + active reservations),
- * expires stale reservations, reserves an in-flight hold under a short ScriptLock
- * before making the paid request, and returns the reservation ID.
+ * expires stale reservations, rejects whenever requiredReserve exceeds remaining
+ * daily budget (never clamping via Math.min), writes the full in-flight hold under
+ * ScriptLock before making the paid request, and returns the reservation ID.
  */
 function checkApiBudgetGuardrails_(campaignId, explicitClientName, options) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1029,42 +1196,48 @@ function checkApiBudgetGuardrails_(campaignId, explicitClientName, options) {
       return '';
     }
 
-    const explicitReserve = (opts.reserveUsd !== undefined && Number(opts.reserveUsd) > 0)
-      ? Number(opts.reserveUsd)
-      : 0;
     const defaultReserve = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.guardrails && Number(APP_CONFIG.guardrails.defaultApiReservationUsd) > 0)
       ? Number(APP_CONFIG.guardrails.defaultApiReservationUsd)
       : API_DEFAULT_RESERVATION_USD_;
 
-    const availableUsd = Math.max(0, summary.dailyCap - summary.effectiveSpend);
-    if (explicitReserve > 0 && explicitReserve > availableUsd) {
+    const requiredReserve = estimateApiReserveUsd_(opts, defaultReserve);
+    const availableUsd = Math.max(0, Number((summary.dailyCap - summary.effectiveSpend).toFixed(6)));
+    const activeMap = (summary._resState && summary._resState.activeMap) ? Object.assign({}, summary._resState.activeMap) : {};
+
+    if (requiredReserve > availableUsd) {
+      let shouldWrite = Boolean(summary._resState && summary._resState.hadStaleOrSuperseded);
+      if (existingExecResId) {
+        delete ACTIVE_API_EXEC_RESERVATIONS_[targetClientKey];
+        if (activeMap[existingExecResId]) {
+          delete activeMap[existingExecResId];
+          shouldWrite = true;
+        }
+      }
+      if (shouldWrite) {
+        writeClientReservations_(targetClientKey, activeMap);
+      }
       throw new Error(
         '🛑 RUNAWAY LOOP ABORTED: Insufficient remaining daily budget ($' + availableUsd.toFixed(4) +
-        ' left) for "' + summary.clientName + '" (requires $' + explicitReserve.toFixed(4) + ').'
+        ' left) for "' + summary.clientName + '" (requires $' + requiredReserve.toFixed(4) +
+        ' reservation against $' + summary.dailyCap.toFixed(2) + ' cap).'
       );
     }
 
-    const reserveAmount = Number((explicitReserve > 0 ? explicitReserve : Math.min(availableUsd, defaultReserve)).toFixed(6));
-    const activeMap = (summary._resState && summary._resState.activeMap) ? Object.assign({}, summary._resState.activeMap) : {};
     if (existingExecResId && activeMap[existingExecResId]) {
       delete activeMap[existingExecResId];
     }
 
     const nowMs = Date.now();
     const resId = 'RES-' + Utilities.getUuid().slice(0, 10).toUpperCase();
-    if (reserveAmount > 0) {
-      activeMap[resId] = {
-        amountUsd: reserveAmount,
-        campaignId: String(campaignId || '').trim(),
-        createdAt: nowMs,
-        expiresAt: nowMs + API_RESERVATION_TTL_MS_,
-        dateIso: summary._todayIso
-      };
-      ACTIVE_API_EXEC_RESERVATIONS_[targetClientKey] = resId;
-      writeClientReservations_(targetClientKey, activeMap);
-    } else if (summary._resState && summary._resState.hadStaleOrSuperseded) {
-      writeClientReservations_(targetClientKey, activeMap);
-    }
+    activeMap[resId] = {
+      amountUsd: requiredReserve,
+      campaignId: String(campaignId || '').trim(),
+      createdAt: nowMs,
+      expiresAt: nowMs + API_RESERVATION_TTL_MS_,
+      dateIso: summary._todayIso
+    };
+    ACTIVE_API_EXEC_RESERVATIONS_[targetClientKey] = resId;
+    writeClientReservations_(targetClientKey, activeMap);
 
     return resId;
   } finally {

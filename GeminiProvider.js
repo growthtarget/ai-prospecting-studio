@@ -10,7 +10,8 @@
  * free-tier/unpaid fallback safety, cost-aware model cascading
  * (4-hydrogen / 3.8-flash -> 3.6-flash -> 3.5-flash-lite),
  * thinkingConfig management, resilient JSON parsing, fail-closed ownership
- * verification, strict Script Properties key resolution, and ApiTracker logging.
+ * verification, strict Script Properties key resolution, per-call pre-flight
+ * budget reservation, and ApiTracker logging.
  * ============================================================================
  */
 
@@ -39,9 +40,9 @@ function callGemini_(options) {
 
   const scopedOptions = Object.assign({}, options, { clientName: verifiedClientName });
 
-  // 0B. Pre-Flight Budget Hard Cap Check (Scoped per Verified Client / Owner)
+  // 0B. Fast Cap-Already-Reached Check (Scoped per Verified Client / Owner; per-request reserve is enforced inside executeGeminiFetch_)
   if (typeof checkApiBudgetGuardrails_ === 'function') {
-    checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName);
+    checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName, { reserveBudget: false });
   }
 
   // 1. Strict Client-Scoped API Key Resolution (Script Properties only, zero fallback)
@@ -81,10 +82,6 @@ function callGemini_(options) {
 
     if (Date.now() - startTimeMs > MAX_ELAPSED_MS) {
       throw new Error('Gemini request aborted safely before Apps Script timeout. Last error: ' + (lastError ? lastError.message : 'Timeout risk'));
-    }
-
-    if (typeof checkApiBudgetGuardrails_ === 'function') {
-      checkApiBudgetGuardrails_(scopedOptions.campaignId, scopedOptions.clientName);
     }
 
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
@@ -299,7 +296,28 @@ function buildGeminiGenerationConfig_(model, options, enableGroundingTool, allow
 }
 
 /**
- * Performs a single Gemini HTTP request and logs tokens/thinking/errors to ApiTracker.
+ * Estimates a defensible upper-bound USD reserve for a single Gemini HTTP request
+ * based on prompt length, Search Grounding input overhead, maxOutputTokens, and model rates.
+ */
+function estimateGeminiRequestReserveUsd_(model, promptText, generationConfig, enableGroundingTool) {
+  const maxOut = (generationConfig && Number(generationConfig.maxOutputTokens) > 0)
+    ? Number(generationConfig.maxOutputTokens)
+    : 65536;
+  const promptChars = String(promptText || '').length;
+  const estInputTokens = Math.ceil(promptChars / 3.5) + (enableGroundingTool ? 20000 : 500);
+
+  if (typeof calculateApiCost_ === 'function') {
+    const worstCaseUsd = Number(calculateApiCost_(model, estInputTokens, maxOut, 'GEMINI')) || 0;
+    if (worstCaseUsd > 0) {
+      return Number(Math.max(0.02, worstCaseUsd).toFixed(4));
+    }
+  }
+  return 0.30;
+}
+
+/**
+ * Performs a single Gemini HTTP request with per-call atomic budget reservation
+ * and logs tokens/thinking/errors to ApiTracker.
  */
 function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThinkingConfig) {
   let promptText = String(options.prompt || '');
@@ -325,12 +343,30 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
     payload.tools = [{ google_search: {} }];
   }
 
+  const reserveUsd = estimateGeminiRequestReserveUsd_(model, promptText, generationConfig, enableGroundingTool);
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(options.campaignId, options.clientName, {
+      reserveUsd: reserveUsd
+    });
+  }
+
+  let serializedPayload = '';
+  try {
+    serializedPayload = JSON.stringify(payload);
+  } catch (prepErr) {
+    if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
+    }
+    throw prepErr;
+  }
+
   let response, statusCode, rawText;
   try {
     response = UrlFetchApp.fetch(url, {
       method: 'post',
       contentType: 'application/json',
-      payload: JSON.stringify(payload),
+      payload: serializedPayload,
       muteHttpExceptions: true
     });
     statusCode = response.getResponseCode();
@@ -347,8 +383,11 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         outputUnits: 0,
         status: 'ERROR',
         details: netErr.toString().slice(0, 600),
-        modelName: model
+        modelName: model,
+        reservationId: reservationId
       });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
     }
     const netError = new Error('Gemini Network Error (' + model + '): ' + netErr.toString());
     netError.isModelFallbackEligible = true;
@@ -357,10 +396,6 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
 
   if (statusCode < 200 || statusCode >= 300) {
     const lowerErr = String(rawText || '').toLowerCase();
-
-    if (allowThinkingConfig && statusCode === 400 && lowerErr.indexOf('thinking') >= 0) {
-      return executeGeminiFetch_(url, model, options, enableGroundingTool, false);
-    }
 
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({
@@ -373,8 +408,15 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         outputUnits: 0,
         status: 'ERROR',
         details: (enableGroundingTool ? '[Grounded Attempt] ' : '[Standard JSON] ') + rawText.slice(0, 600),
-        modelName: model
+        modelName: model,
+        reservationId: reservationId
       });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
+    }
+
+    if (allowThinkingConfig && statusCode === 400 && lowerErr.indexOf('thinking') >= 0) {
+      return executeGeminiFetch_(url, model, options, enableGroundingTool, false);
     }
 
     const err = new Error('Gemini API Error (' + statusCode + ' on ' + model + '): ' + rawText);
@@ -432,7 +474,30 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
     throw err;
   }
 
-  const body = JSON.parse(rawText || '{}');
+  let body;
+  try {
+    body = JSON.parse(rawText || '{}');
+  } catch (parseErr) {
+    if (typeof logApiUsage_ === 'function') {
+      logApiUsage_({
+        campaignId: options.campaignId,
+        clientName: options.clientName,
+        serviceName: 'GEMINI',
+        operation: options.operation || 'CompanyDiscovery',
+        httpStatus: statusCode,
+        inputUnits: 0,
+        outputUnits: 0,
+        status: 'PARSE_ERROR',
+        details: 'Invalid JSON response from Gemini: ' + String(rawText || '').slice(0, 400),
+        modelName: model,
+        reservationId: reservationId
+      });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
+    }
+    throw new Error('Gemini returned invalid JSON (' + statusCode + ' on ' + model + '): ' + parseErr.message);
+  }
+
   const usage = body.usageMetadata || {};
   const promptTokens = (usage.promptTokenCount || 0) + (usage.toolUsePromptTokenCount || 0);
   const candidateTokens = (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0);
@@ -465,7 +530,8 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
       outputUnits: candidateTokens,
       status: 'SUCCESS',
       details: modeTag + 'Model: ' + model + ' | Input tokens: ' + promptTokens + ', Output tokens: ' + candidateTokens + extraUsage,
-      modelName: model
+      modelName: model,
+      reservationId: reservationId
     });
   }
 
