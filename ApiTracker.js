@@ -6,8 +6,9 @@
  * File: ApiTracker.gs / ApiTracker.js
  *
  * PURPOSE:
- * 1. Logs every external API call (LLMs, Search APIs, B2B DBs, Verifiers)
- *    to "API_Usage_Log" (10 canonical cols) with unique [LogID: ...] tags.
+ * 1. Logs every external API call (LLMs, Search APIs, B2B DBs, Verifiers,
+ *    and Gemini Search Grounding queries) to "API_Usage_Log" (10 canonical cols)
+ *    with unique [LogID: ...] tags.
  * 2. O(1) Daily Spend Ledger in Script Properties:
  *    - Stores global state in API_LEDGER_META ({ dateIso, sheetLastRow }) and
  *      per-client totals in API_LEDGER_C_{clientKey} ({ dateIso, todaySpend,
@@ -1006,10 +1007,11 @@ function tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey) {
 
 /**
  * Centralized logging function for any external API request.
- * Assigns a unique [LogID: ...], reconciles/updates the O(1) daily spend ledger,
- * drains any overflow queue items, flushes inside lock, clears matching in-flight
- * budget reservation, and falls back to an individual API_LOG_Q_{usageId} Script
- * Property if ScriptLock times out.
+ * Assigns a unique [LogID: ...], adds Gemini Search Grounding query fees when
+ * groundingQueries > 0, reconciles/updates the O(1) daily spend ledger, drains
+ * any overflow queue items, flushes inside lock, clears matching in-flight budget
+ * reservation, and falls back to an individual API_LOG_Q_{usageId} Script Property
+ * if ScriptLock times out.
  */
 function logApiUsage_(data) {
   const payload = data || {};
@@ -1036,6 +1038,7 @@ function logApiUsage_(data) {
   const httpStatus = payload.httpStatus || 200;
   const inputUnits = Number(payload.inputUnits) || 0;
   const outputUnits = Number(payload.outputUnits) || 0;
+  const groundingQueries = Math.max(0, Number(payload.groundingQueries) || 0);
   const status = payload.status || 'SUCCESS';
   const modelName = payload.modelName || serviceName;
 
@@ -1051,7 +1054,9 @@ function logApiUsage_(data) {
     details = (details + ' [LogID: ' + usageId + ']').trim();
   }
 
-  const cost = calculateApiCost_(modelName, inputUnits, outputUnits, serviceName);
+  const cost = calculateApiCost_(modelName, inputUnits, outputUnits, serviceName, {
+    groundingQueries: groundingQueries
+  });
   const row = [
     timestamp,
     campaignId,
@@ -1166,13 +1171,17 @@ function logApiUsage_(data) {
 
 /**
  * Calculates estimated dollar cost based on APP_CONFIG pricing (exact + longest-prefix match)
- * with conservative LLM, Search API, B2B DB & Verifier fallback pricing.
+ * with conservative LLM, Search API, B2B DB & Verifier fallback pricing, plus optional
+ * Gemini Search Grounding query billing ({ groundingQueries: N }).
  */
-function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
+function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName, extraOptions) {
   try {
     const pricing = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.guardrails && APP_CONFIG.guardrails.pricing)
       ? APP_CONFIG.guardrails.pricing
       : {};
+
+    const extra = (extraOptions && typeof extraOptions === 'object') ? extraOptions : {};
+    const groundingQueries = Math.max(0, Number(extra.groundingQueries) || 0);
 
     const rateKey = String(modelName || '').trim();
     const rateKeyLow = rateKey.toLowerCase();
@@ -1194,14 +1203,15 @@ function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
       return null;
     }
 
+    let baseCost = null;
+
     // 1. Exact match on modelName
     if (rateKey && pricing[rateKey]) {
-      const exactCost = computeFromSpec(pricing[rateKey]);
-      if (exactCost !== null) return exactCost;
+      baseCost = computeFromSpec(pricing[rateKey]);
     }
 
     // 2. Case-insensitive & longest-prefix match on modelName (e.g. gpt-4o-2024-11-20 -> gpt-4o)
-    if (rateKeyLow) {
+    if (baseCost === null && rateKeyLow) {
       let bestKey = '';
       Object.keys(pricing).forEach(function(k) {
         const kLow = k.toLowerCase();
@@ -1210,78 +1220,79 @@ function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
         }
       });
       if (bestKey) {
-        const prefixCost = computeFromSpec(pricing[bestKey]);
-        if (prefixCost !== null) return prefixCost;
+        baseCost = computeFromSpec(pricing[bestKey]);
       }
     }
 
     // 3. Exact or case-insensitive match on serviceName (Search, B2B DB, Verifier)
-    if (serviceKey && pricing[serviceKey]) {
-      const svcCost = computeFromSpec(pricing[serviceKey]);
-      if (svcCost !== null) return svcCost;
+    if (baseCost === null && serviceKey && pricing[serviceKey]) {
+      baseCost = computeFromSpec(pricing[serviceKey]);
     }
-    const svcMatch = Object.keys(pricing).find(function(k) {
-      return k.toLowerCase() === serviceKeyLow;
-    });
-    if (svcMatch) {
-      const svcCaseCost = computeFromSpec(pricing[svcMatch]);
-      if (svcCaseCost !== null) return svcCaseCost;
-    }
-
-    // Search API fallbacks
-    if (serviceKeyLow.indexOf('searchapi') >= 0 || rateKeyLow.indexOf('searchapi') >= 0) {
-      const c = (pricing['SearchAPI.io'] && pricing['SearchAPI.io'].costPerUnit !== undefined) ? Number(pricing['SearchAPI.io'].costPerUnit) : 0.004;
-      return Number((inUnits * c).toFixed(4));
-    }
-    if (serviceKeyLow.indexOf('serpapi') >= 0 || rateKeyLow.indexOf('serpapi') >= 0) {
-      const c = (pricing['SerpApi'] && pricing['SerpApi'].costPerUnit !== undefined) ? Number(pricing['SerpApi'].costPerUnit) : 0.015;
-      return Number((inUnits * c).toFixed(4));
-    }
-    if (serviceKeyLow.indexOf('serper') >= 0 || rateKeyLow.indexOf('serper') >= 0) {
-      const c = (pricing['Serper'] && pricing['Serper'].costPerUnit !== undefined) ? Number(pricing['Serper'].costPerUnit) : 0.001;
-      return Number((inUnits * c).toFixed(4));
-    }
-    if (serviceKeyLow.indexOf('custom search') >= 0 || rateKeyLow.indexOf('custom search') >= 0) {
-      const c = (pricing['Custom Search'] && pricing['Custom Search'].costPerUnit !== undefined) ? Number(pricing['Custom Search'].costPerUnit) : 0.002;
-      return Number((inUnits * c).toFixed(4));
+    if (baseCost === null && serviceKeyLow) {
+      const svcMatch = Object.keys(pricing).find(function(k) {
+        return k.toLowerCase() === serviceKeyLow;
+      });
+      if (svcMatch) {
+        baseCost = computeFromSpec(pricing[svcMatch]);
+      }
     }
 
-    // B2B Database fallbacks
-    if (serviceKeyLow.indexOf('apollo search') >= 0 || rateKeyLow.indexOf('api_search') >= 0) {
-      return 0;
-    }
-    if (serviceKeyLow.indexOf('apollo') >= 0 || rateKeyLow.indexOf('apollo') >= 0) {
-      const c = (pricing['Apollo.io'] && pricing['Apollo.io'].costPerUnit !== undefined) ? Number(pricing['Apollo.io'].costPerUnit) : 0.020;
-      return Number((inUnits * c).toFixed(4));
-    }
-    if (serviceKeyLow.indexOf('hunter verifier') >= 0 || rateKeyLow.indexOf('hunter verifier') >= 0) {
-      const c = (pricing['Hunter Verifier'] && pricing['Hunter Verifier'].costPerUnit !== undefined) ? Number(pricing['Hunter Verifier'].costPerUnit) : 0.011;
-      return Number((inUnits * c).toFixed(4));
-    }
-    if (serviceKeyLow.indexOf('hunter') >= 0 || rateKeyLow.indexOf('hunter') >= 0) {
-      const c = (pricing['Hunter.io'] && pricing['Hunter.io'].costPerUnit !== undefined) ? Number(pricing['Hunter.io'].costPerUnit) : 0.025;
-      return Number((inUnits * c).toFixed(4));
-    }
-    if (serviceKeyLow.indexOf('people data labs') >= 0 || serviceKeyLow === 'pdl' || rateKeyLow.indexOf('pdl') >= 0) {
-      const c = (pricing['People Data Labs'] && pricing['People Data Labs'].costPerUnit !== undefined) ? Number(pricing['People Data Labs'].costPerUnit) : 0.280;
-      return Number((inUnits * c).toFixed(4));
-    }
-    if (serviceKeyLow.indexOf('custom b2b') >= 0 || rateKeyLow.indexOf('custom b2b') >= 0) {
-      const c = (pricing['Custom B2B'] && pricing['Custom B2B'].costPerUnit !== undefined) ? Number(pricing['Custom B2B'].costPerUnit) : 0.025;
-      return Number((inUnits * c).toFixed(4));
+    // Search, B2B Database & Verifier fallbacks
+    if (baseCost === null) {
+      if (serviceKeyLow.indexOf('searchapi') >= 0 || rateKeyLow.indexOf('searchapi') >= 0) {
+        const c = (pricing['SearchAPI.io'] && pricing['SearchAPI.io'].costPerUnit !== undefined) ? Number(pricing['SearchAPI.io'].costPerUnit) : 0.004;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('serpapi') >= 0 || rateKeyLow.indexOf('serpapi') >= 0) {
+        const c = (pricing['SerpApi'] && pricing['SerpApi'].costPerUnit !== undefined) ? Number(pricing['SerpApi'].costPerUnit) : 0.015;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('serper') >= 0 || rateKeyLow.indexOf('serper') >= 0) {
+        const c = (pricing['Serper'] && pricing['Serper'].costPerUnit !== undefined) ? Number(pricing['Serper'].costPerUnit) : 0.001;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('custom search') >= 0 || rateKeyLow.indexOf('custom search') >= 0) {
+        const c = (pricing['Custom Search'] && pricing['Custom Search'].costPerUnit !== undefined) ? Number(pricing['Custom Search'].costPerUnit) : 0.002;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('apollo search') >= 0 || rateKeyLow.indexOf('api_search') >= 0) {
+        baseCost = 0;
+      } else if (serviceKeyLow.indexOf('apollo') >= 0 || rateKeyLow.indexOf('apollo') >= 0) {
+        const c = (pricing['Apollo.io'] && pricing['Apollo.io'].costPerUnit !== undefined) ? Number(pricing['Apollo.io'].costPerUnit) : 0.020;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('hunter verifier') >= 0 || rateKeyLow.indexOf('hunter verifier') >= 0) {
+        const c = (pricing['Hunter Verifier'] && pricing['Hunter Verifier'].costPerUnit !== undefined) ? Number(pricing['Hunter Verifier'].costPerUnit) : 0.011;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('hunter') >= 0 || rateKeyLow.indexOf('hunter') >= 0) {
+        const c = (pricing['Hunter.io'] && pricing['Hunter.io'].costPerUnit !== undefined) ? Number(pricing['Hunter.io'].costPerUnit) : 0.025;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('people data labs') >= 0 || serviceKeyLow === 'pdl' || rateKeyLow.indexOf('pdl') >= 0) {
+        const c = (pricing['People Data Labs'] && pricing['People Data Labs'].costPerUnit !== undefined) ? Number(pricing['People Data Labs'].costPerUnit) : 0.280;
+        baseCost = Number((inUnits * c).toFixed(4));
+      } else if (serviceKeyLow.indexOf('custom b2b') >= 0 || rateKeyLow.indexOf('custom b2b') >= 0) {
+        const c = (pricing['Custom B2B'] && pricing['Custom B2B'].costPerUnit !== undefined) ? Number(pricing['Custom B2B'].costPerUnit) : 0.025;
+        baseCost = Number((inUnits * c).toFixed(4));
+      }
     }
 
     // 4. Conservative fallback for unmapped LLM models when tokens were consumed
-    if (inUnits > 0 || outUnits > 0) {
+    if (baseCost === null && (inUnits > 0 || outUnits > 0)) {
       if (serviceKeyLow.indexOf('openai') >= 0 || rateKeyLow.indexOf('gpt') >= 0 || /^o\d/.test(rateKeyLow)) {
-        return Number((((inUnits / 1000000) * 2.50) + ((outUnits / 1000000) * 10.00)).toFixed(6));
-      }
-      if (serviceKeyLow.indexOf('gemini') >= 0 || rateKeyLow.indexOf('gemini') >= 0) {
-        return Number((((inUnits / 1000000) * 0.75) + ((outUnits / 1000000) * 3.75)).toFixed(6));
+        baseCost = Number((((inUnits / 1000000) * 2.50) + ((outUnits / 1000000) * 10.00)).toFixed(6));
+      } else if (serviceKeyLow.indexOf('gemini') >= 0 || rateKeyLow.indexOf('gemini') >= 0) {
+        baseCost = Number((((inUnits / 1000000) * 0.75) + ((outUnits / 1000000) * 3.75)).toFixed(6));
       }
     }
 
-    return 0;
+    const totalBase = Number(baseCost) || 0;
+    let groundingCost = 0;
+    if (groundingQueries > 0) {
+      const groundingSpec = pricing['Gemini Search Grounding'];
+      const groundingRate = (groundingSpec && groundingSpec.costPerUnit !== undefined)
+        ? Number(groundingSpec.costPerUnit)
+        : 0.014;
+      if (isFinite(groundingRate) && groundingRate > 0) {
+        groundingCost = groundingQueries * groundingRate;
+      }
+    }
+
+    return Number((totalBase + groundingCost).toFixed(6));
   } catch (e) {
     return 0;
   }
@@ -1289,7 +1300,7 @@ function calculateApiCost_(modelName, inputUnits, outputUnits, serviceName) {
 
 /**
  * Computes a defensible upper-bound reservation USD amount from explicit options,
- * unit/token estimation parameters, or the safe default reservation ceiling.
+ * unit/token/grounding estimation parameters, or the safe default reservation ceiling.
  */
 function estimateApiReserveUsd_(options, defaultReserve) {
   const opts = options || {};
@@ -1304,16 +1315,21 @@ function estimateApiReserveUsd_(options, defaultReserve) {
 
   const svc = String(opts.serviceName || '').trim();
   const mdl = String(opts.modelName || '').trim();
+  const groundingQueries = Math.max(0, Number(opts.groundingQueries) || 0);
   if (svc || mdl) {
     if (opts.estimatedUnits !== undefined && Number(opts.estimatedUnits) > 0) {
-      const unitCost = calculateApiCost_(mdl || svc, Number(opts.estimatedUnits), 0, svc);
+      const unitCost = calculateApiCost_(mdl || svc, Number(opts.estimatedUnits), 0, svc, {
+        groundingQueries: groundingQueries
+      });
       if (unitCost > 0) return Number(unitCost.toFixed(6));
     }
-    if (opts.estimatedInputTokens !== undefined || opts.estimatedMaxOutputTokens !== undefined) {
+    if (opts.estimatedInputTokens !== undefined || opts.estimatedMaxOutputTokens !== undefined || groundingQueries > 0) {
       const inTok = Math.max(0, Number(opts.estimatedInputTokens) || 0);
       const outTok = Math.max(0, Number(opts.estimatedMaxOutputTokens) || 0);
-      if (inTok > 0 || outTok > 0) {
-        const llmCost = calculateApiCost_(mdl || svc, inTok, outTok, svc);
+      if (inTok > 0 || outTok > 0 || groundingQueries > 0) {
+        const llmCost = calculateApiCost_(mdl || svc, inTok, outTok, svc, {
+          groundingQueries: groundingQueries
+        });
         if (llmCost > 0) {
           // 25% buffer for grounding/thinking/system token overhead, minimum $0.005
           return Number(Math.max(0.005, llmCost * 1.25).toFixed(6));

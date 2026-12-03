@@ -11,7 +11,7 @@
  * (4-hydrogen / 3.8-flash -> 3.6-flash -> 3.5-flash-lite),
  * thinkingConfig management, resilient JSON parsing, fail-closed ownership
  * verification, strict Script Properties key resolution, per-call pre-flight
- * budget reservation, and ApiTracker logging.
+ * budget reservation (including grounding query buffer), and ApiTracker logging.
  * ============================================================================
  */
 
@@ -296,28 +296,32 @@ function buildGeminiGenerationConfig_(model, options, enableGroundingTool, allow
 }
 
 /**
- * Estimates a defensible upper-bound USD reserve for a single Gemini HTTP request
- * based on prompt length, Search Grounding input overhead, maxOutputTokens, and model rates.
+ * Estimates a conservative upper-bound USD reserve for a single Gemini HTTP request
+ * based on prompt length (~2 chars/token), Search Grounding input + query fee buffer,
+ * maxOutputTokens, and model rates.
  */
 function estimateGeminiRequestReserveUsd_(model, promptText, generationConfig, enableGroundingTool) {
   const maxOut = (generationConfig && Number(generationConfig.maxOutputTokens) > 0)
     ? Number(generationConfig.maxOutputTokens)
     : 65536;
   const promptChars = String(promptText || '').length;
-  const estInputTokens = Math.ceil(promptChars / 3.5) + (enableGroundingTool ? 20000 : 500);
+  const estInputTokens = Math.ceil(promptChars / 2) + (enableGroundingTool ? 20000 : 500);
+  const estGroundingQueries = enableGroundingTool ? 5 : 0;
 
   if (typeof calculateApiCost_ === 'function') {
-    const worstCaseUsd = Number(calculateApiCost_(model, estInputTokens, maxOut, 'GEMINI')) || 0;
+    const worstCaseUsd = Number(calculateApiCost_(model, estInputTokens, maxOut, 'GEMINI', {
+      groundingQueries: estGroundingQueries
+    })) || 0;
     if (worstCaseUsd > 0) {
       return Number(Math.max(0.02, worstCaseUsd).toFixed(4));
     }
   }
-  return 0.30;
+  return enableGroundingTool ? 0.37 : 0.30;
 }
 
 /**
  * Performs a single Gemini HTTP request with per-call atomic budget reservation
- * and logs tokens/thinking/errors to ApiTracker.
+ * and logs tokens/thinking/grounding query fees/errors to ApiTracker.
  */
 function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThinkingConfig) {
   let promptText = String(options.prompt || '');
@@ -528,6 +532,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
       httpStatus: statusCode,
       inputUnits: promptTokens,
       outputUnits: candidateTokens,
+      groundingQueries: searchQueriesCount,
       status: 'SUCCESS',
       details: modeTag + 'Model: ' + model + ' | Input tokens: ' + promptTokens + ', Output tokens: ' + candidateTokens + extraUsage,
       modelName: model,
