@@ -14,20 +14,26 @@
  *    local keys, UserProperties, sheet cells, or personal Gmail).
  * 3. Active Campaign Scope Guard: Requires a valid Active Campaign and processes
  *    ONLY that campaign so approved leads from other clients are never dispatched.
- * 4. Concurrency Lock, In-Flight Row Reservation, Ambiguous-Error Auto-Retry Block
- *    & Post-Dispatch Write Safety: Prevents overlapping double-sends, blocks blind
- *    retries after ambiguous network/timeout errors, prevents post-send sheet errors
- *    from marking sent rows "Draft Failed", and keeps Daily Send Limits accurate.
- * 5. Runtime Suppression, Duplicate-Send & Daily Send-Limit Guardrails + Pacing.
- * 6. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
+ * 4. Outreach Batch Lease + Short ScriptLock Checkpoints:
+ *    Prevents overlapping outreach runs via OUTREACH_BATCH_LEASE without holding
+ *    ScriptLock across pacing sleeps or external provider calls, so concurrent
+ *    enrichment (ApiTracker) and deliverability commits do not stall or fail.
+ * 5. In-Flight Row Reservation, Ambiguous-Error Auto-Retry Block & Post-Dispatch
+ *    Write Safety: Blocks blind retries after ambiguous network/timeout errors,
+ *    prevents post-send sheet errors from marking sent rows "Draft Failed", and
+ *    keeps Daily Send Limits accurate.
+ * 6. Runtime Suppression, Duplicate-Send & Daily Send-Limit Guardrails + Pacing.
+ * 7. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
  *    sender identification and an opt-out instruction when not already present.
- * 7. Deliverability & Execution Audit Capture: Captures Draft / Message IDs in
+ * 8. Deliverability & Execution Audit Capture: Captures Draft / Message IDs in
  *    Prospect Review Queue (AT:AV), records inline "Sent" events to EmailEvents,
  *    and logs batch summaries, daily-limit pauses & failures to "Execution Logs".
- * 8. Headless Safe: Gracefully executes in both UI dialog and silent background/sidebar modes.
+ * 9. Headless Safe: Gracefully executes in both UI dialog and silent background/sidebar modes.
  * ============================================================================
  */
 
+const OUTREACH_BATCH_LEASE_PROP_KEY_ = 'OUTREACH_BATCH_LEASE';
+const OUTREACH_BATCH_LEASE_TTL_MS_ = 90000; // 90s TTL (renewed per row; auto-expires after hard kill)
 const OUTREACH_INFLIGHT_PROP_KEY_ = 'OUTREACH_INFLIGHT_RESERVATION';
 const OUTREACH_PERSISTED_GUARDS_PROP_KEY_ = 'OUTREACH_PERSISTED_DISPATCH_GUARDS';
 const OUTREACH_MAX_BATCH_RUNTIME_MS_ = 270000; // 4.5 min graceful cutoff before 6-min Apps Script limit
@@ -238,6 +244,21 @@ function findSenderHeaderCol_(headers, candidates) {
 }
 
 /**
+ * Checks whether all 3 trailing tracking columns already exist on Prospect Review Queue.
+ */
+function hasAllReviewQueueTrackingColumns_(sheet) {
+  if (!sheet || sheet.getLastRow() < 1 || sheet.getLastColumn() < 1) return false;
+  const existingHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+  return (
+    existingHeaders.indexOf('Dispatch Mode') >= 0 &&
+    existingHeaders.indexOf('Thread / Message ID') >= 0 &&
+    existingHeaders.indexOf('Draft Created At') >= 0
+  );
+}
+
+/**
  * Ensures trailing tracking columns ("Dispatch Mode", "Thread / Message ID", "Draft Created At")
  * exist at the end of "Prospect Review Queue" without shifting existing columns A:AS.
  */
@@ -342,6 +363,51 @@ function isBlockedUncertainSendError_(sendErrorText) {
 }
 
 /**
+ * Outreach Batch Lease helpers (must be called under a short ScriptLock).
+ * Serializes overlapping outreach runs without holding ScriptLock across sleeps or HTTP calls.
+ */
+function getOutreachBatchLease_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(OUTREACH_BATCH_LEASE_PROP_KEY_);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return (parsed && parsed.runId) ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function acquireOrRenewOutreachBatchLease_(runId, clientName, campaignId, mode) {
+  const now = Date.now();
+  const current = getOutreachBatchLease_();
+  if (current && current.runId && current.runId !== runId && Number(current.expiresAt) > now) {
+    return { ok: false, holder: current };
+  }
+  const lease = {
+    runId: runId,
+    clientName: String(clientName || ''),
+    campaignId: String(campaignId || ''),
+    mode: String(mode || ''),
+    acquiredAt: (current && current.runId === runId && current.acquiredAt) ? current.acquiredAt : now,
+    expiresAt: now + OUTREACH_BATCH_LEASE_TTL_MS_
+  };
+  PropertiesService.getScriptProperties().setProperty(
+    OUTREACH_BATCH_LEASE_PROP_KEY_,
+    JSON.stringify(lease)
+  );
+  return { ok: true, lease: lease };
+}
+
+function releaseOutreachBatchLease_(runId) {
+  try {
+    const current = getOutreachBatchLease_();
+    if (!current || !current.runId || !runId || current.runId === runId) {
+      PropertiesService.getScriptProperties().deleteProperty(OUTREACH_BATCH_LEASE_PROP_KEY_);
+    }
+  } catch (e) {}
+}
+
+/**
  * Loads durable fallback dispatch guards from Script Properties (tiny bounded cache for rows
  * whose post-dispatch sheet status write failed, crashed mid-flight, or hit an ambiguous error).
  */
@@ -428,15 +494,21 @@ function getOutreachInflightReservation_() {
   }
 }
 
-function clearOutreachInflightReservation_() {
+function clearOutreachInflightReservation_(expectedRunId) {
   try {
+    if (expectedRunId) {
+      const current = getOutreachInflightReservation_();
+      if (current && current.runId && current.runId !== expectedRunId) {
+        return;
+      }
+    }
     PropertiesService.getScriptProperties().deleteProperty(OUTREACH_INFLIGHT_PROP_KEY_);
   } catch (e) {}
 }
 
 /**
- * Runs inside ScriptLock at the start of a batch to recover safely if an earlier run crashed
- * or timed out mid-dispatch while an in-flight reservation was active.
+ * Runs inside short ScriptLock at the start of a leased batch to recover safely if an earlier
+ * run crashed or timed out mid-dispatch while an in-flight reservation was active.
  */
 function recoverStaleOutreachInflightReservation_(ss, sheet, cols) {
   const inflight = getOutreachInflightReservation_();
@@ -859,6 +931,98 @@ function mapSenderQueueColumns_(headers) {
 }
 
 /**
+ * Finds the current 1-based row index of item in Prospect Review Queue (healing if rows shifted mid-batch).
+ */
+function locateQueueRowIndex_(sheet, cols, item) {
+  if (!sheet || !item) return -1;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return -1;
+
+  const targetCamp = String(item.campaignId || '').trim().toLowerCase();
+  const targetEmail = String(item.email || '').trim().toLowerCase();
+  const candidateRow = Number(item.rowIndex) || 0;
+
+  if (candidateRow >= 2 && candidateRow <= lastRow && cols.campIdCol >= 0 && cols.emailCol >= 0) {
+    const rowCamp = String(sheet.getRange(candidateRow, cols.campIdCol + 1).getValue() || '').trim().toLowerCase();
+    const rowEmail = String(sheet.getRange(candidateRow, cols.emailCol + 1).getValue() || '').trim().toLowerCase();
+    if (rowCamp === targetCamp && rowEmail === targetEmail) {
+      return candidateRow;
+    }
+  }
+
+  if (cols.campIdCol >= 0 && cols.emailCol >= 0) {
+    const maxColNeeded = Math.max(cols.campIdCol, cols.emailCol) + 1;
+    const vals = sheet.getRange(2, 1, lastRow - 1, maxColNeeded).getValues();
+    for (let r = 0; r < vals.length; r++) {
+      const rc = String(vals[r][cols.campIdCol] || '').trim().toLowerCase();
+      const re = String(vals[r][cols.emailCol] || '').trim().toLowerCase();
+      if (rc === targetCamp && re === targetEmail) {
+        return r + 2;
+      }
+    }
+  }
+
+  return -1;
+}
+
+/**
+ * Re-validates live row eligibility inside Step B's short ScriptLock right before reserving and sending,
+ * catching concurrent status edits or hard-bounce/opt-out suppressions written by Deliverability Sync.
+ */
+function checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, rowIndex, item) {
+  if (!sheet || rowIndex < 2 || rowIndex > sheet.getLastRow()) {
+    return { eligible: false, reason: 'missing_row' };
+  }
+
+  const row = sheet.getRange(rowIndex, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const emailLow = String(item.email || '').trim().toLowerCase();
+  const humanAppr = cols.humanApprCol >= 0 ? String(row[cols.humanApprCol] || '').trim().toLowerCase() : '';
+  const reviewStatus = cols.reviewStatusCol >= 0 ? String(row[cols.reviewStatusCol] || '').trim().toLowerCase() : '';
+  const sendStatus = cols.sendStatusCol >= 0 ? String(row[cols.sendStatusCol] || '').trim().toLowerCase() : '';
+  const sendError = cols.sendErrorCol >= 0 ? String(row[cols.sendErrorCol] || '').trim() : '';
+  const compStatus = cols.complianceCol >= 0 ? String(row[cols.complianceCol] || '').trim().toLowerCase() : '';
+  const suppCheck = cols.suppressionCol >= 0 ? String(row[cols.suppressionCol] || '').trim().toLowerCase() : '';
+  const verifStatus = cols.verifStatusCol >= 0 ? String(row[cols.verifStatusCol] || '').trim().toLowerCase() : '';
+
+  const isRejected = (humanAppr.startsWith('rejected') || reviewStatus === 'rejected');
+  const isApproved = !isRejected && (
+    humanAppr.startsWith('approved') ||
+    reviewStatus === 'approved' ||
+    reviewStatus === 'approved for outreach'
+  );
+  const isAlreadySent = (
+    sendStatus === 'sent' ||
+    sendStatus === 'draft created' ||
+    sendStatus === 'draft created in gmail' ||
+    sendStatus === 'pushed to sequencer' ||
+    sendStatus === 'suppressed - not sent'
+  );
+
+  if (!isApproved || isAlreadySent || isBlockedUncertainSendError_(sendError)) {
+    return { eligible: false, reason: 'status_changed' };
+  }
+
+  const suppressionRules = loadSenderSuppressionRules_(spreadsheet);
+  const emailDomain = emailLow.indexOf('@') >= 0 ? emailLow.split('@')[1] : '';
+  let blockReason = '';
+  if (compStatus.indexOf('failed') >= 0 || suppCheck.indexOf('blocked') >= 0) {
+    blockReason = 'Blocked: Compliance/Suppression status failed';
+  } else if (verifStatus === 'invalid') {
+    blockReason = 'Blocked: Email verification status is invalid';
+  } else if (suppressionRules.emails[emailLow]) {
+    blockReason = 'Blocked: Email is on active suppression list in Lists & Settings';
+  } else if (emailDomain && suppressionRules.domains[emailDomain]) {
+    blockReason = 'Blocked: Domain is on active suppression list in Lists & Settings';
+  }
+
+  if (blockReason) {
+    return { eligible: false, reason: 'suppressed', blockReason: blockReason };
+  }
+
+  return { eligible: true, sendError: sendError };
+}
+
+/**
  * Scans Prospect Review Queue into an eligible dispatch batch.
  * When mutateBlockedRows === true (strictly inside ScriptLock), updates newly caught
  * suppressed/duplicate rows and self-heals rows whose post-send sheet write previously failed.
@@ -1033,7 +1197,8 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
       subject: subject,
       body: body,
       leadName: cols.leadNameCol >= 0 ? String(row[cols.leadNameCol] || '') : '',
-      companyName: cols.companyCol >= 0 ? String(row[cols.companyCol] || '') : ''
+      companyName: cols.companyCol >= 0 ? String(row[cols.companyCol] || '') : '',
+      initialSendError: sendError
     });
   }
 
@@ -1050,10 +1215,9 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
 
 /**
  * Core outreach processor.
- * Enforces Active Campaign scoping, fail-closed ownership resolution, ScriptLock concurrency
- * protection, pre-dispatch row reservation, ambiguous-error retry blocking, isolated
- * post-dispatch sheet updates, runtime suppression checks, duplicate-send protection,
- * daily send limits, CASL/opt-out footer compliance, pacing, and Execution Logs auditing.
+ * Uses OUTREACH_BATCH_LEASE to prevent overlapping outreach runs while holding
+ * ScriptLock ONLY for short atomic sheet/property checkpoints (Steps A, B, D, E),
+ * never across pacing sleeps or external network/Gmail provider calls.
  *
  * @param {boolean} forceDrafts When true, routes all approved prospects to Drafts Only mode
  */
@@ -1115,15 +1279,26 @@ function processOutreachQueue_(forceDrafts) {
     return;
   }
 
-  ensureReviewQueueTrackingColumns_(sheet);
+  if (!hasAllReviewQueueTrackingColumns_(sheet)) {
+    const hdrLock = LockService.getScriptLock();
+    if (hdrLock.tryLock(5000)) {
+      try {
+        ensureReviewQueueTrackingColumns_(sheet);
+        SpreadsheetApp.flush();
+      } finally {
+        try { hdrLock.releaseLock(); } catch (eHdrUnlock) {}
+      }
+    }
+  }
+
   const lastCol = sheet.getLastColumn();
   const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) {
     return String(h || '').trim();
   });
   const cols = mapSenderQueueColumns_(headers);
 
-  // Interactive UI confirmation happens BEFORE acquiring ScriptLock so human response delay
-  // never holds or times out the lock. Read-only preview only; authoritative re-scan happens inside lock.
+  // Interactive UI confirmation happens BEFORE acquiring any lock or lease so human response
+  // delay never blocks other operations. Read-only preview only; authoritative re-scan happens in Step A.
   if (ui) {
     const preview = buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, false);
     if (preview.queueToProcess.length === 0) {
@@ -1210,591 +1385,887 @@ function processOutreachQueue_(forceDrafts) {
     }
   }
 
-  // Acquire exclusive script lock to prevent overlapping concurrent runs from dispatching duplicates
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) {
-    const busyMsg = 'Another outreach dispatch is currently running. Please wait for it to finish before starting a new run.';
-    logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'OUTREACH_LOCK_BUSY', forceDrafts ? 'Drafts Only' : 'Outreach Dispatch', 'WARN', '[' + verifiedActiveClient + '] ' + busyMsg);
-    if (ui) ui.alert('Outreach Dispatch In Progress', busyMsg, ui.ButtonSet.OK);
-    else Logger.log(busyMsg);
-    return;
-  }
-
+  const batchRunId = 'RUN-' + Utilities.getUuid().slice(0, 12).toUpperCase();
   const runStartMs = Date.now();
+  let leaseHeld = false;
+  let ranBatchLoop = false;
+
   let successCount = 0;
   let failCount = 0;
   let ambiguousFailCount = 0;
   let pausedByLimitCount = 0;
   let stoppedByTimeBudgetCount = 0;
+  let stoppedByLeaseOrLockCount = 0;
   let postWriteWarnCount = 0;
   let otherCampaignReadyCount = 0;
   let blockedSuppressedCount = 0;
   let duplicateBlockedCount = 0;
   let blockedUncertainCount = 0;
   let effectiveMode = forceDrafts ? 'Workspace Gmail (Drafts Only)' : 'Workspace Gmail (Drafts Only)';
+  let isLiveSendRun = false;
   let primaryClient = verifiedActiveClient;
   let completionAlertTitle = '';
   let completionAlertBody = '';
 
   try {
-    // Ensure we read the latest committed state inside the lock and recover any interrupted run
-    SpreadsheetApp.flush();
-    recoverStaleOutreachInflightReservation_(spreadsheet, sheet, cols);
+    // =========================================================================
+    // STEP A (Short ScriptLock): Acquire Batch Lease, Recover & Snapshot Queue
+    // =========================================================================
+    let snapshot = null;
+    let queueToProcess = [];
+    let campaignSettingsCache = {};
+    let clientSendLimits = {};
+    let clientSendsUsedToday = {};
 
-    const snapshot = buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, true);
-    const data = snapshot.data;
-    const queueToProcess = snapshot.queueToProcess;
-    otherCampaignReadyCount = snapshot.otherCampaignReadyCount;
-    blockedSuppressedCount = snapshot.blockedSuppressedCount;
-    duplicateBlockedCount = snapshot.duplicateBlockedCount;
-    blockedUncertainCount = snapshot.blockedUncertainCount;
-
-    if (queueToProcess.length === 0) {
-      if (blockedSuppressedCount > 0 || duplicateBlockedCount > 0 || blockedUncertainCount > 0) {
-        logSenderExecutionEvent_(
-          spreadsheet,
-          activeCampaignId,
-          'OUTREACH_SUPPRESSION_BLOCKED',
-          forceDrafts ? 'Drafts Only' : 'Outreach Dispatch',
-          'WARN',
-          '[' + verifiedActiveClient + '] 0 dispatched — Blocked by Suppression/Invalid: ' + blockedSuppressedCount +
-            ', Blocked Duplicates: ' + duplicateBlockedCount +
-            ', Interrupted/Ambiguous Guard: ' + blockedUncertainCount
-        );
-      }
-
-      let msg = 'No approved prospects are pending outreach for active campaign "' + activeCampaignId + '".\n\n';
-      if (otherCampaignReadyCount > 0) {
-        msg += '• Note: ' + otherCampaignReadyCount + ' approved prospect(s) exist in other campaigns and were safely excluded.\n';
-      }
-      if (blockedSuppressedCount > 0) {
-        msg += '• Blocked by Suppression/Invalid guard: ' + blockedSuppressedCount + '\n';
-      }
-      if (duplicateBlockedCount > 0) {
-        msg += '• Blocked as duplicates already sent in this campaign: ' + duplicateBlockedCount + '\n';
-      }
-      if (blockedUncertainCount > 0) {
-        msg += '• Paused by interrupted/ambiguous-dispatch guard (see "Send Error"): ' + blockedUncertainCount + '\n';
-      }
-      msg += '\nTo approve a prospect:\n' +
-        '1. Set Human Approval Status or Review Status to "Approved"\n' +
-        '2. Ensure Send Status is "Queued" or "Draft Failed"\n' +
-        '3. Ensure Business Email and Email Subject/Body are filled.';
-
-      completionAlertTitle = 'No Prospects Ready';
-      completionAlertBody = msg;
+    const stepALock = LockService.getScriptLock();
+    if (!stepALock.tryLock(10000)) {
+      const busyMsg = 'Spreadsheet lock is currently busy. Please wait a moment and try again.';
+      logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'OUTREACH_LOCK_BUSY', forceDrafts ? 'Drafts Only' : 'Outreach Dispatch', 'WARN', '[' + verifiedActiveClient + '] ' + busyMsg);
+      if (ui) ui.alert('Outreach Dispatch Busy', busyMsg, ui.ButtonSet.OK);
+      else Logger.log(busyMsg);
       return;
     }
-
-    const campaignSettingsCache = {};
-    const uniqueCampaigns = Array.from(new Set(queueToProcess.map(function(item) {
-      return item.campaignId;
-    })));
 
     try {
+      const leaseAcquire = acquireOrRenewOutreachBatchLease_(
+        batchRunId,
+        verifiedActiveClient,
+        activeCampaignId,
+        forceDrafts ? 'Drafts Only' : 'Outreach Dispatch'
+      );
+      if (!leaseAcquire.ok) {
+        const holder = leaseAcquire.holder || {};
+        const busyMsg = 'Another outreach dispatch is currently running' +
+          (holder.campaignId ? (' (' + holder.campaignId + ')') : '') +
+          '. Please wait for it to finish before starting a new run.';
+        logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'OUTREACH_LOCK_BUSY', forceDrafts ? 'Drafts Only' : 'Outreach Dispatch', 'WARN', '[' + verifiedActiveClient + '] ' + busyMsg);
+        completionAlertTitle = 'Outreach Dispatch In Progress';
+        completionAlertBody = busyMsg;
+        return;
+      }
+      leaseHeld = true;
+
+      SpreadsheetApp.flush();
+      recoverStaleOutreachInflightReservation_(spreadsheet, sheet, cols);
+
+      snapshot = buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, true);
+      const data = snapshot.data;
+      queueToProcess = snapshot.queueToProcess;
+      otherCampaignReadyCount = snapshot.otherCampaignReadyCount;
+      blockedSuppressedCount = snapshot.blockedSuppressedCount;
+      duplicateBlockedCount = snapshot.duplicateBlockedCount;
+      blockedUncertainCount = snapshot.blockedUncertainCount;
+
+      if (queueToProcess.length === 0) {
+        if (blockedSuppressedCount > 0 || duplicateBlockedCount > 0 || blockedUncertainCount > 0) {
+          logSenderExecutionEvent_(
+            spreadsheet,
+            activeCampaignId,
+            'OUTREACH_SUPPRESSION_BLOCKED',
+            forceDrafts ? 'Drafts Only' : 'Outreach Dispatch',
+            'WARN',
+            '[' + verifiedActiveClient + '] 0 dispatched — Blocked by Suppression/Invalid: ' + blockedSuppressedCount +
+              ', Blocked Duplicates: ' + duplicateBlockedCount +
+              ', Interrupted/Ambiguous Guard: ' + blockedUncertainCount
+          );
+        }
+
+        let msg = 'No approved prospects are pending outreach for active campaign "' + activeCampaignId + '".\n\n';
+        if (otherCampaignReadyCount > 0) {
+          msg += '• Note: ' + otherCampaignReadyCount + ' approved prospect(s) exist in other campaigns and were safely excluded.\n';
+        }
+        if (blockedSuppressedCount > 0) {
+          msg += '• Blocked by Suppression/Invalid guard: ' + blockedSuppressedCount + '\n';
+        }
+        if (duplicateBlockedCount > 0) {
+          msg += '• Blocked as duplicates already sent in this campaign: ' + duplicateBlockedCount + '\n';
+        }
+        if (blockedUncertainCount > 0) {
+          msg += '• Paused by interrupted/ambiguous-dispatch guard (see "Send Error"): ' + blockedUncertainCount + '\n';
+        }
+        msg += '\nTo approve a prospect:\n' +
+          '1. Set Human Approval Status or Review Status to "Approved"\n' +
+          '2. Ensure Send Status is "Queued" or "Draft Failed"\n' +
+          '3. Ensure Business Email and Email Subject/Body are filled.';
+
+        completionAlertTitle = 'No Prospects Ready';
+        completionAlertBody = msg;
+        releaseOutreachBatchLease_(batchRunId);
+        leaseHeld = false;
+        SpreadsheetApp.flush();
+        return;
+      }
+
+      const uniqueCampaigns = Array.from(new Set(queueToProcess.map(function(item) {
+        return item.campaignId;
+      })));
+
+      try {
+        uniqueCampaigns.forEach(function(cId) {
+          campaignSettingsCache[cId] = getCampaignSenderSettings_(spreadsheet, cId);
+        });
+      } catch (cfgErr) {
+        const cfgMsg = String(cfgErr && cfgErr.message ? cfgErr.message : cfgErr);
+        logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'SERVICE_BYPASSED', 'Sender Ownership Guard', 'ERROR', cfgMsg);
+        completionAlertTitle = 'Sender Configuration Blocked';
+        completionAlertBody = cfgMsg;
+        releaseOutreachBatchLease_(batchRunId);
+        leaseHeld = false;
+        SpreadsheetApp.flush();
+        return;
+      }
+
+      const primaryCamp = uniqueCampaigns[0];
+      const primaryConfig = campaignSettingsCache[primaryCamp] || {};
+      primaryClient = primaryConfig.clientName;
+      const configuredProv = String(primaryConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
+      effectiveMode = forceDrafts
+        ? (isMicrosoft365Provider_(configuredProv.toLowerCase()) ? 'Microsoft 365 (Drafts Only)' : 'Workspace Gmail (Drafts Only)')
+        : configuredProv;
+      isLiveSendRun = effectiveMode.toLowerCase().indexOf('draft') < 0;
+
       uniqueCampaigns.forEach(function(cId) {
-        campaignSettingsCache[cId] = getCampaignSenderSettings_(spreadsheet, cId);
+        const cName = campaignSettingsCache[cId].clientName;
+        if (clientSendLimits[cName] === undefined) {
+          clientSendLimits[cName] = getClientDailySendLimit_(spreadsheet, cName);
+          clientSendsUsedToday[cName] = countClientSendsToday_(
+            spreadsheet,
+            cName,
+            data,
+            cols.campIdCol,
+            cols.emailCol,
+            cols.sendStatusCol,
+            cols.sentAtCol,
+            snapshot.persistedGuards
+          );
+        }
       });
-    } catch (cfgErr) {
-      const cfgMsg = String(cfgErr && cfgErr.message ? cfgErr.message : cfgErr);
-      logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'SERVICE_BYPASSED', 'Sender Ownership Guard', 'ERROR', cfgMsg);
-      completionAlertTitle = 'Sender Configuration Blocked';
-      completionAlertBody = cfgMsg;
-      return;
+
+      SpreadsheetApp.flush();
+    } finally {
+      if (stepALock.hasLock()) {
+        try { stepALock.releaseLock(); } catch (eStepAUnlock) {}
+      }
     }
 
-    const primaryCamp = uniqueCampaigns[0];
-    const primaryConfig = campaignSettingsCache[primaryCamp] || {};
-    primaryClient = primaryConfig.clientName;
-    const configuredProv = String(primaryConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
-    effectiveMode = forceDrafts
-      ? (isMicrosoft365Provider_(configuredProv.toLowerCase()) ? 'Microsoft 365 (Drafts Only)' : 'Workspace Gmail (Drafts Only)')
-      : configuredProv;
-    const isLiveSendRun = effectiveMode.toLowerCase().indexOf('draft') < 0;
+    if (!leaseHeld) {
+      // Nothing left to run (or early abort) after releasing Step A lock
+    } else {
+      ranBatchLoop = true;
+      const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone)
+        ? spreadsheet.getSpreadsheetTimeZone()
+        : Session.getScriptTimeZone();
+      const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
 
-    const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone)
-      ? spreadsheet.getSpreadsheetTimeZone()
-      : Session.getScriptTimeZone();
-    const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+      let liveSendsInBatch = 0;
+      let draftsInBatch = 0;
+      const dailyLimitLoggedClients = {};
+      const msTokenCache = {};
+      const inRunDispatchedKeys = {};
 
-    const clientSendLimits = {};
-    const clientSendsUsedToday = {};
-    uniqueCampaigns.forEach(function(cId) {
-      const cName = campaignSettingsCache[cId].clientName;
-      if (clientSendLimits[cName] === undefined) {
-        clientSendLimits[cName] = getClientDailySendLimit_(spreadsheet, cName);
-        clientSendsUsedToday[cName] = countClientSendsToday_(
-          spreadsheet,
-          cName,
-          data,
-          cols.campIdCol,
-          cols.emailCol,
-          cols.sendStatusCol,
-          cols.sentAtCol,
-          snapshot.persistedGuards
-        );
-      }
-    });
+      for (let idx = 0; idx < queueToProcess.length; idx++) {
+        const item = queueToProcess[idx];
 
-    let liveSendsInBatch = 0;
-    let draftsInBatch = 0;
-    const dailyLimitLoggedClients = {};
-    const msTokenCache = {};
-    const inRunDispatchedKeys = {};
+        // Graceful runtime guard to avoid hard 6-minute kill mid-dispatch
+        if (Date.now() - runStartMs > OUTREACH_MAX_BATCH_RUNTIME_MS_) {
+          stoppedByTimeBudgetCount = queueToProcess.length - idx;
+          logSenderExecutionEvent_(
+            spreadsheet,
+            item.campaignId,
+            'OUTREACH_TIME_BUDGET_PAUSE',
+            effectiveMode,
+            'WARN',
+            '[' + primaryClient + '] Paused gracefully after ~4.5 minutes to prevent timeout; ' +
+              stoppedByTimeBudgetCount + ' row(s) remain Queued for the next run.'
+          );
+          break;
+        }
 
-    for (let idx = 0; idx < queueToProcess.length; idx++) {
-      const item = queueToProcess[idx];
+        if (inRunDispatchedKeys[item.dedupKey]) {
+          duplicateBlockedCount++;
+          continue;
+        }
 
-      // Graceful runtime guard to avoid hard 6-minute kill mid-dispatch
-      if (Date.now() - runStartMs > OUTREACH_MAX_BATCH_RUNTIME_MS_) {
-        stoppedByTimeBudgetCount = queueToProcess.length - idx;
-        logSenderExecutionEvent_(
-          spreadsheet,
-          item.campaignId,
-          'OUTREACH_TIME_BUDGET_PAUSE',
-          effectiveMode,
-          'WARN',
-          '[' + primaryClient + '] Paused gracefully after ~4.5 minutes to prevent timeout; ' +
-            stoppedByTimeBudgetCount + ' row(s) remain Queued for the next run.'
-        );
-        break;
-      }
+        const cId = item.campaignId;
+        const campaignConfig = campaignSettingsCache[cId] || getCampaignSenderSettings_(spreadsheet, cId);
+        const clientName = campaignConfig.clientName;
+        if (!clientName) {
+          throw new Error('Cannot dispatch row ' + item.rowIndex + ': Client / Owner is unresolved for campaign "' + cId + '".');
+        }
 
-      if (inRunDispatchedKeys[item.dedupKey]) {
-        duplicateBlockedCount++;
-        continue;
-      }
+        const configuredProvider = String(campaignConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
+        let rawProvider = configuredProvider;
+        if (forceDrafts) {
+          const cfgLower = configuredProvider.toLowerCase();
+          rawProvider = isMicrosoft365Provider_(cfgLower)
+            ? 'Microsoft 365 (Drafts Only)'
+            : 'Workspace Gmail (Drafts Only)';
+        }
 
-      const cId = item.campaignId;
-      const campaignConfig = campaignSettingsCache[cId] || getCampaignSenderSettings_(spreadsheet, cId);
-      const clientName = campaignConfig.clientName;
-      if (!clientName) {
-        throw new Error('Cannot dispatch row ' + item.rowIndex + ': Client / Owner is unresolved for campaign "' + cId + '".');
-      }
+        const lowerProv = rawProvider.toLowerCase();
+        const isRowLiveSend = lowerProv.indexOf('draft') < 0;
 
-      const configuredProvider = String(campaignConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
-      let rawProvider = configuredProvider;
-      if (forceDrafts) {
-        const cfgLower = configuredProvider.toLowerCase();
-        rawProvider = isMicrosoft365Provider_(cfgLower)
-          ? 'Microsoft 365 (Drafts Only)'
-          : 'Workspace Gmail (Drafts Only)';
-      }
-
-      const lowerProv = rawProvider.toLowerCase();
-      const isRowLiveSend = lowerProv.indexOf('draft') < 0;
-
-      // Enforce Daily Send Limit on live sends / sequencer pushes
-      if (isRowLiveSend) {
-        const dailyLimit = clientSendLimits[clientName] !== undefined
-          ? clientSendLimits[clientName]
-          : getClientDailySendLimit_(spreadsheet, clientName);
-        const usedToday = clientSendsUsedToday[clientName] !== undefined
-          ? clientSendsUsedToday[clientName]
-          : countClientSendsToday_(
-              spreadsheet,
-              clientName,
-              data,
-              cols.campIdCol,
-              cols.emailCol,
-              cols.sendStatusCol,
-              cols.sentAtCol,
-              snapshot.persistedGuards
-            );
-
-        if (usedToday >= dailyLimit) {
-          pausedByLimitCount++;
-          if (cols.sendErrorCol >= 0) {
-            try {
-              writeSenderCellWithRetry_(
-                sheet,
-                item.rowIndex,
-                cols.sendErrorCol,
-                'Paused: Daily Send Limit (' + dailyLimit + '/day) reached for ' + clientName
+        // Enforce Daily Send Limit on live sends / sequencer pushes
+        if (isRowLiveSend) {
+          const dailyLimit = clientSendLimits[clientName] !== undefined
+            ? clientSendLimits[clientName]
+            : getClientDailySendLimit_(spreadsheet, clientName);
+          const usedToday = clientSendsUsedToday[clientName] !== undefined
+            ? clientSendsUsedToday[clientName]
+            : countClientSendsToday_(
+                spreadsheet,
+                clientName,
+                snapshot.data,
+                cols.campIdCol,
+                cols.emailCol,
+                cols.sendStatusCol,
+                cols.sentAtCol,
+                snapshot.persistedGuards
               );
-            } catch (limErr) {}
+
+          if (usedToday >= dailyLimit) {
+            pausedByLimitCount++;
+            const limitNote = 'Paused: Daily Send Limit (' + dailyLimit + '/day) reached for ' + clientName;
+            const needSheetNote = (cols.sendErrorCol >= 0 && item.initialSendError !== limitNote);
+            const needExecLog = !dailyLimitLoggedClients[clientName];
+
+            if (needSheetNote || needExecLog) {
+              const limLock = LockService.getScriptLock();
+              if (limLock.tryLock(5000)) {
+                try {
+                  const limLease = acquireOrRenewOutreachBatchLease_(batchRunId, clientName, cId, rawProvider);
+                  if (!limLease.ok) {
+                    stoppedByLeaseOrLockCount += (queueToProcess.length - idx);
+                    leaseHeld = false;
+                    break;
+                  }
+                  if (needSheetNote) {
+                    const limRowIdx = locateQueueRowIndex_(sheet, cols, item);
+                    if (limRowIdx >= 2) {
+                      item.rowIndex = limRowIdx;
+                      try { writeSenderCellWithRetry_(sheet, limRowIdx, cols.sendErrorCol, limitNote); } catch (limErr) {}
+                    }
+                  }
+                  if (needExecLog) {
+                    dailyLimitLoggedClients[clientName] = true;
+                    logSenderExecutionEvent_(
+                      spreadsheet,
+                      cId,
+                      'DAILY_SEND_LIMIT_PAUSED',
+                      rawProvider,
+                      'WARN',
+                      '[' + clientName + '] Daily Send Limit (' + dailyLimit + '/day) reached — remaining approved row(s) stay Queued for tomorrow.'
+                    );
+                  }
+                  SpreadsheetApp.flush();
+                } finally {
+                  if (limLock.hasLock()) {
+                    try { limLock.releaseLock(); } catch (eLimUnlock) {}
+                  }
+                }
+              }
+            }
+            continue;
           }
-          if (!dailyLimitLoggedClients[clientName]) {
-            dailyLimitLoggedClients[clientName] = true;
-            logSenderExecutionEvent_(
-              spreadsheet,
-              cId,
-              'DAILY_SEND_LIMIT_PAUSED',
-              rawProvider,
-              'WARN',
-              '[' + clientName + '] Daily Send Limit (' + dailyLimit + '/day) reached — remaining approved row(s) stay Queued for tomorrow.'
-            );
+
+          // Pacing runs OUTSIDE ScriptLock so concurrent enrichment / deliverability never wait
+          if (liveSendsInBatch > 0) {
+            Utilities.sleep(1500);
+          }
+        } else if (draftsInBatch > 0) {
+          Utilities.sleep(250);
+        }
+
+        const compliantBody = appendCaslOptOutFooter_(item.body, campaignConfig, spreadsheet);
+        const dispatchItem = {
+          rowIndex: item.rowIndex,
+          campaignId: item.campaignId,
+          email: item.email,
+          subject: item.subject,
+          body: compliantBody,
+          leadName: item.leadName,
+          companyName: item.companyName
+        };
+
+        // =====================================================================
+        // STEP B (Short ScriptLock): Verify Lease, Re-Check Live Row, Reserve
+        // =====================================================================
+        let preSkipItem = false;
+        let preLeaseLost = false;
+        let preLockBusy = false;
+
+        const preLock = LockService.getScriptLock();
+        if (!preLock.tryLock(15000)) {
+          preLockBusy = true;
+        } else {
+          try {
+            const leaseCheck = acquireOrRenewOutreachBatchLease_(batchRunId, clientName, cId, rawProvider);
+            if (!leaseCheck.ok) {
+              preLeaseLost = true;
+            } else {
+              const liveRowIdx = locateQueueRowIndex_(sheet, cols, item);
+              if (liveRowIdx < 2) {
+                preSkipItem = true;
+              } else {
+                item.rowIndex = liveRowIdx;
+                dispatchItem.rowIndex = liveRowIdx;
+
+                const liveElig = checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, liveRowIdx, item);
+                if (!liveElig.eligible) {
+                  preSkipItem = true;
+                  if (liveElig.reason === 'suppressed') {
+                    blockedSuppressedCount++;
+                    if (cols.sendStatusCol >= 0) {
+                      try { writeSenderCellWithRetry_(sheet, liveRowIdx, cols.sendStatusCol, 'Suppressed - Not Sent'); } catch (eS1) {}
+                    }
+                    if (cols.sendErrorCol >= 0) {
+                      try { writeSenderCellWithRetry_(sheet, liveRowIdx, cols.sendErrorCol, liveElig.blockReason); } catch (eS2) {}
+                    }
+                    SpreadsheetApp.flush();
+                  }
+                } else {
+                  setOutreachInflightReservation_({
+                    runId: batchRunId,
+                    key: item.dedupKey,
+                    clientName: clientName,
+                    campaignId: item.campaignId,
+                    email: item.email,
+                    rowIndex: liveRowIdx,
+                    mode: rawProvider,
+                    dateIso: todayIso,
+                    isLiveSend: isRowLiveSend,
+                    startedAt: Date.now()
+                  });
+                  if (cols.sendErrorCol >= 0) {
+                    try {
+                      writeSenderCellWithRetry_(
+                        sheet,
+                        liveRowIdx,
+                        cols.sendErrorCol,
+                        'IN_FLIGHT_RESERVED: Dispatching via ' + rawProvider + ' (' + todayIso + ')'
+                      );
+                      SpreadsheetApp.flush();
+                    } catch (reserveSheetErr) {
+                      Logger.log('Pre-dispatch sheet reservation notice: ' + reserveSheetErr.message);
+                    }
+                  }
+                }
+              }
+            }
+          } finally {
+            if (preLock.hasLock()) {
+              try { preLock.releaseLock(); } catch (ePreUnlock) {}
+            }
+          }
+        }
+
+        if (preLockBusy) {
+          stoppedByLeaseOrLockCount = queueToProcess.length - idx;
+          logSenderExecutionEvent_(
+            spreadsheet,
+            cId,
+            'OUTREACH_LOCK_BUSY',
+            rawProvider,
+            'WARN',
+            '[' + clientName + '] Paused gracefully because ScriptLock was busy before row ' + item.rowIndex +
+              '; ' + stoppedByLeaseOrLockCount + ' row(s) remain Queued.'
+          );
+          break;
+        }
+        if (preLeaseLost) {
+          stoppedByLeaseOrLockCount = queueToProcess.length - idx;
+          leaseHeld = false;
+          logSenderExecutionEvent_(
+            spreadsheet,
+            cId,
+            'OUTREACH_LOCK_BUSY',
+            rawProvider,
+            'WARN',
+            '[' + clientName + '] Outreach batch lease was superseded; paused cleanly with ' +
+              stoppedByLeaseOrLockCount + ' row(s) still Queued.'
+          );
+          break;
+        }
+        if (preSkipItem) {
+          continue;
+        }
+
+        // =====================================================================
+        // STEP C (OUTSIDE ScriptLock): External Provider Dispatch Call
+        // =====================================================================
+        let dispatchResult = null;
+        let dispatchErrorObj = null;
+        try {
+          dispatchResult = dispatchOutreach_(dispatchItem, rawProvider, campaignConfig, spreadsheet, msTokenCache) || {};
+        } catch (dispatchErr) {
+          dispatchErrorObj = dispatchErr;
+        }
+
+        // =====================================================================
+        // STEP D (Short ScriptLock): Commit Outcome & Release Row Reservation
+        // =====================================================================
+        if (dispatchErrorObj) {
+          const errMsg = String(dispatchErrorObj && dispatchErrorObj.message ? dispatchErrorObj.message : dispatchErrorObj);
+          const isAmbiguous = isAmbiguousDispatchError_(dispatchErrorObj);
+
+          if (isAmbiguous) {
+            ambiguousFailCount++;
+            if (isRowLiveSend) {
+              liveSendsInBatch++;
+              clientSendsUsedToday[clientName] = (clientSendsUsedToday[clientName] || 0) + 1;
+            } else {
+              draftsInBatch++;
+            }
+
+            const uncertainWarn = 'DO NOT AUTO-RETRY: Ambiguous dispatch error via ' + rawProvider +
+              ' (' + todayIso + ') — provider may have accepted the send. Verify mailbox Sent/Drafts before clearing this note to retry. Error: ' +
+              errMsg.slice(0, 260);
+            Logger.log('Ambiguous dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
+
+            let leaseLost = false;
+            let gotPostLock = false;
+            const postLock = LockService.getScriptLock();
+            gotPostLock = postLock.tryLock(20000);
+            try {
+              let uncertainSheetMarked = false;
+              if (gotPostLock) {
+                const postRowIdx = locateQueueRowIndex_(sheet, cols, item);
+                if (postRowIdx >= 2) {
+                  item.rowIndex = postRowIdx;
+                }
+                if (postRowIdx >= 2 && cols.sendErrorCol >= 0) {
+                  try {
+                    writeSenderCellWithRetry_(sheet, postRowIdx, cols.sendErrorCol, uncertainWarn);
+                    SpreadsheetApp.flush();
+                    uncertainSheetMarked = true;
+                  } catch (eWarnWrite) {}
+                }
+              }
+
+              // Commit durable guard before clearing in-flight lock if sheet mark failed OR if live send must count toward today's cap
+              if (!uncertainSheetMarked || isRowLiveSend) {
+                saveOutreachPersistedGuard_(item.dedupKey, {
+                  clientName: clientName,
+                  campaignId: item.campaignId,
+                  email: item.email,
+                  status: 'Uncertain',
+                  sheetMarked: uncertainSheetMarked,
+                  mode: rawProvider,
+                  dateIso: todayIso,
+                  isLiveSend: isRowLiveSend
+                });
+              }
+
+              clearOutreachInflightReservation_(batchRunId);
+
+              if (gotPostLock) {
+                logSenderExecutionEvent_(
+                  spreadsheet,
+                  cId,
+                  'DISPATCH_AMBIGUOUS_PAUSED',
+                  rawProvider,
+                  'WARN',
+                  '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email +
+                    ') auto-retry blocked after ambiguous error (verify mailbox before clearing Send Error): ' +
+                    errMsg.slice(0, 320)
+                );
+                const renewRes = acquireOrRenewOutreachBatchLease_(batchRunId, clientName, cId, rawProvider);
+                if (!renewRes.ok) {
+                  leaseLost = true;
+                }
+              }
+            } finally {
+              if (gotPostLock && postLock.hasLock()) {
+                try { postLock.releaseLock(); } catch (ePostUnlock1) {}
+              }
+            }
+
+            if (leaseLost) {
+              stoppedByLeaseOrLockCount = queueToProcess.length - idx - 1;
+              leaseHeld = false;
+              break;
+            }
+            if (!gotPostLock) {
+              stoppedByLeaseOrLockCount = queueToProcess.length - idx - 1;
+              break;
+            }
+            continue;
+          }
+
+          // Definite pre-send failure: safe to mark "Draft Failed" and allow retry once resolved
+          failCount++;
+          Logger.log('Definite pre-send dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
+
+          let preSendLeaseLost = false;
+          const postLockDef = LockService.getScriptLock();
+          const gotDefLock = postLockDef.tryLock(20000);
+          try {
+            if (gotDefLock) {
+              const postRowIdx = locateQueueRowIndex_(sheet, cols, item);
+              if (postRowIdx >= 2) {
+                item.rowIndex = postRowIdx;
+                if (cols.sendErrorCol >= 0) {
+                  try { writeSenderCellWithRetry_(sheet, postRowIdx, cols.sendErrorCol, errMsg); } catch (e1) {}
+                }
+                if (cols.sendStatusCol >= 0) {
+                  try { writeSenderCellWithRetry_(sheet, postRowIdx, cols.sendStatusCol, 'Draft Failed'); } catch (e2) {}
+                }
+                try { SpreadsheetApp.flush(); } catch (eFlush) {}
+              }
+              clearOutreachInflightReservation_(batchRunId);
+
+              const errLow = errMsg.toLowerCase();
+              const isMissingOrAuth = (
+                errLow.indexOf('missing') >= 0 ||
+                errLow.indexOf('not found in project settings') >= 0 ||
+                errLow.indexOf('requires a valid') >= 0 ||
+                errLow.indexOf('oauth authentication failed') >= 0 ||
+                errLow.indexOf('ownership') >= 0 ||
+                errLow.indexOf('fail-closed') >= 0
+              );
+              logSenderExecutionEvent_(
+                spreadsheet,
+                cId,
+                isMissingOrAuth ? 'SERVICE_BYPASSED' : 'DISPATCH_FAILED',
+                rawProvider,
+                'ERROR',
+                '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg.slice(0, 360)
+              );
+              const renewDef = acquireOrRenewOutreachBatchLease_(batchRunId, clientName, cId, rawProvider);
+              if (!renewDef.ok) {
+                preSendLeaseLost = true;
+              }
+            } else {
+              // Sheet still holds IN_FLIGHT_RESERVED if cell couldn't be updated; leave safe guard if needed
+              clearOutreachInflightReservation_(batchRunId);
+            }
+          } finally {
+            if (gotDefLock && postLockDef.hasLock()) {
+              try { postLockDef.releaseLock(); } catch (ePostUnlock2) {}
+            }
+          }
+
+          if (preSendLeaseLost) {
+            stoppedByLeaseOrLockCount = queueToProcess.length - idx - 1;
+            leaseHeld = false;
+            break;
+          }
+          if (!gotDefLock) {
+            stoppedByLeaseOrLockCount = queueToProcess.length - idx - 1;
+            break;
           }
           continue;
         }
 
-        if (liveSendsInBatch > 0) {
-          Utilities.sleep(1500);
+        // POST-DISPATCH PHASE: Provider confirmed send/draft. NEVER mark "Draft Failed" from here on!
+        inRunDispatchedKeys[item.dedupKey] = true;
+
+        let finalStatus = 'Sent';
+        if (isMicrosoft365Provider_(lowerProv)) {
+          finalStatus = lowerProv.indexOf('draft') >= 0 ? 'Draft Created' : 'Sent';
+        } else if (lowerProv.indexOf('draft') >= 0) {
+          finalStatus = 'Draft Created in Gmail';
+        } else if (
+          lowerProv.indexOf('smartlead') >= 0 ||
+          lowerProv.indexOf('instantly') >= 0 ||
+          lowerProv.indexOf('webhook') >= 0 ||
+          lowerProv.indexOf('custom') >= 0
+        ) {
+          finalStatus = 'Pushed to Sequencer';
         }
-      } else if (draftsInBatch > 0) {
-        Utilities.sleep(250);
-      }
 
-      const compliantBody = appendCaslOptOutFooter_(item.body, campaignConfig, spreadsheet);
-      const dispatchItem = {
-        rowIndex: item.rowIndex,
-        campaignId: item.campaignId,
-        email: item.email,
-        subject: item.subject,
-        body: compliantBody,
-        leadName: item.leadName,
-        companyName: item.companyName
-      };
+        if (isRowLiveSend) {
+          liveSendsInBatch++;
+          clientSendsUsedToday[clientName] = (clientSendsUsedToday[clientName] || 0) + 1;
+        } else {
+          draftsInBatch++;
+        }
+        successCount++;
 
-      // Reserve row before calling external provider (prevents blind retry on crash/timeout)
-      setOutreachInflightReservation_({
-        key: item.dedupKey,
-        clientName: clientName,
-        campaignId: item.campaignId,
-        email: item.email,
-        rowIndex: item.rowIndex,
-        mode: rawProvider,
-        dateIso: todayIso,
-        isLiveSend: isRowLiveSend,
-        startedAt: Date.now()
-      });
-      if (cols.sendErrorCol >= 0) {
+        const trackedId = String(dispatchResult.queueTrackId || dispatchResult.providerMessageId || dispatchResult.draftId || '').trim();
+        const nowDate = new Date();
+
+        let postSuccessLeaseLost = false;
+        const postLockOk = LockService.getScriptLock();
+        const gotSuccessLock = postLockOk.tryLock(20000);
         try {
-          writeSenderCellWithRetry_(
-            sheet,
-            item.rowIndex,
-            cols.sendErrorCol,
-            'IN_FLIGHT_RESERVED: Dispatching via ' + rawProvider + ' (' + todayIso + ')'
-          );
-          SpreadsheetApp.flush();
-        } catch (reserveSheetErr) {
-          Logger.log('Pre-dispatch sheet reservation notice: ' + reserveSheetErr.message);
-        }
-      }
+          if (gotSuccessLock) {
+            const postRowIdx = locateQueueRowIndex_(sheet, cols, item);
+            if (postRowIdx >= 2) {
+              item.rowIndex = postRowIdx;
+            }
 
-      // 1. ISOLATED DISPATCH CALL: Distinguish definite pre-send failures from ambiguous errors
-      let dispatchResult = null;
-      try {
-        dispatchResult = dispatchOutreach_(dispatchItem, rawProvider, campaignConfig, spreadsheet, msTokenCache) || {};
-      } catch (dispatchErr) {
-        const errMsg = String(dispatchErr && dispatchErr.message ? dispatchErr.message : dispatchErr);
-        const isAmbiguous = isAmbiguousDispatchError_(dispatchErr);
+            // Persist primary Send Status first with retry; fallback to ScriptProperties guard if sheet write fails
+            let statusPersisted = (cols.sendStatusCol < 0);
+            if (postRowIdx >= 2 && cols.sendStatusCol >= 0) {
+              try {
+                writeSenderCellWithRetry_(sheet, postRowIdx, cols.sendStatusCol, finalStatus);
+                SpreadsheetApp.flush();
+                statusPersisted = true;
+              } catch (statusErr) {
+                postWriteWarnCount++;
+                const stErrMsg = String(statusErr && statusErr.message ? statusErr.message : statusErr);
+                saveOutreachPersistedGuard_(item.dedupKey, {
+                  clientName: clientName,
+                  campaignId: item.campaignId,
+                  email: item.email,
+                  status: finalStatus,
+                  dateIso: todayIso,
+                  isLiveSend: isRowLiveSend
+                });
+                if (cols.sendErrorCol >= 0) {
+                  try {
+                    writeSenderCellWithRetry_(
+                      sheet,
+                      postRowIdx,
+                      cols.sendErrorCol,
+                      'DISPATCHED_STATUS_WRITE_FAILED (' + finalStatus + '): ' + stErrMsg
+                    );
+                  } catch (eWarn) {}
+                }
+                logSenderExecutionEvent_(
+                  spreadsheet,
+                  cId,
+                  'DISPATCH_POSTWRITE_ERROR',
+                  rawProvider,
+                  'WARN',
+                  '[' + clientName + '] Row ' + postRowIdx + ' (' + item.email + ') dispatched as "' +
+                    finalStatus + '", but Send Status sheet write failed (protected from retry via durable guard): ' + stErrMsg.slice(0, 260)
+                );
+              }
+            } else if (postRowIdx < 2) {
+              postWriteWarnCount++;
+              saveOutreachPersistedGuard_(item.dedupKey, {
+                clientName: clientName,
+                campaignId: item.campaignId,
+                email: item.email,
+                status: finalStatus,
+                dateIso: todayIso,
+                isLiveSend: isRowLiveSend
+              });
+            }
 
-        if (isAmbiguous) {
-          ambiguousFailCount++;
-          if (isRowLiveSend) {
-            liveSendsInBatch++;
-            clientSendsUsedToday[clientName] = (clientSendsUsedToday[clientName] || 0) + 1;
-          } else {
-            draftsInBatch++;
-          }
+            if (statusPersisted) {
+              saveOutreachPersistedGuard_(item.dedupKey, null);
+            }
 
-          const uncertainWarn = 'DO NOT AUTO-RETRY: Ambiguous dispatch error via ' + rawProvider +
-            ' (' + todayIso + ') — provider may have accepted the send. Verify mailbox Sent/Drafts before clearing this note to retry. Error: ' +
-            errMsg.slice(0, 260);
-          Logger.log('Ambiguous dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
+            // Clear active in-flight reservation now that either sheet status or durable guard is committed
+            clearOutreachInflightReservation_(batchRunId);
 
-          let uncertainSheetMarked = false;
-          if (cols.sendErrorCol >= 0) {
+            // Secondary metadata writes (each guarded independently so none can revert Send Status)
+            if (postRowIdx >= 2) {
+              const metaErrors = [];
+              const validatedDispatchMode = normalizeDispatchModeForValidation_(rawProvider);
+              if (cols.dispatchModeCol >= 0 && validatedDispatchMode) {
+                try {
+                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.dispatchModeCol, validatedDispatchMode);
+                } catch (mErr) {
+                  metaErrors.push('Dispatch Mode: ' + (mErr && mErr.message ? mErr.message : mErr));
+                }
+              }
+              if (cols.threadMsgIdCol >= 0 && trackedId) {
+                try {
+                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.threadMsgIdCol, trackedId, '@');
+                } catch (tErr) {
+                  metaErrors.push('Thread/Message ID: ' + (tErr && tErr.message ? tErr.message : tErr));
+                }
+              }
+              if (cols.draftCreatedAtCol >= 0 && (finalStatus === 'Draft Created' || finalStatus === 'Draft Created in Gmail')) {
+                try {
+                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.draftCreatedAtCol, nowDate);
+                } catch (dErr) {
+                  metaErrors.push('Draft Created At: ' + (dErr && dErr.message ? dErr.message : dErr));
+                }
+              }
+              if (cols.sentAtCol >= 0 && (finalStatus === 'Sent' || finalStatus === 'Pushed to Sequencer')) {
+                try {
+                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.sentAtCol, nowDate);
+                } catch (sErr) {
+                  metaErrors.push('Sent At: ' + (sErr && sErr.message ? sErr.message : sErr));
+                }
+              }
+
+              if (metaErrors.length > 0) {
+                postWriteWarnCount++;
+                const metaNote = 'Dispatched (' + finalStatus + '); metadata write warning: ' + metaErrors.join(' | ');
+                if (cols.sendErrorCol >= 0 && statusPersisted) {
+                  try { writeSenderCellWithRetry_(sheet, postRowIdx, cols.sendErrorCol, metaNote); } catch (eMetaNote) {}
+                }
+                logSenderExecutionEvent_(
+                  spreadsheet,
+                  cId,
+                  'DISPATCH_POSTWRITE_WARN',
+                  rawProvider,
+                  'WARN',
+                  '[' + clientName + '] Row ' + postRowIdx + ' (' + item.email + '): ' + metaNote.slice(0, 340)
+                );
+              } else if (statusPersisted && cols.sendErrorCol >= 0) {
+                try {
+                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.sendErrorCol, '');
+                } catch (clrErr) {}
+              }
+            }
+
             try {
-              writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendErrorCol, uncertainWarn);
               SpreadsheetApp.flush();
-              uncertainSheetMarked = true;
-            } catch (eWarnWrite) {}
-          }
+            } catch (rowFlushErr) {}
 
-          // Commit durable guard before clearing in-flight lock if sheet mark failed OR if live send must count toward today's cap
-          if (!uncertainSheetMarked || isRowLiveSend) {
+            // Renew lease before calling recordEmailEvent_ (which may release ScriptLock internally)
+            const renewSuccess = acquireOrRenewOutreachBatchLease_(batchRunId, clientName, cId, rawProvider);
+            if (!renewSuccess.ok) {
+              postSuccessLeaseLost = true;
+            }
+
+            // Record Sent events inline to EmailEvents immediately (also protects against duplicate retry)
+            if (finalStatus === 'Sent' &&
+                (dispatchResult.provider === 'Gmail' || dispatchResult.provider === 'Microsoft 365') &&
+                typeof recordEmailEvent_ === 'function') {
+              try {
+                recordEmailEvent_({
+                  client_id: clientName,
+                  campaign_id: item.campaignId,
+                  provider: dispatchResult.provider,
+                  provider_message_id: dispatchResult.providerMessageId || trackedId,
+                  event_type: 'Sent',
+                  event_date: nowDate,
+                  recipient: item.email,
+                  smtp_code: '250 2.0.0',
+                  reason: 'Dispatched via ' + rawProvider
+                }, spreadsheet);
+              } catch (evtErr) {
+                Logger.log('EmailEvents Sent logging notice: ' + evtErr.message);
+              }
+            }
+          } else {
+            postWriteWarnCount++;
             saveOutreachPersistedGuard_(item.dedupKey, {
               clientName: clientName,
               campaignId: item.campaignId,
               email: item.email,
-              status: 'Uncertain',
-              sheetMarked: uncertainSheetMarked,
-              mode: rawProvider,
+              status: finalStatus,
               dateIso: todayIso,
               isLiveSend: isRowLiveSend
             });
+            clearOutreachInflightReservation_(batchRunId);
           }
-
-          clearOutreachInflightReservation_();
-
-          logSenderExecutionEvent_(
-            spreadsheet,
-            cId,
-            'DISPATCH_AMBIGUOUS_PAUSED',
-            rawProvider,
-            'WARN',
-            '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email +
-              ') auto-retry blocked after ambiguous error (verify mailbox before clearing Send Error): ' +
-              errMsg.slice(0, 320)
-          );
-          continue;
-        }
-
-        // Definite pre-send failure: safe to mark "Draft Failed" and allow retry once resolved
-        failCount++;
-        Logger.log('Definite pre-send dispatch failure for row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg);
-        if (cols.sendErrorCol >= 0) {
-          try { writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendErrorCol, errMsg); } catch (e1) {}
-        }
-        if (cols.sendStatusCol >= 0) {
-          try { writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendStatusCol, 'Draft Failed'); } catch (e2) {}
-        }
-        try { SpreadsheetApp.flush(); } catch (eFlush) {}
-        clearOutreachInflightReservation_();
-
-        const errLow = errMsg.toLowerCase();
-        const isMissingOrAuth = (
-          errLow.indexOf('missing') >= 0 ||
-          errLow.indexOf('not found in project settings') >= 0 ||
-          errLow.indexOf('requires a valid') >= 0 ||
-          errLow.indexOf('oauth authentication failed') >= 0 ||
-          errLow.indexOf('ownership') >= 0 ||
-          errLow.indexOf('fail-closed') >= 0
-        );
-        logSenderExecutionEvent_(
-          spreadsheet,
-          cId,
-          isMissingOrAuth ? 'SERVICE_BYPASSED' : 'DISPATCH_FAILED',
-          rawProvider,
-          'ERROR',
-          '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email + '): ' + errMsg.slice(0, 360)
-        );
-        continue;
-      }
-
-      // 2. POST-DISPATCH PHASE: Provider confirmed send/draft. NEVER mark "Draft Failed" from here on!
-      inRunDispatchedKeys[item.dedupKey] = true;
-
-      let finalStatus = 'Sent';
-      if (isMicrosoft365Provider_(lowerProv)) {
-        finalStatus = lowerProv.indexOf('draft') >= 0 ? 'Draft Created' : 'Sent';
-      } else if (lowerProv.indexOf('draft') >= 0) {
-        finalStatus = 'Draft Created in Gmail';
-      } else if (
-        lowerProv.indexOf('smartlead') >= 0 ||
-        lowerProv.indexOf('instantly') >= 0 ||
-        lowerProv.indexOf('webhook') >= 0 ||
-        lowerProv.indexOf('custom') >= 0
-      ) {
-        finalStatus = 'Pushed to Sequencer';
-      }
-
-      if (isRowLiveSend) {
-        liveSendsInBatch++;
-        clientSendsUsedToday[clientName] = (clientSendsUsedToday[clientName] || 0) + 1;
-      } else {
-        draftsInBatch++;
-      }
-      successCount++;
-
-      const trackedId = String(dispatchResult.queueTrackId || dispatchResult.providerMessageId || dispatchResult.draftId || '').trim();
-      const nowDate = new Date();
-
-      // Record Sent events inline to EmailEvents immediately (also protects against duplicate retry)
-      if (finalStatus === 'Sent' &&
-          (dispatchResult.provider === 'Gmail' || dispatchResult.provider === 'Microsoft 365') &&
-          typeof recordEmailEvent_ === 'function') {
-        try {
-          recordEmailEvent_({
-            client_id: clientName,
-            campaign_id: item.campaignId,
-            provider: dispatchResult.provider,
-            provider_message_id: dispatchResult.providerMessageId || trackedId,
-            event_type: 'Sent',
-            event_date: nowDate,
-            recipient: item.email,
-            smtp_code: '250 2.0.0',
-            reason: 'Dispatched via ' + rawProvider
-          }, spreadsheet);
-        } catch (evtErr) {
-          Logger.log('EmailEvents Sent logging notice: ' + evtErr.message);
-        }
-      }
-
-      // Persist primary Send Status first with retry; fallback to ScriptProperties guard if sheet write fails
-      let statusPersisted = (cols.sendStatusCol < 0);
-      if (cols.sendStatusCol >= 0) {
-        try {
-          writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendStatusCol, finalStatus);
-          SpreadsheetApp.flush();
-          statusPersisted = true;
-        } catch (statusErr) {
-          postWriteWarnCount++;
-          const stErrMsg = String(statusErr && statusErr.message ? statusErr.message : statusErr);
-          saveOutreachPersistedGuard_(item.dedupKey, {
-            clientName: clientName,
-            campaignId: item.campaignId,
-            email: item.email,
-            status: finalStatus,
-            dateIso: todayIso,
-            isLiveSend: isRowLiveSend
-          });
-          if (cols.sendErrorCol >= 0) {
-            try {
-              writeSenderCellWithRetry_(
-                sheet,
-                item.rowIndex,
-                cols.sendErrorCol,
-                'DISPATCHED_STATUS_WRITE_FAILED (' + finalStatus + '): ' + stErrMsg
-              );
-            } catch (eWarn) {}
+        } finally {
+          if (gotSuccessLock && postLockOk.hasLock()) {
+            try { postLockOk.releaseLock(); } catch (ePostUnlock3) {}
           }
-          logSenderExecutionEvent_(
-            spreadsheet,
-            cId,
-            'DISPATCH_POSTWRITE_ERROR',
-            rawProvider,
-            'WARN',
-            '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email + ') dispatched as "' +
-              finalStatus + '", but Send Status sheet write failed (protected from retry via durable guard): ' + stErrMsg.slice(0, 260)
-          );
+        }
+
+        if (postSuccessLeaseLost) {
+          stoppedByLeaseOrLockCount = queueToProcess.length - idx - 1;
+          leaseHeld = false;
+          break;
+        }
+        if (!gotSuccessLock) {
+          stoppedByLeaseOrLockCount = queueToProcess.length - idx - 1;
+          break;
         }
       }
+    }
 
-      // Clear active in-flight reservation now that either sheet status or durable guard is committed
-      clearOutreachInflightReservation_();
-
-      // Secondary metadata writes (each guarded independently so none can revert Send Status)
-      const metaErrors = [];
-      const validatedDispatchMode = normalizeDispatchModeForValidation_(rawProvider);
-      if (cols.dispatchModeCol >= 0 && validatedDispatchMode) {
-        try {
-          writeSenderCellWithRetry_(sheet, item.rowIndex, cols.dispatchModeCol, validatedDispatchMode);
-        } catch (mErr) {
-          metaErrors.push('Dispatch Mode: ' + (mErr && mErr.message ? mErr.message : mErr));
-        }
+    if (ranBatchLoop) {
+      let completionMsg = 'Outreach Execution Completed (' + activeCampaignId + ')!\n\n' +
+        '• Successfully Processed: ' + successCount + '\n';
+      if (failCount > 0) {
+        completionMsg += '• Failed (Pre-Send): ' + failCount + ' (Check "Send Error" column for details)\n';
       }
-      if (cols.threadMsgIdCol >= 0 && trackedId) {
-        try {
-          writeSenderCellWithRetry_(sheet, item.rowIndex, cols.threadMsgIdCol, trackedId, '@');
-        } catch (tErr) {
-          metaErrors.push('Thread/Message ID: ' + (tErr && tErr.message ? tErr.message : tErr));
-        }
+      if (ambiguousFailCount > 0) {
+        completionMsg += '• Paused on Ambiguous Error (Auto-Retry Blocked): ' + ambiguousFailCount +
+          ' (Verify mailbox Sent/Drafts before clearing "Send Error")\n';
       }
-      if (cols.draftCreatedAtCol >= 0 && (finalStatus === 'Draft Created' || finalStatus === 'Draft Created in Gmail')) {
-        try {
-          writeSenderCellWithRetry_(sheet, item.rowIndex, cols.draftCreatedAtCol, nowDate);
-        } catch (dErr) {
-          metaErrors.push('Draft Created At: ' + (dErr && dErr.message ? dErr.message : dErr));
-        }
+      if (postWriteWarnCount > 0) {
+        completionMsg += '• Post-Dispatch Sheet Write Warnings: ' + postWriteWarnCount + ' (Dispatched safely; protected against retry)\n';
       }
-      if (cols.sentAtCol >= 0 && (finalStatus === 'Sent' || finalStatus === 'Pushed to Sequencer')) {
-        try {
-          writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sentAtCol, nowDate);
-        } catch (sErr) {
-          metaErrors.push('Sent At: ' + (sErr && sErr.message ? sErr.message : sErr));
-        }
+      if (pausedByLimitCount > 0) {
+        completionMsg += '• Paused by Daily Send Limit: ' + pausedByLimitCount + ' (Remaining rows stay Queued for tomorrow)\n';
       }
-
-      if (metaErrors.length > 0) {
-        postWriteWarnCount++;
-        const metaNote = 'Dispatched (' + finalStatus + '); metadata write warning: ' + metaErrors.join(' | ');
-        if (cols.sendErrorCol >= 0 && statusPersisted) {
-          try { writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendErrorCol, metaNote); } catch (eMetaNote) {}
-        }
-        logSenderExecutionEvent_(
-          spreadsheet,
-          cId,
-          'DISPATCH_POSTWRITE_WARN',
-          rawProvider,
-          'WARN',
-          '[' + clientName + '] Row ' + item.rowIndex + ' (' + item.email + '): ' + metaNote.slice(0, 340)
-        );
-      } else if (statusPersisted && cols.sendErrorCol >= 0) {
-        try {
-          writeSenderCellWithRetry_(sheet, item.rowIndex, cols.sendErrorCol, '');
-        } catch (clrErr) {}
+      if (stoppedByTimeBudgetCount > 0) {
+        completionMsg += '• Paused safely near Apps Script runtime limit: ' + stoppedByTimeBudgetCount + ' (Run again to continue remaining Queued rows)\n';
+      }
+      if (stoppedByLeaseOrLockCount > 0) {
+        completionMsg += '• Paused early due to lock/lease contention: ' + stoppedByLeaseOrLockCount + ' (Run again to process remaining Queued rows)\n';
+      }
+      if (blockedSuppressedCount > 0) {
+        completionMsg += '• Blocked by Suppression/Invalid Guard: ' + blockedSuppressedCount + '\n';
+      }
+      if (duplicateBlockedCount > 0) {
+        completionMsg += '• Blocked Duplicates: ' + duplicateBlockedCount + '\n';
+      }
+      if (blockedUncertainCount > 0) {
+        completionMsg += '• Paused by Interrupted/Ambiguous Guard: ' + blockedUncertainCount + ' (Verify mailbox before clearing "Send Error")\n';
+      }
+      if (otherCampaignReadyCount > 0) {
+        completionMsg += '• Excluded from other campaigns: ' + otherCampaignReadyCount + '\n';
+      }
+      if (failCount === 0 && ambiguousFailCount === 0 && pausedByLimitCount === 0 &&
+          stoppedByTimeBudgetCount === 0 && stoppedByLeaseOrLockCount === 0 && postWriteWarnCount === 0) {
+        completionMsg += '• All eligible active-campaign records processed cleanly.';
       }
 
-      try {
-        SpreadsheetApp.flush();
-      } catch (rowFlushErr) {}
+      completionAlertTitle = 'Outreach Completed';
+      completionAlertBody = completionMsg;
     }
-
-    // Record summary entry in Execution Logs
-    const summaryAction = forceDrafts
-      ? 'OUTREACH_DRAFTS_CREATED'
-      : (isLiveSendRun ? 'OUTREACH_EMAILS_SENT' : 'OUTREACH_DRAFTS_CREATED');
-    const summaryStatus = ((failCount > 0 || ambiguousFailCount > 0) && successCount === 0)
-      ? 'ERROR'
-      : ((failCount > 0 || ambiguousFailCount > 0 || pausedByLimitCount > 0 || blockedSuppressedCount > 0 ||
-          duplicateBlockedCount > 0 || blockedUncertainCount > 0 || stoppedByTimeBudgetCount > 0 ||
-          postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
-    const summaryDetails = '[' + primaryClient + '] Processed: ' + successCount +
-      ', Failed(PreSend): ' + failCount +
-      (ambiguousFailCount > 0 ? (', Paused(AmbiguousError): ' + ambiguousFailCount) : '') +
-      (pausedByLimitCount > 0 ? (', Paused(Limit): ' + pausedByLimitCount) : '') +
-      (stoppedByTimeBudgetCount > 0 ? (', Paused(TimeBudget): ' + stoppedByTimeBudgetCount) : '') +
-      (postWriteWarnCount > 0 ? (', PostWriteWarnings: ' + postWriteWarnCount) : '') +
-      (blockedSuppressedCount > 0 ? (', Blocked(Suppressed): ' + blockedSuppressedCount) : '') +
-      (duplicateBlockedCount > 0 ? (', Blocked(Duplicates): ' + duplicateBlockedCount) : '') +
-      (blockedUncertainCount > 0 ? (', Paused(InterruptedGuard): ' + blockedUncertainCount) : '') +
-      (otherCampaignReadyCount > 0 ? (', Excluded(Other Campaigns): ' + otherCampaignReadyCount) : '');
-
-    logSenderExecutionEvent_(
-      spreadsheet,
-      activeCampaignId,
-      summaryAction,
-      effectiveMode,
-      summaryStatus,
-      summaryDetails
-    );
-
-    SpreadsheetApp.flush();
-
-    if (typeof updateDashboardForActiveCampaign === 'function' && typeof getStudioActiveCampaignId_ === 'function') {
-      try {
-        updateDashboardForActiveCampaign(getStudioActiveCampaignId_());
-      } catch (dashErr) {
-        Logger.log('Dashboard refresh notice: ' + dashErr.message);
-      }
-    }
-
-    let completionMsg = 'Outreach Execution Completed (' + activeCampaignId + ')!\n\n' +
-      '• Successfully Processed: ' + successCount + '\n';
-    if (failCount > 0) {
-      completionMsg += '• Failed (Pre-Send): ' + failCount + ' (Check "Send Error" column for details)\n';
-    }
-    if (ambiguousFailCount > 0) {
-      completionMsg += '• Paused on Ambiguous Error (Auto-Retry Blocked): ' + ambiguousFailCount +
-        ' (Verify mailbox Sent/Drafts before clearing "Send Error")\n';
-    }
-    if (postWriteWarnCount > 0) {
-      completionMsg += '• Post-Dispatch Sheet Write Warnings: ' + postWriteWarnCount + ' (Dispatched safely; protected against retry)\n';
-    }
-    if (pausedByLimitCount > 0) {
-      completionMsg += '• Paused by Daily Send Limit: ' + pausedByLimitCount + ' (Remaining rows stay Queued for tomorrow)\n';
-    }
-    if (stoppedByTimeBudgetCount > 0) {
-      completionMsg += '• Paused safely near Apps Script runtime limit: ' + stoppedByTimeBudgetCount + ' (Run again to continue remaining Queued rows)\n';
-    }
-    if (blockedSuppressedCount > 0) {
-      completionMsg += '• Blocked by Suppression/Invalid Guard: ' + blockedSuppressedCount + '\n';
-    }
-    if (duplicateBlockedCount > 0) {
-      completionMsg += '• Blocked Duplicates: ' + duplicateBlockedCount + '\n';
-    }
-    if (blockedUncertainCount > 0) {
-      completionMsg += '• Paused by Interrupted/Ambiguous Guard: ' + blockedUncertainCount + ' (Verify mailbox before clearing "Send Error")\n';
-    }
-    if (otherCampaignReadyCount > 0) {
-      completionMsg += '• Excluded from other campaigns: ' + otherCampaignReadyCount + '\n';
-    }
-    if (failCount === 0 && ambiguousFailCount === 0 && pausedByLimitCount === 0 && stoppedByTimeBudgetCount === 0 && postWriteWarnCount === 0) {
-      completionMsg += '• All eligible active-campaign records processed cleanly.';
-    }
-
-    completionAlertTitle = 'Outreach Completed';
-    completionAlertBody = completionMsg;
   } finally {
-    try {
-      SpreadsheetApp.flush();
-    } catch (eFlushFinally) {}
-    try {
-      lock.releaseLock();
-    } catch (eUnlock) {}
+    // =========================================================================
+    // STEP E (Short ScriptLock): Write Batch Summary, Refresh Dashboard, Release Lease
+    // =========================================================================
+    if (ranBatchLoop || leaseHeld) {
+      const stepELock = LockService.getScriptLock();
+      const gotStepELock = stepELock.tryLock(10000);
+      try {
+        if (ranBatchLoop) {
+          const summaryAction = forceDrafts
+            ? 'OUTREACH_DRAFTS_CREATED'
+            : (isLiveSendRun ? 'OUTREACH_EMAILS_SENT' : 'OUTREACH_DRAFTS_CREATED');
+          const summaryStatus = ((failCount > 0 || ambiguousFailCount > 0) && successCount === 0)
+            ? 'ERROR'
+            : ((failCount > 0 || ambiguousFailCount > 0 || pausedByLimitCount > 0 || blockedSuppressedCount > 0 ||
+                duplicateBlockedCount > 0 || blockedUncertainCount > 0 || stoppedByTimeBudgetCount > 0 ||
+                stoppedByLeaseOrLockCount > 0 || postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
+          const summaryDetails = '[' + primaryClient + '] Processed: ' + successCount +
+            ', Failed(PreSend): ' + failCount +
+            (ambiguousFailCount > 0 ? (', Paused(AmbiguousError): ' + ambiguousFailCount) : '') +
+            (pausedByLimitCount > 0 ? (', Paused(Limit): ' + pausedByLimitCount) : '') +
+            (stoppedByTimeBudgetCount > 0 ? (', Paused(TimeBudget): ' + stoppedByTimeBudgetCount) : '') +
+            (stoppedByLeaseOrLockCount > 0 ? (', Paused(LockContention): ' + stoppedByLeaseOrLockCount) : '') +
+            (postWriteWarnCount > 0 ? (', PostWriteWarnings: ' + postWriteWarnCount) : '') +
+            (blockedSuppressedCount > 0 ? (', Blocked(Suppressed): ' + blockedSuppressedCount) : '') +
+            (duplicateBlockedCount > 0 ? (', Blocked(Duplicates): ' + duplicateBlockedCount) : '') +
+            (blockedUncertainCount > 0 ? (', Paused(InterruptedGuard): ' + blockedUncertainCount) : '') +
+            (otherCampaignReadyCount > 0 ? (', Excluded(Other Campaigns): ' + otherCampaignReadyCount) : '');
+
+          logSenderExecutionEvent_(
+            spreadsheet,
+            activeCampaignId,
+            summaryAction,
+            effectiveMode,
+            summaryStatus,
+            summaryDetails
+          );
+
+          try { SpreadsheetApp.flush(); } catch (eFlushSummary) {}
+
+          if (typeof updateDashboardForActiveCampaign === 'function' && typeof getStudioActiveCampaignId_ === 'function') {
+            try {
+              updateDashboardForActiveCampaign(getStudioActiveCampaignId_());
+            } catch (dashErr) {
+              Logger.log('Dashboard refresh notice: ' + dashErr.message);
+            }
+          }
+        }
+      } catch (stepEErr) {
+        Logger.log('Outreach finalization notice: ' + stepEErr.message);
+      } finally {
+        try { SpreadsheetApp.flush(); } catch (eFlushFinally) {}
+        try { releaseOutreachBatchLease_(batchRunId); } catch (eRelLease) {}
+        if (gotStepELock && stepELock.hasLock()) {
+          try { stepELock.releaseLock(); } catch (eStepEUnlock) {}
+        }
+      }
+    }
   }
 
   if (completionAlertBody) {
