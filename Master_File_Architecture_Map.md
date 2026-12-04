@@ -37,7 +37,7 @@
 * **Section 6 (`Email Deliverability Snapshot`):** Read-only metrics grid querying `EmailEvents` via `queryEmailDeliverabilityMetrics(clientFilter, campaignFilter)` directly from active filters (with scope switcher: `Match Control Panel Filters`, `All Campaigns for Selected Client`, or `Agency-Wide`), plus **`🔄 Refresh Stats`**, client/campaign-scoped **`⚡ Sync Events`** (`syncEmailDeliverabilityFromSidebar()`), and **`📊 Open Email Deliverability Tab`**.
 
 ### `Config.js` (Canonical Schema & App Definitions)
-* **Role:** Holds frozen `APP_CONFIG` containing model defaults, property key constants & endpoints for Search APIs (`Serper.dev`, `SearchAPI.io`, `SerpApi`, `Custom Search`) and B2B Contact DBs (`Apollo.io`, `Hunter.io`, `People Data Labs`, `Custom B2B`), canonical provider option lists (`searchProviders`, `b2bDbProviders`, `b2bAutoWaterfallOrder`), guardrail settings (`defaultApiReservationUsd: 0.30`), 2026 LLM + Search + B2B + Verifier + `'Gemini Search Grounding'` (`$0.014` per query) unit pricing rates, budget/credit alert defaults, and the 15 `sheetDefinitions` header schemas.
+* **Role:** Holds frozen `APP_CONFIG` containing model defaults, property key constants & endpoints for Search APIs (`Serper.dev`, `SearchAPI.io`, `SerpApi`, `Custom Search`) and B2B Company/Contact DBs (`Apollo.io` `/mixed_companies/search`, `/organizations/enrich`, `/mixed_people/api_search`, `/people/match`; `Hunter.io` `/discover`, `/companies/find`, `/email-finder`, `/domain-search`, `/email-verifier`; `People Data Labs` `/v5/company/search`, `/v5/company/enrich`, `/v5/company/clean`, `/v5/person/enrich`; `Custom B2B`), canonical provider option lists (`searchProviders`, `b2bDbProviders`, `b2bAutoWaterfallOrder`), guardrail defaults (`defaultApiReservationUsd: 0.30`), 2026 LLM + Search + B2B (`Apollo Company Search $0.000`, `Hunter Discover $0.000`, `PDL Company $0.100`, `People Data Labs $0.280`, etc.) + Verifier + `'Gemini Search Grounding'` (`$0.014` per query) pricing rates, and the 15 `sheetDefinitions` header schemas.
 
 ### `appsscript.json` (Apps Script Manifest & OAuth Scopes)
 * **Role:** Defines V8 runtime, `America/Vancouver` timezone, Stackdriver logging, and required OAuth scopes: `spreadsheets.currentonly`, `script.container.ui`, `script.external_request`, `script.scriptapp` (hourly trigger management), `gmail.send`, `gmail.compose`, and `https://mail.google.com/` (local Gmail draft promotion, DSN bounce parsing, `Message-ID` header capture, and reply polling).
@@ -51,8 +51,8 @@
 
 ### `GeminiProvider.js` (Google Gemini Engine & Resiliency Cascade)
 * **Role:** Connects to the Google Generative Language API (`v1beta`) using strictly client-scoped `GEMINI_API_KEY` (`CLIENT_{NAME}_GEMINI_API_KEY` for external clients, default key for `Growth Target`).
-* **Gemini 4 & 3.x Support + Resiliency:** Supports Gemini 4 (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`) and Gemini 3.x (`gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-2.5-flash` fallback cascade), omitting `temperature` on Gemini 4+, using `64K`/`32K` `maxOutputTokens`, `thinkingLevel: 'low'` + `thoughts`/`toolUse` token logging, live Google Search Grounding (`google_search: {}`) with fallback grounding retention, non-poisoning RPM `429` handling, and prose `[1]` JSON parsing fixes.
-* **Per-Request Budget Reservations & Grounding Billing:** Executes atomic pre-flight budget reservations inside `executeGeminiFetch_()` (`estimateGeminiRequestReserveUsd_()` using `Math.ceil(promptChars / 2)` + `maxOutputTokens` + 5-query `$0.070` grounding fee buffer when `enableGroundingTool` is enabled), forwards `groundingQueries: searchQueriesCount` and `reservationId` into `logApiUsage_()`, logs `200 OK` JSON `PARSE_ERROR`, and releases holds cleanly via `releaseApiBudgetReservation_()` on pre-fetch failures.
+* **Gemini 4 & 3.x Support, Bounded HTTP Timeouts & Resiliency:** Supports Gemini 4 (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`) and Gemini 3.x (`gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-2.5-flash` fallback cascade), omitting `temperature` on Gemini 4+, using `64K`/`32K` `maxOutputTokens`, `thinkingLevel: 'low'` + `thoughts`/`toolUse` token logging, live Google Search Grounding (`google_search: {}`) with fallback grounding retention, non-poisoning RPM `429` handling, and prose `[1]` JSON parsing fixes. Enforces bounded `timeoutSeconds` (`45s` Search Grounding / `40s` Standard JSON, clamped against remaining `MAX_ELAPSED_MS` `220s` runtime) on `UrlFetchApp.fetch()` so slow/stalled models fail fast and cascade cleanly instead of hitting Apps Script's 360s execution wall.
+* **Per-Request Budget Reservations & Grounding Billing:** Executes atomic pre-flight budget reservations inside `executeGeminiFetch_()` (`estimateGeminiRequestReserveUsd_()` using `Math.ceil(promptChars / 2)` + `maxOutputTokens` + 5-query `$0.070` grounding fee buffer when `enableGroundingTool` is enabled), forwards `groundingQueries: searchQueriesCount` and `reservationId` into `logApiUsage_()`, logs `200 OK` JSON `PARSE_ERROR` and timeout errors, and releases holds cleanly via `releaseApiBudgetReservation_()` on pre-fetch failures.
 
 ### `OpenAIProvider.js` (OpenAI Fallback Engine)
 * **Role:** Handles OpenAI requests (`gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini`, `o4-mini`, `o1-mini`) via the universal `/v1/responses` API and guarded Chat Completions fallback using strictly client-scoped `OPENAI_API_KEY` (`CLIENT_{NAME}_OPENAI_API_KEY` for external clients).
@@ -69,9 +69,9 @@
   * Automatically rebuilds via order-independent Column A span-grouped scan (`scanAllClientsTodayApiUsage_()`) on day rollover or `sheetLastRow` changes (deletions, clears, sorts, or external edits), and exposes `rebuildApiDailyLedger()` for manual cost edits.
   * On `ScriptLock` timeout, persists unlogged rows into individual `API_LOG_Q_{usageId}` Script Properties (with 1-hour cooldown `alertApiLogQueueFailure_()` email alerts on 500 KB quota errors), drains & deduplicates under lock, updates the ledger once per `usageId` after `SpreadsheetApp.flush()`, and deletes temporary queue keys only after flush + ledger update.
 * **Atomic Pre-Flight Budget Reservations & Strict Hard Caps:**
-  * `checkApiBudgetGuardrails_()` verifies effective spend (O(1) ledger + queued `API_LOG_Q_*` + active non-expired `3`-minute `API_BUDGET_RES_{clientKey}` holds), rejects whenever `requiredReserve > availableUsd` (never clamping down via `Math.min`), writes an in-flight hold under short `ScriptLock` before making a paid call (`{ reserveBudget: false }` strictly for `$0.00` audits/Apollo Search), and clears/releases holds via `logApiUsage_()` or `releaseApiBudgetReservation_()`.
+  * `checkApiBudgetGuardrails_()` verifies effective spend (O(1) ledger + queued `API_LOG_Q_*` + active non-expired `3`-minute `API_BUDGET_RES_{clientKey}` holds), rejects whenever `requiredReserve > availableUsd` (never clamping down via `Math.min`), writes an in-flight hold under short `ScriptLock` before making a paid call (`{ reserveBudget: false }` strictly for `$0.00` audits/Apollo Search/Hunter Discover), and clears/releases holds via `logApiUsage_()` or `releaseApiBudgetReservation_()`.
   * Enforces per-client daily spend hard caps (`CLIENT_{NAME}_DAILY_SPEND_CAP_USD` vs. local `DAILY_SPEND_CAP_USD`, including strict `$0.00` lockout) and fails closed on unresolved campaign/client ownership.
-* **Longest-Prefix Cost Engine & Grounding Fees:** Calculates USD costs via exact & longest-prefix match (Gemini 4/3.x + `'Gemini Search Grounding'` `$0.014`/query, Serper `$0.001`, SearchAPI.io `$0.004`, SerpApi `$0.015`, Apollo Search `$0.000`, Apollo.io `$0.020`, Hunter.io `$0.025`, Hunter Verifier `$0.011`, PDL `$0.280`, and Verifiers).
+* **Longest-Prefix Cost Engine & Grounding Fees:** Calculates USD costs via exact & longest-prefix match (Gemini 4/3.x + `'Gemini Search Grounding'` `$0.014`/query, Serper `$0.001`, SearchAPI.io `$0.004`, SerpApi `$0.015`, `Apollo Search` / `Apollo Company Search` `$0.000`, `Apollo.io` `$0.020`, `Hunter Discover` `$0.000`, `Hunter.io` `$0.025`, `Hunter Verifier` `$0.011`, `PDL Company` `$0.100`, `People Data Labs` `$0.280`, `Custom B2B` `$0.025`, and Verifiers).
 * **Multi-Provider Credit Checks & `$0.00` Audit (`runClientConnectionAndBudgetAudit`):** Supports `$0.00` balance/health checks for **ZeroBounce**, **MillionVerifier**, **NeverBounce**, **SearchAPI.io** (`/api/v1/me`), **SerpApi** (`/account.json`), **Apollo.io** (`/api/v1/auth/health`), **Hunter.io** (`/v2/account`), and **People Data Labs** (`/v5/company/clean`); dispatches 6-hour cooldown alerts (`checkVerifierBalanceAndAlert_()`, `notifyServiceCreditsExhausted_()`); and audits **Budget**, **AI**, **Search API**, **B2B DB**, **Email Verifier**, and **Sender** read-only without spending credits or exposing raw secrets.
 
 ---
@@ -94,15 +94,20 @@
 
 ## 5. Operational Pipeline, Agents, Outreach Relay & Email Deliverability Engine
 
-### `CompanyDiscovery.js` (Agent 1: Account Discovery)
-* **Role:** Executes AI-powered company discovery scoped to `clientName` and `campaignId` using Gemini/OpenAI and live Google Search Grounding. Enforces strict campaign-level discovery limits, inspects campaign focus/keywords/industry for ESG detection (decoupled from client/owner name), captures account evidence into Tab 12 (`Research Evidence`), populates Tab 11 (`Company Database` Col J = `Campaign ID`), and applies Scenario B multi-campaign deduplication.
+### `CompanyDiscovery.js` (Agent 1: Capability-Adaptive B2B + Search + AI Account Discovery)
+* **Role:** Executes client-isolated company discovery with **zero Email Verification** and non-overlapping task handoff across B2B Database, Search API, and Primary AI:
+  * **Stage 0 — Pre-Flight Ownership, Budget, AI Key & Suppression Gate (`validateDiscoveryPreRunGuardrails_()`, `runDiscoveryServiceCreditChecks_()`):** Reads `searchProvider`, `searchEndpoint`, `b2bDbProvider`, and `b2bDbEndpoint` from `Campaigns` Col AA (`Campaign Config JSON`, with direct sheet fallback), verifies `Client / Owner` fail-closed, validates `checkApiBudgetGuardrails_(..., { reserveBudget: false })` and the client's Primary AI key before spending Search/B2B credits, loads active domain exclusions from `Lists & Settings` (`Suppression - Domain`, `Suppression - Competitor Domain`, `Suppression - Internal Exclusion`), and runs `$0.00` pre-run Search/B2B credit checks.
+  * **Stage 1 — B2B Database Company Discovery (`fetchDiscoveryB2bCandidates_()`):** Sources verified ICP accounts first via **`Apollo.io`** (`POST /api/v1/mixed_companies/search`, `$0.00` w/ automatic tag-broadening retry), **`Hunter.io`** (`POST /v2/discover`, `$0.00`), **`People Data Labs`** (`POST /v5/company/search`, `$0.100`/returned record w/ atomic pre-fetch budget reservation & `$0.05` AI budget reserve safeguard), **`Auto Waterfall (Apollo -> Hunter -> PDL)`**, or **`Custom HTTPS`** (`$0.025`). Filters out existing campaign companies and suppressed domains immediately.
+  * **Stage 2 — Search API Trigger & Gap Discovery (`fetchDiscoverySearchContext_()`):** Runs `1–2` compact queries via `Serper.dev`, `SearchAPI.io`, `SerpApi`, or `Custom Search` (using Serper Free Tier–safe `site:domain` + keyword queries with zero `@domain` patterns). If B2B already filled `remainingNeeded`, Search API runs batched `site:` trigger queries strictly for news/evidence URLs; if B2B is `None`/short/exhausted, it adds an ICP discovery query. Reserves exact unit rates before `UrlFetchApp.fetch()` and logs `1` unit with `reservationId`.
+  * **Stage 3 — Primary AI Evaluation, Scoring & Gap-Filling (`executeAiDiscoveryCall_()`):** Calls `callAI()` once per run. Passes **`enableWebSearch: false`** whenever Search API returned live web results (skipping redundant AI grounding/web_search fees, 20K grounding context holds, and Free-Tier 429 retries), and automatically enables **`enableWebSearch: true`** when Search API is `None`/empty/exhausted. Only logs grounding bypass warnings (`checkAndLogDiscoveryGroundingBypass_()`) when `enableWebSearch: true` was requested.
+  * **Out-of-Credits Auto-Bypass & Persistence:** Circuit-breaks exhausted optional B2B/Search services mid-run without halting, dispatches 6h cooldown `notifyServiceCreditsExhausted_()` alerts, logs `OUT_OF_CREDITS_BYPASS` / `SERVICE_BYPASSED` / `SUPPRESSION_EXCLUDED` / `BUDGET_CAP_REACHED` to canonical 6-col `Execution Logs`, preserves verified B2B firmographics, enforces total `Discovery Limit` and Scenario B + parent/subsidiary deduplication, normalizes `ESG Reporting Maturity` and `eValuater Solution Fit` strictly to allowed dropdowns, and populates Tabs 11 (`Company Database`), 6 (`Company Intelligence`), and 12 (`Research Evidence`).
 
 ### `PersonaMapper.js` (Agent 2: Capability-Adaptive Persona, Search, B2B & Email Engine)
 * **Role:** Executes a unified, capability-adaptive 5-stage funnel (`executePersonaMapperBatch_()`) across **all 8 client tool stacks** (Full Stack, Search+Verifier, Search+B2B, B2B+Verifier, Search-only, B2B-only, Verifier-only, or AI-only) with zero halts on missing or exhausted optional services:
-  * **Pre-Flight & Exact Unit Budget Reservations:** Uses `{ reserveBudget: false }` for `validatePersonaPreRunGuardrails_()` and `$0.00` `callApolloPeopleSearch_()`, reserves exact per-unit rates right before `UrlFetchApp.fetch()` across Search APIs (`Serper $0.001`, `SearchAPI.io $0.004`, `SerpApi $0.015`, `Custom Search $0.002`), B2B DBs (`Apollo Match $0.020`, `Hunter $0.025`, `PDL $0.280`, `Custom B2B $0.025`), and Email Verifiers (`ZeroBounce $0.007`, `MillionVerifier $0.003`, `NeverBounce $0.008`, `Custom HTTPS $0.005`), passes `reservationId` into every `logApiUsage_()` call, and releases holds via `releaseApiBudgetReservation_()` on errors.
-  * **Stage 1A — Multi-Search Engine (`fetchPersonaSearchContext_`):** Supports `Serper.dev`, `SearchAPI.io`, `SerpApi`, `Custom HTTPS`, and `None (AI Grounding Only)` via `resolveClientScopedSecret_` (`site:linkedin.com/in` candidate discovery + `"@domain"` / leadership email clues).
+  * **Pre-Flight, Rest Timeouts & Exact Unit Budget Reservations:** Uses `{ reserveBudget: false }` for `validatePersonaPreRunGuardrails_()` and `$0.00` `callApolloPeopleSearch_()`, enforces `timeoutSeconds: 30` across Search/B2B/Verifier `UrlFetchApp.fetch()` calls, reserves exact per-unit rates right before `UrlFetchApp.fetch()` across Search APIs (`Serper $0.001`, `SearchAPI.io $0.004`, `SerpApi $0.015`, `Custom Search $0.002`), B2B DBs (`Apollo Match $0.020`, `Hunter $0.025`, `PDL $0.280`, `Custom B2B $0.025`), and Email Verifiers (`ZeroBounce $0.007`, `MillionVerifier $0.003`, `NeverBounce $0.008`, `Custom HTTPS $0.005`), passes `reservationId` into every `logApiUsage_()` call, and releases holds via `releaseApiBudgetReservation_()` on errors.
+  * **Stage 1A — Multi-Search Engine (`fetchPersonaSearchContext_`):** Supports `Serper.dev`, `SearchAPI.io`, `SerpApi`, `Custom HTTPS`, and `None (AI Grounding Only)` via `resolveClientScopedSecret_` using Serper Free Tier–safe `site:linkedin.com/in` candidate queries and `site:domain` leadership/contact/email queries (zero `@domain` operators; extracts published `@domain` clues from snippets).
   * **Stage 1B — B2B Discovery (`fetchB2bStage1Discovery_`):** Runs Apollo **0-credit** `mixed_people/api_search` (`has_email` gating; unlocks top 1–2 candidates via `people/match` when Search = `None` so AI sees real full names & titles), or Hunter `domain-search` when Search = `None` and Apollo is absent—caching enriched profiles so Stage 3 pays zero extra credits.
-  * **Stage 2 — Anti-Hallucination & Pre-Spend Gates:** `isValidRealPersonName_()` rejects role placeholders; `sanitizeVerifiedLinkedInUrl_()` & `sanitizeHttpUrl_()` eliminate ungrounded/404 links; deduplicates per Campaign ID across LinkedIn URL, Business Email, and Name+Company before spending paid B2B/Verifier credits; enforces `Lists & Settings` suppressions and `isB2bCompanyMatch_()` stale-job cross-checks.
+  * **Stage 2 — Non-Overlapping AI Handoff & Pre-Spend Gates:** Runs `executeAiCall_()` with **`enableWebSearch: false`** whenever Stage 1 Search API (`linkedinResults`) or B2B DB (`candidates`) already retrieved real named candidates (avoiding redundant AI grounding/web_search fees & Free-Tier 429s), and keeps **`enableWebSearch: true`** when Stage 1 returned none (logging grounding bypass warnings only when `enableWebSearch: true` was requested). Applies `isValidRealPersonName_()`, `sanitizeVerifiedLinkedInUrl_()`, `sanitizeHttpUrl_()`, Campaign ID deduplication, `Lists & Settings` suppressions, and `isB2bCompanyMatch_()` stale-job cross-checks before spending paid B2B/Verifier credits.
   * **Stage 3 & 4 — Cost-Ordered Waterfall & Zero Double-Verification (`prepareEmailIntelligence_`):**
     1. Checks `$0.00` Domain-Pattern Memory (across `Persona Leads` & `Prospect Review Queue`) or Published Web Email + Email Verifier first -> if `valid`, **skips B2B DB**.
     2. Else queries selected B2B DB (`Apollo.io` w/ `reveal_personal_emails: false` & `reveal_phone_number: false`, `Hunter.io`, `People Data Labs` w/ `required: 'emails'`, `min_likelihood: 6` & Free-tier obfuscation guard, `Auto Waterfall`, or `Custom HTTPS`) -> if B2B returns an explicitly verified match (`Apollo verified` / `Hunter valid` / `accept_all`), **skips Email Verifier**.
@@ -204,13 +209,13 @@
 13. **`Agent Settings`** *(4 Cols — Auto-Filtered by Active Client / Owner Col A)*
     * `Category`, `Setting Key`, `Value`, `Status / Description`. Holds `Growth Target` defaults (24 rows) + auto-generated `"Client: {Name}"` blocks (21 rows per active external client covering AI, Search APIs, B2B DBs, Verifiers, Sequencers, Gmail Relay, Microsoft 365, and editable per-client `DAILY_SPEND_CAP_USD`, `MIN_VERIFIER_CREDITS`, and `DAILY_SEND_LIMIT`).
 14. **`Execution Logs`** *(6 Canonical Cols `A:F` — Auto-Filtered by Active Campaign ID)*
-    * Timestamped pipeline execution audits (`Timestamp`, `Campaign ID`, `Action`, `Target`, `Status`, `Details`), including `OUT_OF_CREDITS_BYPASS`, `SERVICE_BYPASSED`, `DISPATCH_AMBIGUOUS_PAUSED`, and `OUTREACH_INFLIGHT_RECOVERED` warnings.
+    * Timestamped pipeline execution audits (`Timestamp`, `Campaign ID`, `Action`, `Target`, `Status`, `Details`), including `OUT_OF_CREDITS_BYPASS`, `SERVICE_BYPASSED`, `SUPPRESSION_EXCLUDED`, `DISPATCH_AMBIGUOUS_PAUSED`, and `OUTREACH_INFLIGHT_RECOVERED` warnings.
 15. **`Lists & Settings`** *(3 Cols: `List name`, `Value`, `Active status`)*
     * Client registry (`Client - Account` pinned cleanly at the top: `Growth Target` -> Active A–Z -> Inactive A–Z) + Whitelist and Suppression rules (`Suppression - Domain`, `Suppression - Email` [incl. auto-suppressed invalid/hard-bounced emails], `Suppression - Competitor Domain`, `Suppression - Opt-Out Email` [incl. opt-out replies], `Suppression - Internal Exclusion`).
 
 ---
 
-## Capability-Adaptive Persona Mapping & Deliverability Flow
+## Capability-Adaptive Discovery, Persona Mapping & Deliverability Flow
 
     [User / ControlPanel.html / Top Menu Trigger]
                      │  (Selects Client/Owner -> Cascading Campaign + Search/B2B/Verifier/Sender + $0.00 Dry-Run Audit)
@@ -220,19 +225,31 @@
         └───────────────────────┘     & Updates Native Auto-Filters across Operational Tabs + EmailEvents.
                      │
                      ▼
-        ┌───────────────────────┐
-        │  CompanyDiscovery.js  │ ──> Agent 1: Discovers target accounts + ESG/Need signals
-        └───────────────────────┘     (Respects Discovery Limit, O(1) Budget Ledger/Reserves & Campaign Dedup).
+        ┌───────────────────────────────────────────────────────────────────────┐
+        │   CompanyDiscovery.js (Agent 1: Non-Overlapping B2B + Search + AI)    │
+        ├───────────────────────────────────────────────────────────────────────┤
+        │ • Stage 0: O(1) Budget Cap & AI Key Gate + Suppressed Domains Load +  │
+        │   $0.00 Pre-Run Balance Checks (Zero Email Verification).             │
+        │ • Stage 1 (B2B DB): Apollo Company Search ($0.00) / Hunter Discover   │
+        │   ($0.00) / PDL Company Search ($0.100/rec) / Custom HTTPS.           │
+        │ • Stage 2 (Search API): 1-2 Free-Tier-safe site:/keyword queries for  │
+        │   buying triggers & gap-fill (exact unit budget reservations).        │
+        │ • Stage 3 (Primary AI): EnableWebSearch=false when Search hit, true   │
+        │   fallback when absent (40s/45s bounded Gemini timeouts & cascade).   │
+        │ • Stage 4: Merges B2B firmographics, enforces Discovery Limit &       │
+        │   Scenario B dedup, writes Tabs 6, 11, 12 + Execution Logs.           │
+        └───────────────────────────────────────────────────────────────────────┘
                      │
                      ▼
         ┌───────────────────────────────────────────────────────────────────────┐
-        │             PersonaMapper.js (Capability-Adaptive 5-Stage Funnel)     │
+        │             PersonaMapper.js (Agent 2: 5-Stage Funnel)                │
         ├───────────────────────────────────────────────────────────────────────┤
         │ • Stage 0: Checks O(1) Budget Hard Cap & AI Key; reserves exact unit  │
-        │   costs per Search/B2B/Verifier HTTP call & LLM tokens/grounding.     │
-        │ • Stage 1: Multi-Search (Serper / SearchAPI.io / SerpApi / Custom) +  │
+        │   costs per Search/B2B/Verifier HTTP call (30s REST timeouts).        │
+        │ • Stage 1: Free-Tier-safe Search API (site:linkedin.com/in & site:) + │
         │   B2B Discovery (Apollo 0-cr Search / Hunter Domain Search if Search  │
-        │   = None) + AIProvider.js (Gemini 4/3.x Grounding or OpenAI).         │
+        │   = None) + AIProvider.js (WebSearch OFF when Stage 1 found candidates│
+        │   or ON fallback when empty).                                         │
         │ • Stage 2: Real-name & URL sanitization, Campaign Dedup & Suppression.│
         │ • Stage 3-4: Zero Double-Verification Cost-Ordered Waterfall:         │
         │     1. Domain-Pattern Memory / Public Email + Verifier (if valid ->   │
