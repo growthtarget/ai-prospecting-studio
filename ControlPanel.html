@@ -1,0 +1,2326 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_top">
+    <style>
+      * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      body { margin: 0; padding: 12px; background: #f8f9fa; color: #202124; font-size: 13px; }
+      .card { background: #fff; border: 1px solid #dadce0; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(60,64,67,0.08); }
+      .header-title { font-size: 15px; font-weight: 700; color: #174ea6; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+      .field { margin-bottom: 10px; }
+      label { display: block; font-size: 11px; font-weight: 600; color: #5f6368; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.3px; }
+      select, input[type="text"], input[type="number"], textarea { width: 100%; padding: 7px 9px; border: 1px solid #dadce0; border-radius: 4px; font-size: 12px; color: #202124; background: #fff; }
+      select:focus, input:focus, textarea:focus { outline: none; border-color: #1a73e8; }
+      textarea { resize: vertical; min-height: 48px; }
+      .checkbox-grid { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 6px; }
+      .checkbox-item { display: flex; align-items: flex-start; font-size: 12px; color: #3c4043; cursor: pointer; }
+      .checkbox-item input { margin-right: 6px; margin-top: 2px; }
+      .section-toggle { font-size: 12px; font-weight: 700; color: #3c4043; padding: 8px 0; border-bottom: 1px solid #eee; margin-top: 8px; margin-bottom: 8px; display: flex; justify-content: space-between; cursor: pointer; user-select: none; }
+      .btn { display: block; width: 100%; padding: 9px; font-size: 12px; font-weight: 600; text-align: center; border-radius: 4px; border: none; cursor: pointer; transition: background 0.2s, opacity 0.2s; margin-top: 6px; }
+      .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+      .btn-primary { background: #1a73e8; color: #fff; }
+      .btn-primary:hover:not(:disabled) { background: #1557b0; }
+      .btn-success { background: #1e8e3e; color: #fff; }
+      .btn-success:hover:not(:disabled) { background: #188038; }
+      .btn-secondary { background: #fff; color: #174ea6; border: 1px solid #dadce0; }
+      .btn-secondary:hover:not(:disabled) { background: #f1f3f4; }
+      .btn-audit { background: #e8f0fe; color: #174ea6; border: 1px solid #d2e3fc; }
+      .btn-audit:hover:not(:disabled) { background: #d2e3fc; }
+      .btn-icon { width: auto; display: inline-block; padding: 4px 8px; font-size: 11px; margin-top: 0; }
+      .row { display: flex; gap: 8px; }
+      .row .field { flex: 1; }
+      .status { font-size: 11px; padding: 8px; border-radius: 4px; margin-top: 8px; display: none; line-height: 1.4; word-break: break-word; }
+      .status.info { display: block; background: #e8f0fe; color: #174ea6; border: 1px solid #d2e3fc; }
+      .status.success { display: block; background: #e6f4ea; color: #137333; border: 1px solid #ceead6; }
+      .status.warn { display: block; background: #fef7e0; color: #b06000; border: 1px solid #fde293; }
+      .status.error { display: block; background: #fce8e6; color: #c5221f; border: 1px solid #fad2cf; }
+      .hint { font-size: 11px; color: #5f6368; margin-top: 3px; font-style: italic; }
+      .client-badge { font-size: 11px; padding: 5px 8px; border-radius: 4px; margin-top: 5px; line-height: 1.35; }
+      .client-badge.local { background: #e6f4ea; color: #137333; border: 1px solid #ceead6; }
+      .client-badge.external { background: #e8f0fe; color: #174ea6; border: 1px solid #d2e3fc; }
+      .budget-pill { font-size: 11px; padding: 6px 8px; border-radius: 4px; margin-bottom: 8px; line-height: 1.35; background: #f1f3f4; color: #3c4043; border: 1px solid #dadce0; }
+      .budget-pill.ok { background: #e6f4ea; color: #137333; border-color: #ceead6; }
+      .budget-pill.warn { background: #fef7e0; color: #b06000; border-color: #fde293; }
+      .budget-pill.over { background: #fce8e6; color: #c5221f; border-color: #fad2cf; font-weight: 600; }
+      .audit-box { display: none; margin-top: 8px; border: 1px solid #dadce0; border-radius: 6px; padding: 8px; background: #f8f9fa; font-size: 11px; line-height: 1.4; }
+      .audit-row { padding: 4px 0; border-bottom: 1px solid #eceff1; word-break: break-word; }
+      .audit-row:last-child { border-bottom: none; padding-bottom: 0; }
+      .audit-tag { font-weight: 700; }
+      .audit-tag.pass { color: #137333; }
+      .audit-tag.warn { color: #b06000; }
+      .audit-tag.info { color: #174ea6; }
+      .audit-tag.fail { color: #c5221f; }
+      .new-client-box { display: none; background: #f1f3f4; border: 1px solid #dadce0; border-radius: 6px; padding: 8px; margin-top: 6px; }
+      .new-client-actions { display: flex; gap: 6px; margin-top: 6px; }
+      .new-client-actions .btn { margin-top: 0; padding: 6px 10px; font-size: 11px; }
+      hr { border: 0; border-top: 1px solid #eee; margin: 12px 0; }
+      .subheading { font-weight: 700; font-size: 11px; color: #174ea6; text-transform: uppercase; margin: 8px 0 6px 0; }
+      .custom-needs-container { background: #f1f3f4; border: 1px dashed #c6c9cc; border-radius: 6px; padding: 10px; margin-top: 10px; }
+      .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-top: 8px; }
+      .kpi-tile { background: #f8f9fa; border: 1px solid #dadce0; border-radius: 6px; padding: 7px 8px; text-align: center; }
+      .kpi-tile.wide { grid-column: span 2; }
+      .kpi-label { font-size: 10px; font-weight: 700; color: #5f6368; text-transform: uppercase; }
+      .kpi-val { font-size: 16px; font-weight: 700; color: #174ea6; margin-top: 2px; }
+      .kpi-val.good { color: #137333; }
+      .kpi-val.warn { color: #b06000; }
+      .kpi-val.bad { color: #c5221f; }
+      .deliv-meta { font-size: 11px; color: #5f6368; margin-top: 8px; line-height: 1.4; background: #f1f3f4; padding: 6px 8px; border-radius: 4px; }
+    </style>
+  </head>
+  <body>
+    <!-- Client-First Cascading Campaign Selection Header -->
+    <div class="card">
+      <div class="header-title">
+        <span>Campaign Control</span>
+        <button id="btnRefreshCampaigns" class="btn btn-secondary btn-icon" onclick="refreshCampaigns()" title="Reload campaigns & client list">🔄 Refresh</button>
+      </div>
+
+      <div class="field">
+        <label for="departmentOwner">Client / Owner</label>
+        <select id="departmentOwner" onchange="onClientOwnerChanged()"></select>
+        <div id="newClientBox" class="new-client-box">
+          <label for="newClientNameInput">New Client / Brand Name</label>
+          <input type="text" id="newClientNameInput" placeholder="e.g. Acme Corp">
+          <div class="new-client-actions">
+            <button type="button" id="btnAddClientSave" class="btn btn-primary" onclick="confirmAddNewClient()">Save Client</button>
+            <button type="button" id="btnAddClientCancel" class="btn btn-secondary" onclick="cancelAddNewClient()">Cancel</button>
+          </div>
+        </div>
+        <div id="clientScopeBadge" class="client-badge local"></div>
+      </div>
+
+      <div class="field">
+        <label for="campaignSelect">Active Campaign</label>
+        <select id="campaignSelect" onchange="onCampaignSelected()">
+          <option value="__NEW_CAMPAIGN__">+ Create New Campaign...</option>
+        </select>
+        <div id="campaignFilterHint" class="hint"></div>
+      </div>
+
+      <div class="row">
+        <div class="field">
+          <label for="campaignIdInput">Campaign ID</label>
+          <input type="text" id="campaignIdInput" placeholder="e.g. CMP-005">
+        </div>
+        <div class="field">
+          <label for="campaignNameInput">Campaign Name</label>
+          <input type="text" id="campaignNameInput" placeholder="e.g. Energy US">
+        </div>
+      </div>
+    </div>
+
+    <!-- 1. Target Company & Persona Profile -->
+    <div class="card">
+      <div class="section-toggle" onclick="toggleSection('secTargeting')">
+        <span>1. Targeting & Criteria Profile</span>
+        <span id="iconTargeting">▼</span>
+      </div>
+      <div id="secTargeting">
+        <div class="field">
+          <label for="targetCountriesSelect">Target Countries / Regions</label>
+          <select id="targetCountriesSelect" onchange="onTargetCountriesChanged()">
+            <option value="Canada Only">Canada Only</option>
+            <option value="United States & Canada" selected>United States &amp; Canada</option>
+            <option value="United States Only">United States Only</option>
+            <option value="Sweden, Norway, Denmark">Sweden, Norway, Denmark</option>
+            <option value="United Kingdom & Europe">United Kingdom &amp; Europe</option>
+            <option value="Global">Global</option>
+            <option value="__CUSTOM_COUNTRY__">+ Custom Country / Region...</option>
+          </select>
+          <div id="customCountriesBox" class="new-client-box">
+            <label for="targetCountriesCustomInput">Custom Countries / Regions</label>
+            <input type="text" id="targetCountriesCustomInput" placeholder="e.g. Alberta & Ontario, Canada or Germany & UK">
+          </div>
+        </div>
+        <div class="field">
+          <label for="targetIndustriesSelect">Target Industries</label>
+          <select id="targetIndustriesSelect" onchange="onTargetIndustriesChanged()">
+            <option value="Energy, CleanTech & Utilities">Energy, CleanTech &amp; Utilities</option>
+            <option value="Freight & Logistics, Industrial Equipment" selected>Freight &amp; Logistics, Industrial Equipment</option>
+            <option value="Manufacturing, Industrial, BioTech">Manufacturing, Industrial, BioTech</option>
+            <option value="Financial Services / FinTech SaaS">Financial Services / FinTech SaaS</option>
+            <option value="Retail & Consumer Goods">Retail &amp; Consumer Goods</option>
+            <option value="__CUSTOM_INDUSTRY__">+ Custom Industry...</option>
+          </select>
+          <div id="customIndustriesBox" class="new-client-box">
+            <label for="targetIndustriesCustomInput">Custom Target Industries</label>
+            <input type="text" id="targetIndustriesCustomInput" placeholder="e.g. Mining, Oil & Gas, Clean Hydrogen">
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label for="companySizeSelect">Company Size (FTEs)</label>
+            <select id="companySizeSelect" onchange="onCompanySizeChanged()">
+              <option value="10 - 50 employees">10 - 50 employees</option>
+              <option value="50 - 250 employees" selected>50 - 250 employees</option>
+              <option value="250 - 1000 employees">250 - 1000 employees</option>
+              <option value="1000+ Enterprise">1000+ Enterprise</option>
+              <option value="__CUSTOM_SIZE__">+ Custom Company Size...</option>
+            </select>
+            <div id="customCompanySizeBox" class="new-client-box">
+              <label for="companySizeCustomInput">Custom Company Size</label>
+              <input type="text" id="companySizeCustomInput" placeholder="e.g. 100 - 500 employees">
+            </div>
+          </div>
+          <div class="field">
+            <label for="companyLimit">Discovery Limit</label>
+            <input type="number" id="companyLimit" list="limitPresets" value="5" min="1" max="50">
+            <datalist id="limitPresets">
+              <option value="3">
+              <option value="5">
+              <option value="10">
+              <option value="25">
+              <option value="50">
+            </datalist>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="field">
+            <label for="researchDepth">Research Depth</label>
+            <select id="researchDepth">
+              <option value="Standard">Standard (Fast Website & Title Match)</option>
+              <option value="Deep Persona" selected>Deep Persona (LinkedIn Activity, Talks & Quotes)</option>
+              <option value="Comprehensive / Forensic">Comprehensive / Forensic (CSRD, Scope 3 & Disclosures)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="evidencePeriodMonths">Evidence Period</label>
+            <select id="evidencePeriodMonths">
+              <option value="6">Last 6 Months</option>
+              <option value="12" selected>Last 12 Months</option>
+              <option value="24">Last 24 Months</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="field">
+            <label for="minCompanyScore">Min Company Score</label>
+            <select id="minCompanyScore">
+              <option value="70">70 (Broad Discovery)</option>
+              <option value="75">75 (Balanced)</option>
+              <option value="80" selected>80 (Strict ICP Qualification)</option>
+              <option value="85">85 (Very High Fit Only)</option>
+              <option value="90">90 (Top Priority Only)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="minPersonaScore">Min Persona Fit</label>
+            <select id="minPersonaScore">
+              <option value="75">75 (Standard Match)</option>
+              <option value="80">80 (Direct Title Match)</option>
+              <option value="85" selected>85 (Auto-Approval Threshold)</option>
+              <option value="90">90 (Executive Buyer Only)</option>
+              <option value="95">95 (C-Suite Only)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="targetTitles">Target Persona Titles</label>
+          <textarea id="targetTitles" placeholder="e.g. VP Procurement; Head of Supply Chain; Director of Energy Operations"></textarea>
+        </div>
+        <div class="field">
+          <label for="campaignFocus">Campaign Focus / Objective Hook</label>
+          <input type="text" id="campaignFocus" placeholder="e.g. Clean power transition audits and supplier ESG reporting">
+        </div>
+        <div class="field">
+          <label for="searchKeywords">Additional Search Keywords</label>
+          <input type="text" id="searchKeywords" placeholder="e.g. Scope 1-3, CleanTech, renewable energy procurement, CSRD">
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. Business Needs & Buying Triggers -->
+    <div class="card">
+      <div class="section-toggle" onclick="toggleSection('secIntelligence')">
+        <span>2. Business Needs & Buying Triggers</span>
+        <span id="iconIntelligence">▼</span>
+      </div>
+      <div id="secIntelligence">
+        <label style="color:#174ea6; font-weight:700;">Standard ESG Signals</label>
+        <div class="checkbox-grid">
+          <label class="checkbox-item"><input type="checkbox" id="incEsgObligations" checked> ESG Reporting Obligations (CSRD/GRI)</label>
+          <label class="checkbox-item"><input type="checkbox" id="incEsgMaturity" checked> ESG Reporting Maturity</label>
+          <label class="checkbox-item"><input type="checkbox" id="incSupplyChain" checked> Supply Chain Complexity</label>
+          <label class="checkbox-item"><input type="checkbox" id="incScope3" checked> Scope 3 & Value-Chain Data Exposure</label>
+          <label class="checkbox-item"><input type="checkbox" id="incDataChallenges" checked> Sustainability Data Management Needs</label>
+          <label class="checkbox-item"><input type="checkbox" id="incDigital" checked> Digital Transformation / AI Signals</label>
+          <label class="checkbox-item"><input type="checkbox" id="incEsgGovernance" checked> ESG Board Oversight & Governance</label>
+          <label class="checkbox-item"><input type="checkbox" id="incTriggers" checked> Commercial & Leadership Triggers</label>
+          <label class="checkbox-item"><input type="checkbox" id="incEvaluater" checked> eValuater / EvA Solution Fit</label>
+        </div>
+
+        <!-- Custom Manual Business Needs -->
+        <div class="custom-needs-container">
+          <label for="customBusinessNeeds" style="color:#202124; font-weight:700;">Manual Business Needs & Triggers</label>
+          <div class="hint" style="margin-bottom:6px;">Define specific pain points, software migrations, or buying triggers for this campaign:</div>
+
+          <div class="field" style="margin-bottom:6px;">
+            <select id="presetNeedSelect" onchange="applyDepartmentPreset(this.value)">
+              <option value="">-- Quick Load Pain-Point Preset (Optional) --</option>
+              <option value="procurement">Procurement & Supply Chain (Vendor Risk, Questionnaire Drag, Tier-1 Audits)</option>
+              <option value="cybersecurity">Cybersecurity & IT (SOC 2, ISO 27001, AWS Migration)</option>
+              <option value="enterprise_saas">Enterprise SaaS (Legacy ERP Migration, API Modernization)</option>
+              <option value="fintech">FinTech & Banking (Banking Regulations, AML, Payment Compliance)</option>
+              <option value="hr_talent">HR & People Ops (Engineering Backlog, High Churn, Remote Scale)</option>
+            </select>
+          </div>
+
+          <textarea id="customBusinessNeeds" rows="3" oninput="onCustomBusinessNeedsInput()" placeholder="e.g.
+- High vendor questionnaire drop-off rate during procurement audits
+- Managing Scope 3 vendor emissions and Tier-1 ESG supply chain transparency
+- Eliminating manual spreadsheet follow-ups with suppliers"></textarea>
+          <div class="hint">The AI uses these criteria to qualify companies and craft personalized outreach angles.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. Scoring Weights & Automation Settings -->
+    <div class="card">
+      <div class="section-toggle" onclick="toggleSection('secWeights')">
+        <span>3. Opportunity Weights & Automation</span>
+        <span id="iconWeights">▶</span>
+      </div>
+      <div id="secWeights" style="display:none;">
+        <div class="subheading">Opportunity Fit Weights</div>
+        <div class="row">
+          <div class="field">
+            <label for="weightEsgReporting">ESG Reporting</label>
+            <input type="text" id="weightEsgReporting" value="20%">
+          </div>
+          <div class="field">
+            <label for="weightSupplyChain">Supply Chain</label>
+            <input type="text" id="weightSupplyChain" value="15%">
+          </div>
+          <div class="field">
+            <label for="weightDataChallenges">Data Needs</label>
+            <input type="text" id="weightDataChallenges" value="15%">
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label for="weightDigital">Digital / AI</label>
+            <input type="text" id="weightDigital" value="15%">
+          </div>
+          <div class="field">
+            <label for="weightTriggers">Triggers</label>
+            <input type="text" id="weightTriggers" value="20%">
+          </div>
+          <div class="field">
+            <label for="weightEvaluaterFit">Solution Fit</label>
+            <input type="text" id="weightEvaluaterFit" value="15%">
+          </div>
+        </div>
+
+        <div class="subheading">Email Priority Scoring & Dispatch Rules</div>
+        <div class="row">
+          <div class="field">
+            <label for="minEmailPriorityScore">Min Email Priority</label>
+            <input type="number" id="minEmailPriorityScore" value="80" min="50" max="100">
+          </div>
+          <div class="field">
+            <label for="weightEmailCompanyScore">Company Weight</label>
+            <input type="text" id="weightEmailCompanyScore" value="40%">
+          </div>
+        </div>
+        <div class="row">
+          <div class="field">
+            <label for="weightEmailPersonaFit">Persona Weight</label>
+            <input type="text" id="weightEmailPersonaFit" value="35%">
+          </div>
+          <div class="field">
+            <label for="weightEmailBuyingSignal">Signals Weight</label>
+            <input type="text" id="weightEmailBuyingSignal" value="25%">
+          </div>
+        </div>
+        <div class="checkbox-grid" style="margin-top:6px;">
+          <label class="checkbox-item"><input type="checkbox" id="humanApprovalRequired" checked> Human Approval Required Before Dispatch</label>
+          <label class="checkbox-item"><input type="checkbox" id="autoSendEnabled"> Auto-Send Enabled (Dispatches when Approved)</label>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. AI Engine & Provider Config -->
+    <div class="card">
+      <div class="section-toggle" onclick="toggleSection('secAI')">
+        <span>4. AI Engine & Model Config</span>
+        <span id="iconAI">▶</span>
+      </div>
+      <div id="secAI" style="display:none;">
+        <div class="field">
+          <label for="aiProviderSelect">AI Provider</label>
+          <select id="aiProviderSelect" onchange="onProviderChanged()">
+            <option value="GEMINI" selected>Google Gemini (Search Grounding & Fast)</option>
+            <option value="OPENAI">OpenAI (GPT-4o / 4.1)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="aiModelSelect">AI Model Name</label>
+          <select id="aiModelSelect" onchange="onAiModelSelectChanged()"></select>
+          <div id="customAiModelBox" class="new-client-box">
+            <label for="aiModelCustomInput">Custom AI Model ID</label>
+            <input type="text" id="aiModelCustomInput" placeholder="e.g. gemini-4-hydrogen or gpt-4.1">
+          </div>
+          <div id="aiModelHint" class="hint">Supports Gemini 4 &amp; Gemini 3.x with Search Grounding and cost-aware automatic model cascading.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5. Search, B2B Database, Email Verification & Sender Profile -->
+    <div class="card">
+      <div class="section-toggle" onclick="toggleSection('secEmail')">
+        <span>5. Search, B2B DB, Verifier &amp; Sender</span>
+        <span id="iconEmail">▼</span>
+      </div>
+      <div id="secEmail">
+        <div class="subheading">Search API (Live LinkedIn &amp; Domain Pre-Search)</div>
+        <div class="field">
+          <label for="searchProviderSelect">Search API Provider</label>
+          <select id="searchProviderSelect" onchange="onSearchChanged()">
+            <option value="None (AI Grounding Only)" selected>None (AI Grounding Only)</option>
+            <option value="Serper.dev (Google Search)">Serper.dev (Google Search — $0.001/query)</option>
+            <option value="SearchAPI.io (Google Search)">SearchAPI.io (Google Search)</option>
+            <option value="SerpApi (Google Search)">SerpApi (Google Search)</option>
+            <option value="Custom HTTPS">Custom HTTPS Search Endpoint</option>
+          </select>
+          <div class="hint" id="searchHint">AI Grounding (or Apollo 0-credit Search if configured) will handle persona discovery.</div>
+        </div>
+        <div class="field" id="searchEndpointField" style="display:none;">
+          <label for="searchEndpointInput">Custom Search HTTPS Endpoint</label>
+          <input type="text" id="searchEndpointInput" placeholder="https://your-search-api.com/search">
+        </div>
+
+        <hr>
+
+        <div class="subheading">B2B Contact Database (Optional Enrichment)</div>
+        <div class="field">
+          <label for="b2bDbProviderSelect">B2B Database Provider</label>
+          <select id="b2bDbProviderSelect" onchange="onB2bDbChanged()">
+            <option value="None" selected>None (Use Search + Pattern Memory)</option>
+            <option value="Apollo.io">Apollo.io (0-cr Search + Verified Match)</option>
+            <option value="Hunter.io">Hunter.io (Email Finder + Built-in Verifier)</option>
+            <option value="People Data Labs">People Data Labs (Enrichment Fallback)</option>
+            <option value="Auto Waterfall (Apollo -> Hunter -> PDL)">Auto Waterfall (Apollo -&gt; Hunter -&gt; PDL)</option>
+            <option value="Custom HTTPS">Custom HTTPS B2B Endpoint</option>
+          </select>
+          <div class="hint" id="b2bDbHint">Uses client's Search + Domain-Pattern Memory + Email Verifier without B2B DB spend.</div>
+        </div>
+        <div class="field" id="b2bDbEndpointField" style="display:none;">
+          <label for="b2bDbEndpointInput">Custom B2B DB HTTPS Endpoint</label>
+          <input type="text" id="b2bDbEndpointInput" placeholder="https://your-b2b-api.com/enrich">
+        </div>
+
+        <hr>
+
+        <div class="subheading">Email Verification Service</div>
+        <div class="field">
+          <label for="emailVerifierSelect">Email Verification Provider</label>
+          <select id="emailVerifierSelect" onchange="onVerifierChanged()">
+            <option value="ZeroBounce" selected>ZeroBounce (Pay-As-You-Go API)</option>
+            <option value="MillionVerifier">MillionVerifier (Budget Pick)</option>
+            <option value="NeverBounce">NeverBounce</option>
+            <option value="Custom HTTPS">Custom HTTPS REST Endpoint</option>
+            <option value="None">None (Skip Verification)</option>
+          </select>
+          <div class="hint" id="verifierHint">Zero double-verification: B2B-verified emails skip verifier; verifier-verified emails skip B2B.</div>
+        </div>
+        <div class="field" id="verifierEndpointField">
+          <label for="emailEndpoint">Verifier Endpoint (Optional if standard)</label>
+          <input type="text" id="emailEndpoint" placeholder="https://api.zerobounce.net/v2/validate">
+        </div>
+
+        <hr>
+
+        <div class="subheading">Email Dispatch Channel</div>
+        <div class="field">
+          <label for="senderProviderSelect" style="color:#174ea6; font-weight:700;">Email Sender Provider</label>
+          <select id="senderProviderSelect" onchange="onSenderChanged()">
+            <option value="Workspace Gmail (Drafts Only)" selected>Workspace Gmail (Drafts Only)</option>
+            <option value="Workspace Gmail (Direct Send)">Workspace Gmail (Direct Send)</option>
+            <option value="Microsoft 365 (Drafts Only)">Microsoft 365 (Drafts Only)</option>
+            <option value="Microsoft 365 (Direct Send)">Microsoft 365 (Direct Send)</option>
+            <option value="Smartlead">Smartlead (enter campaign ID below)</option>
+            <option value="Instantly">Instantly (enter campaign ID below)</option>
+            <option value="Custom Webhook">Custom Webhook (enter webhook URL below)</option>
+          </select>
+        </div>
+        <div class="field" id="senderEndpointField">
+          <label for="senderEndpointInput" id="senderEndpointLabel">Email Sender Endpoint / Campaign ID</label>
+          <input type="text" id="senderEndpointInput" placeholder="Leave empty for Workspace Gmail">
+          <div class="hint" id="senderEndpointHint">For Workspace Gmail, leave this blank. For Smartlead/Instantly, enter your Campaign ID. For Webhook, enter your HTTPS URL.</div>
+        </div>
+
+        <hr>
+
+        <div class="subheading">Email Sender Profile</div>
+        <div class="row">
+          <div class="field">
+            <label for="senderName">Sender Display Name</label>
+            <input type="text" id="senderName" placeholder="e.g. Alex Mercer">
+          </div>
+          <div class="field">
+            <label for="senderTitle">Sender Job Title</label>
+            <input type="text" id="senderTitle" placeholder="e.g. Director of Partnerships">
+          </div>
+        </div>
+        <div class="field">
+          <label for="senderCompany">Sender Company Name</label>
+          <input type="text" id="senderCompany" placeholder="e.g. eValuater">
+        </div>
+        <div class="row">
+          <div class="field">
+            <label for="senderEmail">Sender Email / Mailbox</label>
+            <input type="text" id="senderEmail" placeholder="e.g. sales@evaluater.ai">
+            <div class="hint" id="senderEmailHint">For Microsoft 365, enter the exact primary mailbox / UPN. For Workspace Relay, enter mailbox or alias.</div>
+          </div>
+          <div class="field">
+            <label for="replyToEmail">Reply-To Email Address</label>
+            <input type="text" id="replyToEmail" placeholder="e.g. sales@evaluater.ai">
+            <div class="hint">Where prospect replies will be delivered.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Action Pipeline -->
+    <div class="card">
+      <div class="header-title">Pipeline Execution</div>
+      <div id="clientBudgetMeter" class="budget-pill">💰 Daily Spend: Checking client cap...</div>
+      <button type="button" id="btnAuditConnections" class="btn btn-audit" onclick="runConnectionBudgetAudit()">🩺 Test Connections &amp; Budget ($0.00 Dry-Run)</button>
+      <div id="auditResultsBox" class="audit-box"></div>
+      <button id="btnSaveConfig" class="btn btn-secondary" onclick="saveConfiguration()">💾 Save Campaign Settings</button>
+      <button id="btnRunDiscovery" class="btn btn-primary" onclick="runDiscovery()">🔍 Step 1: Discover Companies</button>
+      <button id="btnRunPersonaMapper" class="btn btn-primary" onclick="runPersonaMapper()">👤 Step 2: Run Persona Mapper</button>
+      <button id="btnOpenQueue" class="btn btn-success" onclick="openReviewQueue()">📋 Step 3: Open Review Queue</button>
+      <div id="statusBox" class="status"></div>
+    </div>
+
+    <!-- 6. Email Performance & Deliverability Snapshot (Queries Existing Filters) -->
+    <div class="card">
+      <div class="section-toggle" onclick="toggleSection('secDeliverability')">
+        <span>6. Email Deliverability Snapshot</span>
+        <span id="iconDeliverability">▼</span>
+      </div>
+      <div id="secDeliverability">
+        <div class="field">
+          <label for="delivScopeSelect">Query Scope</label>
+          <select id="delivScopeSelect" onchange="refreshDeliverabilitySnapshot_()">
+            <option value="matchFilters" selected>Match Control Panel Filters (Client + Campaign)</option>
+            <option value="clientAll">All Campaigns for Selected Client</option>
+            <option value="all">Agency-Wide (All Clients & Campaigns)</option>
+          </select>
+          <div id="delivScopeText" class="hint">Scope: —</div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-tile">
+            <div class="kpi-label">Sent</div>
+            <div class="kpi-val" id="delivSent">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Delivered</div>
+            <div class="kpi-val good" id="delivDelivered">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Hard Bounces</div>
+            <div class="kpi-val bad" id="delivHardBounce">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Soft Bounces</div>
+            <div class="kpi-val warn" id="delivSoftBounce">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Delivery Rate</div>
+            <div class="kpi-val good" id="delivDeliveryRate">0.0%</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Bounce Rate</div>
+            <div class="kpi-val bad" id="delivBounceRate">0.0%</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Replies</div>
+            <div class="kpi-val" id="delivReplied">0</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">Reply Rate</div>
+            <div class="kpi-val" id="delivReplyRate">0.0%</div>
+          </div>
+        </div>
+
+        <div id="delivMetaText" class="deliv-meta">No EmailEvents recorded for this filter yet.</div>
+
+        <div class="row" style="margin-top:8px;">
+          <button type="button" id="btnRefreshDeliv" class="btn btn-secondary" onclick="refreshDeliverabilitySnapshot_()">🔄 Refresh Stats</button>
+          <button type="button" id="btnSyncDeliv" class="btn btn-primary" onclick="syncDeliverabilityFromSidebar()">⚡ Sync Events</button>
+        </div>
+        <button type="button" id="btnOpenDelivTab" class="btn btn-secondary" onclick="openDeliverabilityTabFromSidebar()">📊 Open Email Deliverability Tab</button>
+      </div>
+    </div>
+
+    <script>
+      var serverCampaigns = <?!= (typeof initialCampaigns !== 'undefined' && initialCampaigns) ? JSON.stringify(initialCampaigns) : '[]' ?>;
+      var serverConfigsMap = <?!= (typeof initialConfigsMap !== 'undefined' && initialConfigsMap) ? JSON.stringify(initialConfigsMap) : '{}' ?>;
+      var serverClients = <?!= (typeof initialClients !== 'undefined' && initialClients) ? JSON.stringify(initialClients) : '["Growth Target"]' ?>;
+      var serverInactiveClients = <?!= (typeof initialInactiveClients !== 'undefined' && initialInactiveClients) ? JSON.stringify(initialInactiveClients) : '[]' ?>;
+      var currentActiveId = '<?= (typeof activeCampaignId !== 'undefined' && activeCampaignId) ? activeCampaignId : "" ?>';
+      var lastValidClientOwner = 'Growth Target';
+      var isPipelineBusy = false;
+
+      var PAIN_POINT_PRESETS_ = {
+        procurement: "- High vendor questionnaire drop-off rate during procurement audits\n- Managing Scope 3 vendor emissions and Tier-1 ESG supply chain transparency\n- Eliminating manual spreadsheet follow-ups with suppliers",
+        cybersecurity: "- Automating SOC 2 / ISO 27001 continuous compliance controls\n- Migrating legacy infrastructure to AWS/GCP with security guardrails\n- Eliminating developer bandwidth lost to manual audit evidence gathering",
+        enterprise_saas: "- Modernizing legacy ERP to cloud architecture\n- Streamlining engineering sprint velocity with banking partner API compliance\n- Reducing high technical debt in CI/CD pipeline",
+        fintech: "- Heavy regulatory scrutiny from Tier-1 banking partners\n- Automating continuous financial transaction reporting & AML compliance\n- Managing client capital under strict audit requirements",
+        hr_talent: "- Rapid engineering team expansion causing compliance onboarding bottlenecks\n- High attrition among senior developers burdened by compliance chores\n- Multi-region distributed payroll compliance"
+      };
+
+      var AI_MODELS_BY_PROVIDER_ = {
+        GEMINI: [
+          { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Latest Gemini 4 Fast + Search)' },
+          { value: 'gemini-4-neon', label: 'gemini-4-neon (Gemini 4 Frontier Paid + Search)' },
+          { value: 'gemini-4-argon', label: 'gemini-4-argon (Gemini 4 Reasoning Paid + Search)' },
+          { value: 'gemini-4-carbon', label: 'gemini-4-carbon (Gemini 4 Top Reasoning Paid)' },
+          { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Balanced Default + Search)' },
+          { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash (Fast Flash + Search)' },
+          { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Lowest Cost / Free-Tier)' },
+          { value: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Legacy — Retiring Dec 2026)' }
+        ],
+        OPENAI: [
+          { value: 'gpt-4o', label: 'gpt-4o (Recommended)' },
+          { value: 'gpt-4o-mini', label: 'gpt-4o-mini (Fast / Low Cost)' },
+          { value: 'gpt-4.1', label: 'gpt-4.1 (Advanced)' },
+          { value: 'gpt-4.1-mini', label: 'gpt-4.1-mini (Fast / Balanced)' },
+          { value: 'o4-mini', label: 'o4-mini (Reasoning)' },
+          { value: 'o1-mini', label: 'o1-mini (Legacy Reasoning)' }
+        ]
+      };
+
+      var COUNTRY_PRESETS_ = [
+        'Canada Only',
+        'United States & Canada',
+        'United States Only',
+        'Sweden, Norway, Denmark',
+        'United Kingdom & Europe',
+        'Global'
+      ];
+
+      var INDUSTRY_PRESETS_ = [
+        'Energy, CleanTech & Utilities',
+        'Freight & Logistics, Industrial Equipment',
+        'Manufacturing, Industrial, BioTech',
+        'Financial Services / FinTech SaaS',
+        'Retail & Consumer Goods'
+      ];
+
+      var COMPANY_SIZE_PRESETS_ = [
+        '10 - 50 employees',
+        '50 - 250 employees',
+        '250 - 1000 employees',
+        '1000+ Enterprise'
+      ];
+
+      var SEARCH_PROVIDER_PRESETS_ = [
+        'None (AI Grounding Only)',
+        'Serper.dev (Google Search)',
+        'SearchAPI.io (Google Search)',
+        'SerpApi (Google Search)',
+        'Custom HTTPS'
+      ];
+
+      var B2B_PROVIDER_PRESETS_ = [
+        'None',
+        'Apollo.io',
+        'Hunter.io',
+        'People Data Labs',
+        'Auto Waterfall (Apollo -> Hunter -> PDL)',
+        'Custom HTTPS'
+      ];
+
+      window.onload = function() {
+        const activeClientsList = getAllKnownClients_(serverClients);
+        if (serverCampaigns && serverCampaigns.length > 0) {
+          let initialId = (currentActiveId && serverConfigsMap[currentActiveId])
+            ? currentActiveId
+            : serverCampaigns[0].id;
+          let initialClient = getCampaignClient_(initialId);
+          let archivedNotice = '';
+
+          if (isClientArchived_(initialClient)) {
+            archivedNotice = initialClient;
+            initialClient = activeClientsList[0] || 'Growth Target';
+            const fallbackCampaigns = getCampaignsForClient_(initialClient);
+            initialId = fallbackCampaigns.length > 0 ? fallbackCampaigns[0].id : '__NEW_CAMPAIGN__';
+          }
+
+          renderClientOptions(serverClients, initialClient);
+          const selectedCamp = renderCampaignOptionsForClient(initialClient, initialId);
+          if (selectedCamp && selectedCamp !== '__NEW_CAMPAIGN__') {
+            onCampaignSelected(true);
+          } else {
+            populateNewCampaignDefaults_(initialClient);
+          }
+
+          if (archivedNotice) {
+            showStatus('ℹ️ "' + archivedNotice + '" is marked Inactive in Lists & Settings. Showing active client "' + initialClient + '".', 'info');
+          }
+        } else {
+          const fallbackClient = activeClientsList[0] || 'Growth Target';
+          renderClientOptions(serverClients, fallbackClient);
+          renderCampaignOptionsForClient(fallbackClient, '__NEW_CAMPAIGN__');
+          populateNewCampaignDefaults_(fallbackClient);
+          document.getElementById('campaignIdInput').value = 'CMP-001';
+          document.getElementById('campaignNameInput').value = 'Enterprise Scope 3 & ESG Supply Chain Readiness';
+          document.getElementById('presetNeedSelect').value = 'procurement';
+          applyDepartmentPreset('procurement');
+        }
+        refreshDeliverabilitySnapshot_();
+        refreshBudgetSnapshot_();
+      };
+
+      function setPipelineBusy_(busy) {
+        isPipelineBusy = Boolean(busy);
+        document.getElementById('btnSaveConfig').disabled = isPipelineBusy;
+        document.getElementById('btnRunDiscovery').disabled = isPipelineBusy;
+        document.getElementById('btnRunPersonaMapper').disabled = isPipelineBusy;
+        document.getElementById('btnRefreshCampaigns').disabled = isPipelineBusy;
+        document.getElementById('campaignSelect').disabled = isPipelineBusy;
+        document.getElementById('departmentOwner').disabled = isPipelineBusy;
+        const btnAudit = document.getElementById('btnAuditConnections');
+        const btnSyncDeliv = document.getElementById('btnSyncDeliv');
+        const btnRefreshDeliv = document.getElementById('btnRefreshDeliv');
+        if (btnAudit) btnAudit.disabled = isPipelineBusy;
+        if (btnSyncDeliv) btnSyncDeliv.disabled = isPipelineBusy;
+        if (btnRefreshDeliv) btnRefreshDeliv.disabled = isPipelineBusy;
+      }
+
+      function normalizeClientPrefix_(clientName) {
+        const clean = String(clientName || '')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '');
+        return clean ? ('CLIENT_' + clean + '_') : '';
+      }
+
+      function isLocalBrand_(clientName) {
+        const norm = String(clientName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        return !norm || norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT';
+      }
+
+      function isClientArchived_(clientName) {
+        const clean = String(clientName || '').trim().toLowerCase();
+        if (!clean || !Array.isArray(serverInactiveClients)) return false;
+        return serverInactiveClients.some(function(item) {
+          return String(item || '').trim().toLowerCase() === clean;
+        });
+      }
+
+      function normalizeMultilineText_(s) {
+        return String(s || '').replace(/\r\n/g, '\n').trim();
+      }
+
+      function detectMatchingPreset_(customNeedsText, savedPreset) {
+        const normText = normalizeMultilineText_(customNeedsText);
+        if (!normText) return '';
+
+        for (let key in PAIN_POINT_PRESETS_) {
+          if (normalizeMultilineText_(PAIN_POINT_PRESETS_[key]) === normText) {
+            return key;
+          }
+        }
+
+        if (savedPreset && PAIN_POINT_PRESETS_[savedPreset]) {
+          return savedPreset;
+        }
+        return '';
+      }
+
+      function onCustomBusinessNeedsInput() {
+        const currentText = normalizeMultilineText_(document.getElementById('customBusinessNeeds').value);
+        const presetSel = document.getElementById('presetNeedSelect');
+        let matched = '';
+        for (let key in PAIN_POINT_PRESETS_) {
+          if (normalizeMultilineText_(PAIN_POINT_PRESETS_[key]) === currentText) {
+            matched = key;
+            break;
+          }
+        }
+        presetSel.value = matched;
+      }
+
+      function ensureSectionExpanded_(secId, iconId) {
+        const sec = document.getElementById(secId);
+        const icon = document.getElementById(iconId);
+        if (sec && sec.style.display === 'none') {
+          sec.style.display = 'block';
+          if (icon) icon.textContent = '▼';
+        }
+      }
+
+      function ensureTargetingSectionExpanded_() {
+        ensureSectionExpanded_('secTargeting', 'iconTargeting');
+      }
+
+      function setTargetCountriesValue_(rawCountry) {
+        const select = document.getElementById('targetCountriesSelect');
+        const customBox = document.getElementById('customCountriesBox');
+        const customInput = document.getElementById('targetCountriesCustomInput');
+        const target = String(rawCountry || '').trim();
+
+        if (!target) {
+          select.value = 'United States & Canada';
+          customBox.style.display = 'none';
+          customInput.value = '';
+          return;
+        }
+
+        const matchedPreset = COUNTRY_PRESETS_.find(function(opt) {
+          return opt.toLowerCase() === target.toLowerCase();
+        });
+
+        if (matchedPreset) {
+          select.value = matchedPreset;
+          customBox.style.display = 'none';
+          customInput.value = '';
+        } else {
+          select.value = '__CUSTOM_COUNTRY__';
+          customBox.style.display = 'block';
+          customInput.value = target;
+        }
+      }
+
+      function onTargetCountriesChanged() {
+        const select = document.getElementById('targetCountriesSelect');
+        const customBox = document.getElementById('customCountriesBox');
+        const customInput = document.getElementById('targetCountriesCustomInput');
+        if (select.value === '__CUSTOM_COUNTRY__') {
+          customBox.style.display = 'block';
+          customInput.focus();
+        } else {
+          customBox.style.display = 'none';
+        }
+      }
+
+      function getSelectedTargetCountries_() {
+        const select = document.getElementById('targetCountriesSelect');
+        if (select.value === '__CUSTOM_COUNTRY__') {
+          return document.getElementById('targetCountriesCustomInput').value.trim();
+        }
+        return select.value || 'United States & Canada';
+      }
+
+      function setTargetIndustriesValue_(rawIndustry) {
+        const select = document.getElementById('targetIndustriesSelect');
+        const customBox = document.getElementById('customIndustriesBox');
+        const customInput = document.getElementById('targetIndustriesCustomInput');
+        const target = String(rawIndustry || '').trim();
+
+        if (!target) {
+          select.value = 'Freight & Logistics, Industrial Equipment';
+          customBox.style.display = 'none';
+          customInput.value = '';
+          return;
+        }
+
+        const matchedPreset = INDUSTRY_PRESETS_.find(function(opt) {
+          return opt.toLowerCase() === target.toLowerCase();
+        });
+
+        if (matchedPreset) {
+          select.value = matchedPreset;
+          customBox.style.display = 'none';
+          customInput.value = '';
+        } else {
+          select.value = '__CUSTOM_INDUSTRY__';
+          customBox.style.display = 'block';
+          customInput.value = target;
+        }
+      }
+
+      function onTargetIndustriesChanged() {
+        const select = document.getElementById('targetIndustriesSelect');
+        const customBox = document.getElementById('customIndustriesBox');
+        const customInput = document.getElementById('targetIndustriesCustomInput');
+        if (select.value === '__CUSTOM_INDUSTRY__') {
+          customBox.style.display = 'block';
+          customInput.focus();
+        } else {
+          customBox.style.display = 'none';
+        }
+      }
+
+      function getSelectedTargetIndustries_() {
+        const select = document.getElementById('targetIndustriesSelect');
+        if (select.value === '__CUSTOM_INDUSTRY__') {
+          return document.getElementById('targetIndustriesCustomInput').value.trim();
+        }
+        return select.value || 'Freight & Logistics, Industrial Equipment';
+      }
+
+      function setCompanySizeValue_(rawSize) {
+        const select = document.getElementById('companySizeSelect');
+        const customBox = document.getElementById('customCompanySizeBox');
+        const customInput = document.getElementById('companySizeCustomInput');
+        const target = String(rawSize || '').trim();
+
+        if (!target) {
+          select.value = '50 - 250 employees';
+          customBox.style.display = 'none';
+          customInput.value = '';
+          return;
+        }
+
+        const matchedPreset = COMPANY_SIZE_PRESETS_.find(function(opt) {
+          return opt.toLowerCase() === target.toLowerCase();
+        });
+
+        if (matchedPreset) {
+          select.value = matchedPreset;
+          customBox.style.display = 'none';
+          customInput.value = '';
+        } else {
+          select.value = '__CUSTOM_SIZE__';
+          customBox.style.display = 'block';
+          customInput.value = target;
+        }
+      }
+
+      function onCompanySizeChanged() {
+        const select = document.getElementById('companySizeSelect');
+        const customBox = document.getElementById('customCompanySizeBox');
+        const customInput = document.getElementById('companySizeCustomInput');
+        if (select.value === '__CUSTOM_SIZE__') {
+          customBox.style.display = 'block';
+          customInput.focus();
+        } else {
+          customBox.style.display = 'none';
+        }
+      }
+
+      function getSelectedCompanySize_() {
+        const select = document.getElementById('companySizeSelect');
+        if (select.value === '__CUSTOM_SIZE__') {
+          return document.getElementById('companySizeCustomInput').value.trim();
+        }
+        return select.value || '50 - 250 employees';
+      }
+
+      function renderAiModelOptions_(provider, desiredModel) {
+        const prov = (String(provider || 'GEMINI').toUpperCase().indexOf('OPENAI') >= 0) ? 'OPENAI' : 'GEMINI';
+        const select = document.getElementById('aiModelSelect');
+        const customBox = document.getElementById('customAiModelBox');
+        const customInput = document.getElementById('aiModelCustomInput');
+        const hintEl = document.getElementById('aiModelHint');
+        const models = AI_MODELS_BY_PROVIDER_[prov] || AI_MODELS_BY_PROVIDER_.GEMINI;
+
+        select.innerHTML = '';
+        models.forEach(function(m) {
+          const opt = document.createElement('option');
+          opt.value = m.value;
+          opt.textContent = m.label;
+          select.appendChild(opt);
+        });
+
+        const customOpt = document.createElement('option');
+        customOpt.value = '__CUSTOM_MODEL__';
+        customOpt.textContent = '+ Custom Model Name...';
+        select.appendChild(customOpt);
+
+        const targetModel = String(desiredModel || '').trim();
+        const matchesPreset = models.some(function(m) {
+          return m.value.toLowerCase() === targetModel.toLowerCase();
+        });
+
+        if (!targetModel) {
+          select.value = (prov === 'GEMINI' && models.some(function(m) { return m.value === 'gemini-3.8-flash'; }))
+            ? 'gemini-3.8-flash'
+            : models[0].value;
+          customBox.style.display = 'none';
+          customInput.value = '';
+        } else if (matchesPreset) {
+          const exact = models.find(function(m) { return m.value.toLowerCase() === targetModel.toLowerCase(); });
+          select.value = exact.value;
+          customBox.style.display = 'none';
+          customInput.value = '';
+        } else {
+          select.value = '__CUSTOM_MODEL__';
+          customBox.style.display = 'block';
+          customInput.value = targetModel;
+        }
+
+        if (hintEl) {
+          if (prov === 'OPENAI') {
+            hintEl.textContent = 'Showing OpenAI models only. Requires OPENAI_API_KEY (or CLIENT_{NAME}_OPENAI_API_KEY for external clients).';
+          } else {
+            hintEl.textContent = 'Showing Gemini 4 & 3.x models with live Search Grounding. Transient overload cascades automatically across gemini-4-hydrogen / gemini-3.8-flash / gemini-3.6-flash / gemini-3.5-flash-lite.';
+          }
+        }
+      }
+
+      function onAiModelSelectChanged() {
+        const sel = document.getElementById('aiModelSelect').value;
+        const customBox = document.getElementById('customAiModelBox');
+        const customInput = document.getElementById('aiModelCustomInput');
+        if (sel === '__CUSTOM_MODEL__') {
+          customBox.style.display = 'block';
+          customInput.focus();
+        } else {
+          customBox.style.display = 'none';
+        }
+      }
+
+      function getSelectedAiModel_() {
+        const sel = document.getElementById('aiModelSelect').value;
+        if (sel === '__CUSTOM_MODEL__') {
+          const customVal = document.getElementById('aiModelCustomInput').value.trim();
+          if (customVal) return customVal;
+        } else if (sel) {
+          return sel;
+        }
+        const prov = document.getElementById('aiProviderSelect').value;
+        return prov === 'OPENAI' ? 'gpt-4o' : 'gemini-3.8-flash';
+      }
+
+      function getCampaignClient_(cid) {
+        const id = String(cid || '').trim();
+        if (id && serverConfigsMap && serverConfigsMap[id] && serverConfigsMap[id].department) {
+          return String(serverConfigsMap[id].department).trim();
+        }
+        if (Array.isArray(serverCampaigns)) {
+          for (let i = 0; i < serverCampaigns.length; i++) {
+            if (serverCampaigns[i].id === id && serverCampaigns[i].department) {
+              return String(serverCampaigns[i].department).trim();
+            }
+          }
+        }
+        if (id && id.toUpperCase().indexOf('PILOT') === 0) {
+          return 'Pilot Acme';
+        }
+        return 'Growth Target';
+      }
+
+      function getAllKnownClients_(extraClients) {
+        const merged = [];
+        const seen = {};
+        function addClient(name) {
+          const clean = String(name || '').trim();
+          if (!clean || clean === '__ADD_NEW_CLIENT__' || isClientArchived_(clean)) return;
+          const key = clean.toLowerCase();
+          if (!seen[key]) {
+            seen[key] = true;
+            merged.push(clean);
+          }
+        }
+        const base = (Array.isArray(extraClients) && extraClients.length > 0) ? extraClients : serverClients;
+        if (Array.isArray(base)) base.forEach(addClient);
+        if (Array.isArray(serverCampaigns)) {
+          serverCampaigns.forEach(function(c) {
+            addClient(getCampaignClient_(c.id));
+          });
+        }
+        return merged.length > 0 ? merged : ['Growth Target'];
+      }
+
+      function getCampaignsForClient_(clientName) {
+        const target = String(clientName || '').trim().toLowerCase();
+        if (!Array.isArray(serverCampaigns)) return [];
+        return serverCampaigns.filter(function(c) {
+          return getCampaignClient_(c.id).toLowerCase() === target;
+        });
+      }
+
+      function suggestNextCampaignId_(clientName) {
+        const clean = String(clientName || '').trim();
+        let prefix = 'CMP';
+
+        if (!isLocalBrand_(clean)) {
+          const words = clean.replace(/[^A-Za-z0-9\s]/g, ' ').trim().split(/\s+/).filter(Boolean);
+          if (words.length >= 2) {
+            prefix = words.map(function(w) { return w.charAt(0).toUpperCase(); }).join('').slice(0, 4);
+          } else if (words.length === 1) {
+            prefix = words[0].toUpperCase().slice(0, 3);
+          }
+          if (!prefix || prefix.indexOf('PILOT') === 0) {
+            prefix = 'CL';
+          }
+        }
+
+        const used = {};
+        let maxNum = 0;
+
+        function trackId(rawId) {
+          const idUpper = String(rawId || '').trim().toUpperCase();
+          if (!idUpper) return;
+          used[idUpper] = true;
+          if (idUpper.indexOf(prefix + '-') === 0) {
+            const tail = idUpper.slice(prefix.length + 1);
+            if (/^\d+$/.test(tail)) {
+              const n = parseInt(tail, 10);
+              if (n > maxNum) maxNum = n;
+            }
+          }
+        }
+
+        if (Array.isArray(serverCampaigns)) {
+          serverCampaigns.forEach(function(c) { trackId(c.id); });
+        }
+        for (let k in (serverConfigsMap || {})) {
+          trackId(k);
+        }
+
+        let nextNum = maxNum + 1;
+        let candidate = '';
+        do {
+          const padded = (nextNum < 10 ? '00' : (nextNum < 100 ? '0' : '')) + nextNum;
+          candidate = prefix + '-' + padded;
+          nextNum++;
+        } while (used[candidate.toUpperCase()]);
+
+        return candidate;
+      }
+
+      function suggestNextCampaignName_(clientName) {
+        const clean = String(clientName || '').trim() || 'Campaign';
+        const existingCount = getCampaignsForClient_(clean).length;
+        return clean + ' - Campaign ' + (existingCount + 1);
+      }
+
+      function renderClientOptions(clients, selectedClient) {
+        const select = document.getElementById('departmentOwner');
+        const list = getAllKnownClients_(clients);
+
+        select.innerHTML = '';
+        let matched = false;
+        const target = String(selectedClient || list[0] || 'Growth Target').trim();
+
+        list.forEach(function(clientName) {
+          const opt = document.createElement('option');
+          opt.value = clientName;
+          opt.textContent = clientName;
+          if (clientName.toLowerCase() === target.toLowerCase()) {
+            opt.selected = true;
+            matched = true;
+          }
+          select.appendChild(opt);
+        });
+
+        if (!matched && target && target !== '__ADD_NEW_CLIENT__' && !isClientArchived_(target)) {
+          const legacyOpt = document.createElement('option');
+          legacyOpt.value = target;
+          legacyOpt.textContent = target;
+          legacyOpt.selected = true;
+          select.appendChild(legacyOpt);
+        }
+
+        const addOpt = document.createElement('option');
+        addOpt.value = '__ADD_NEW_CLIENT__';
+        addOpt.textContent = '+ Add New Client...';
+        select.appendChild(addOpt);
+
+        if (select.value && select.value !== '__ADD_NEW_CLIENT__') {
+          lastValidClientOwner = select.value;
+        }
+        updateClientScopeBadge_();
+        onSearchChanged();
+        onB2bDbChanged();
+        onVerifierChanged();
+        onSenderChanged();
+      }
+
+      function renderCampaignOptionsForClient(clientName, preferredCampaignId) {
+        const select = document.getElementById('campaignSelect');
+        const hintEl = document.getElementById('campaignFilterHint');
+        const filtered = getCampaignsForClient_(clientName);
+
+        select.innerHTML = '';
+
+        filtered.forEach(function(c) {
+          const opt = document.createElement('option');
+          opt.value = c.id;
+          opt.textContent = c.id + ' - ' + (c.name || 'Untitled');
+          select.appendChild(opt);
+        });
+
+        const newOpt = document.createElement('option');
+        newOpt.value = '__NEW_CAMPAIGN__';
+        newOpt.textContent = filtered.length > 0
+          ? '+ Create New Campaign...'
+          : '+ Create New Campaign (No saved campaigns yet)';
+        select.appendChild(newOpt);
+
+        if (preferredCampaignId === '__NEW_CAMPAIGN__') {
+          select.value = '__NEW_CAMPAIGN__';
+        } else if (preferredCampaignId && filtered.some(function(c) { return c.id === preferredCampaignId; })) {
+          select.value = preferredCampaignId;
+        } else if (filtered.length > 0) {
+          select.value = filtered[0].id;
+        } else {
+          select.value = '__NEW_CAMPAIGN__';
+        }
+
+        if (hintEl) {
+          if (filtered.length === 0) {
+            hintEl.textContent = 'No saved campaigns for "' + clientName + '" yet. Suggested ID below — edit & click Save.';
+          } else {
+            hintEl.textContent = 'Showing ' + filtered.length + ' campaign' + (filtered.length === 1 ? '' : 's') + ' for ' + clientName + '.';
+          }
+        }
+
+        return select.value;
+      }
+
+      function clearAuditBox_() {
+        const box = document.getElementById('auditResultsBox');
+        if (box) {
+          box.style.display = 'none';
+          box.innerHTML = '';
+        }
+      }
+
+      function onClientOwnerChanged() {
+        const select = document.getElementById('departmentOwner');
+        const box = document.getElementById('newClientBox');
+        if (select.value === '__ADD_NEW_CLIENT__') {
+          box.style.display = 'block';
+          const input = document.getElementById('newClientNameInput');
+          input.value = '';
+          input.focus();
+          return;
+        }
+        box.style.display = 'none';
+        clearAuditBox_();
+
+        const selectedClient = select.value || 'Growth Target';
+        lastValidClientOwner = selectedClient;
+        updateClientScopeBadge_();
+        onSearchChanged();
+        onB2bDbChanged();
+        onVerifierChanged();
+        onSenderChanged();
+
+        const selectedCamp = renderCampaignOptionsForClient(selectedClient);
+        if (selectedCamp && selectedCamp !== '__NEW_CAMPAIGN__') {
+          onCampaignSelected(false, 'Switched to ' + selectedClient + ': ');
+        } else {
+          populateNewCampaignDefaults_(selectedClient);
+          refreshDeliverabilitySnapshot_();
+          refreshBudgetSnapshot_();
+          const suggestedId = document.getElementById('campaignIdInput').value;
+          setPipelineBusy_(true);
+          showStatus('🔄 Switching workspace to "' + selectedClient + '" and filtering Campaigns, Email Deliverability & Agent Settings...', 'info');
+          google.script.run
+            .withSuccessHandler(function(res) {
+              setPipelineBusy_(false);
+              showStatus(
+                '✅ Switched to "' + selectedClient + '" (Campaigns, Email Deliverability & Agent Settings filtered). Suggested ID "' + suggestedId + '" is ready — customize settings and click Save.',
+                'success'
+              );
+            })
+            .withFailureHandler(function(err) {
+              setPipelineBusy_(false);
+              showStatus(
+                '🆕 Switched to "' + selectedClient + '" (suggested ID: "' + suggestedId + '"). Sheet filter note: ' + err.message,
+                'info'
+              );
+            })
+            .filterAgentSettingsForClientWorkspace(selectedClient);
+        }
+      }
+
+      function cancelAddNewClient() {
+        document.getElementById('newClientBox').style.display = 'none';
+        renderClientOptions(serverClients, lastValidClientOwner || 'Growth Target');
+        refreshDeliverabilitySnapshot_();
+        refreshBudgetSnapshot_();
+      }
+
+      function confirmAddNewClient() {
+        const input = document.getElementById('newClientNameInput');
+        const newName = input.value.trim();
+        if (!newName) {
+          showStatus('⚠️ Please enter a Client / Brand name before saving.', 'error');
+          input.focus();
+          return;
+        }
+
+        const btnSave = document.getElementById('btnAddClientSave');
+        const btnCancel = document.getElementById('btnAddClientCancel');
+        btnSave.disabled = true;
+        btnCancel.disabled = true;
+        setPipelineBusy_(true);
+        showStatus('Registering client "' + newName + '" in Lists & Settings...', 'info');
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            btnSave.disabled = false;
+            btnCancel.disabled = false;
+            setPipelineBusy_(false);
+            clearAuditBox_();
+            document.getElementById('newClientBox').style.display = 'none';
+            if (res && Array.isArray(res.inactiveClients)) {
+              serverInactiveClients = res.inactiveClients;
+            } else {
+              serverInactiveClients = (serverInactiveClients || []).filter(function(item) {
+                return String(item || '').trim().toLowerCase() !== newName.toLowerCase();
+              });
+            }
+            if (res && res.clients) {
+              serverClients = res.clients;
+            } else if (serverClients.indexOf(newName) < 0) {
+              serverClients.push(newName);
+            }
+            const addedName = (res && res.clientName) ? res.clientName : newName;
+            lastValidClientOwner = addedName;
+            renderClientOptions(serverClients, addedName);
+            const selectedCamp = renderCampaignOptionsForClient(addedName, '__NEW_CAMPAIGN__');
+            if (selectedCamp === '__NEW_CAMPAIGN__') {
+              populateNewCampaignDefaults_(addedName);
+            } else {
+              onCampaignSelected(true);
+            }
+            refreshDeliverabilitySnapshot_();
+            refreshBudgetSnapshot_();
+            const suggestedId = document.getElementById('campaignIdInput').value;
+            showStatus('✅ ' + (res && res.message ? res.message : 'Client added!') + ' Suggested Campaign ID "' + suggestedId + '" is ready to save.', 'success');
+          })
+          .withFailureHandler(function(err) {
+            btnSave.disabled = false;
+            btnCancel.disabled = false;
+            setPipelineBusy_(false);
+            showStatus('Failed to add client: ' + err.message, 'error');
+          })
+          .addClientAccountToSettings(newName);
+      }
+
+      function updateClientScopeBadge_() {
+        const badge = document.getElementById('clientScopeBadge');
+        const val = document.getElementById('departmentOwner').value;
+        if (!val || val === '__ADD_NEW_CLIENT__') return;
+
+        if (isLocalBrand_(val)) {
+          badge.className = 'client-badge local';
+          badge.textContent = '🏠 Local Agency Brand — Uses your default Script Properties and local Gmail.';
+        } else {
+          const prefix = normalizeClientPrefix_(val);
+          badge.className = 'client-badge external';
+          badge.textContent = '🔒 Strict Client Isolation — Requires ' + prefix + '* keys in Script Properties (no local fallback).';
+        }
+      }
+
+      function toggleSection(id) {
+        const el = document.getElementById(id);
+        const icon = document.getElementById('icon' + id.replace('sec', ''));
+        if (el.style.display === 'none') {
+          el.style.display = 'block';
+          if (icon) icon.textContent = '▼';
+        } else {
+          el.style.display = 'none';
+          if (icon) icon.textContent = '▶';
+        }
+      }
+
+      function showStatus(msg, type, authUrl) {
+        const box = document.getElementById('statusBox');
+        box.innerHTML = '';
+        box.appendChild(document.createTextNode(String(msg || '')));
+        if (authUrl && (/^https:\/\/accounts\.google\.com\//i.test(authUrl) || /^https:\/\/script\.google\.com\//i.test(authUrl))) {
+          box.appendChild(document.createElement('br'));
+          const link = document.createElement('a');
+          link.href = authUrl;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.style.display = 'inline-block';
+          link.style.marginTop = '6px';
+          link.style.fontWeight = '700';
+          link.style.color = '#174ea6';
+          link.textContent = '🔓 Click here to authorize Gmail read permission (Select all), then click Sync Events again';
+          box.appendChild(link);
+        }
+        box.className = 'status ' + (type || 'info');
+      }
+
+      function refreshCampaigns(quiet, preferredId) {
+        if (!quiet) showStatus('Refreshing campaigns & client list from spreadsheet...', 'info');
+        const currentOwnerVal = document.getElementById('departmentOwner').value;
+        const previousClient = (currentOwnerVal && currentOwnerVal !== '__ADD_NEW_CLIENT__')
+          ? currentOwnerVal
+          : (lastValidClientOwner || 'Growth Target');
+        const previousCampaignVal = document.getElementById('campaignSelect').value;
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            if (res) {
+              serverInactiveClients = Array.isArray(res.inactiveClients) ? res.inactiveClients : [];
+              if (res.clients) serverClients = res.clients;
+              if (res.campaigns) {
+                serverCampaigns = res.campaigns;
+                serverConfigsMap = res.configsMap || {};
+
+                const activeClientsList = getAllKnownClients_(serverClients);
+                let targetClient = previousClient || activeClientsList[0] || 'Growth Target';
+                let targetCampaignId = '';
+
+                if (preferredId && serverConfigsMap[preferredId]) {
+                  targetCampaignId = preferredId;
+                  targetClient = getCampaignClient_(preferredId);
+                } else if (!quiet && res.activeCampaignId && serverConfigsMap[res.activeCampaignId]) {
+                  targetCampaignId = res.activeCampaignId;
+                  targetClient = getCampaignClient_(targetCampaignId);
+                } else if (previousCampaignVal && previousCampaignVal !== '__NEW_CAMPAIGN__' && serverConfigsMap[previousCampaignVal]) {
+                  targetCampaignId = previousCampaignVal;
+                  targetClient = getCampaignClient_(targetCampaignId);
+                } else {
+                  const clientCampaigns = getCampaignsForClient_(targetClient);
+                  targetCampaignId = clientCampaigns.length > 0 ? clientCampaigns[0].id : '__NEW_CAMPAIGN__';
+                }
+
+                let archivedFallbackClient = '';
+                if (isClientArchived_(targetClient)) {
+                  archivedFallbackClient = targetClient;
+                  targetClient = activeClientsList[0] || 'Growth Target';
+                  const fallbackList = getCampaignsForClient_(targetClient);
+                  targetCampaignId = fallbackList.length > 0 ? fallbackList[0].id : '__NEW_CAMPAIGN__';
+                }
+
+                renderClientOptions(serverClients, targetClient);
+                const selectedCamp = renderCampaignOptionsForClient(targetClient, targetCampaignId);
+
+                if (selectedCamp && selectedCamp !== '__NEW_CAMPAIGN__' && serverConfigsMap[selectedCamp]) {
+                  populateFormWithData(serverConfigsMap[selectedCamp]);
+                } else if (!preferredId && !archivedFallbackClient && previousCampaignVal === '__NEW_CAMPAIGN__') {
+                  updateClientScopeBadge_();
+                } else {
+                  populateNewCampaignDefaults_(targetClient);
+                }
+
+                refreshDeliverabilitySnapshot_();
+                refreshBudgetSnapshot_();
+
+                if (!quiet) {
+                  let msg = 'Loaded ' + serverCampaigns.length + ' campaign(s) & ' + activeClientsList.length + ' active client(s).';
+                  if (serverInactiveClients.length > 0) {
+                    msg += ' Archived (Inactive): ' + serverInactiveClients.join(', ') + '.';
+                  }
+                  showStatus(msg, 'success');
+                }
+              }
+            }
+          })
+          .withFailureHandler(function(err) {
+            if (!quiet) showStatus('Failed to load campaigns: ' + err.message, 'error');
+          })
+          .getSidebarInitialData();
+      }
+
+      function applyDepartmentPreset(preset) {
+        const area = document.getElementById('customBusinessNeeds');
+        if (preset && PAIN_POINT_PRESETS_[preset]) {
+          area.value = PAIN_POINT_PRESETS_[preset];
+          document.getElementById('presetNeedSelect').value = preset;
+        }
+      }
+
+      function formatWeightInput_(val, fallback) {
+        if (val === undefined || val === null || val === '') return fallback;
+        if (typeof val === 'number') {
+          return (val > 0 && val <= 1) ? (Math.round(val * 100) + '%') : (val + '%');
+        }
+        const s = String(val).trim();
+        if (!s) return fallback;
+        if (s.endsWith('%')) return s;
+        const n = Number(s);
+        if (isFinite(n)) {
+          return (n > 0 && n <= 1) ? (Math.round(n * 100) + '%') : (n + '%');
+        }
+        return s;
+      }
+
+      function normalizeSenderProviderOption_(val) {
+        const s = String(val || '').trim();
+        if (s === 'Google Workspace (Drafts Only)') return 'Workspace Gmail (Drafts Only)';
+        if (s === 'Google Workspace (Direct Send)') return 'Workspace Gmail (Direct Send)';
+        return s || 'Workspace Gmail (Drafts Only)';
+      }
+
+      function normalizePresetSelectValue_(rawVal, presetsList, fallback) {
+        const clean = String(rawVal || '').trim();
+        if (!clean) return fallback;
+        const found = presetsList.find(function(item) {
+          return item.toLowerCase() === clean.toLowerCase();
+        });
+        return found || fallback;
+      }
+
+      function populateNewCampaignDefaults_(clientName) {
+        const targetClient = String(clientName || lastValidClientOwner || 'Growth Target').trim();
+        document.getElementById('campaignIdInput').value = suggestNextCampaignId_(targetClient);
+        document.getElementById('campaignNameInput').value = suggestNextCampaignName_(targetClient);
+        document.getElementById('presetNeedSelect').value = '';
+        document.getElementById('newClientBox').style.display = 'none';
+
+        if (clientName) {
+          renderClientOptions(serverClients, targetClient);
+        }
+
+        setTargetCountriesValue_('United States & Canada');
+        setTargetIndustriesValue_('Freight & Logistics, Industrial Equipment');
+        setCompanySizeValue_('50 - 250 employees');
+        document.getElementById('companyLimit').value = 5;
+
+        document.getElementById('researchDepth').value = 'Deep Persona';
+        document.getElementById('evidencePeriodMonths').value = '12';
+        document.getElementById('minCompanyScore').value = '80';
+        document.getElementById('minPersonaScore').value = '85';
+
+        document.getElementById('targetTitles').value = '';
+        document.getElementById('campaignFocus').value = '';
+        document.getElementById('searchKeywords').value = '';
+        document.getElementById('customBusinessNeeds').value = '';
+
+        document.getElementById('incEsgObligations').checked = true;
+        document.getElementById('incEsgMaturity').checked = true;
+        document.getElementById('incSupplyChain').checked = true;
+        document.getElementById('incScope3').checked = true;
+        document.getElementById('incDataChallenges').checked = true;
+        document.getElementById('incDigital').checked = true;
+        document.getElementById('incEsgGovernance').checked = true;
+        document.getElementById('incTriggers').checked = true;
+        document.getElementById('incEvaluater').checked = true;
+
+        document.getElementById('weightEsgReporting').value = '20%';
+        document.getElementById('weightSupplyChain').value = '15%';
+        document.getElementById('weightDataChallenges').value = '15%';
+        document.getElementById('weightDigital').value = '15%';
+        document.getElementById('weightTriggers').value = '20%';
+        document.getElementById('weightEvaluaterFit').value = '15%';
+
+        document.getElementById('minEmailPriorityScore').value = 80;
+        document.getElementById('weightEmailCompanyScore').value = '40%';
+        document.getElementById('weightEmailPersonaFit').value = '35%';
+        document.getElementById('weightEmailBuyingSignal').value = '25%';
+        document.getElementById('humanApprovalRequired').checked = true;
+        document.getElementById('autoSendEnabled').checked = false;
+
+        document.getElementById('aiProviderSelect').value = 'GEMINI';
+        renderAiModelOptions_('GEMINI', 'gemini-3.8-flash');
+
+        document.getElementById('searchProviderSelect').value = 'None (AI Grounding Only)';
+        document.getElementById('searchEndpointInput').value = '';
+        document.getElementById('b2bDbProviderSelect').value = 'None';
+        document.getElementById('b2bDbEndpointInput').value = '';
+
+        document.getElementById('emailVerifierSelect').value = 'ZeroBounce';
+        document.getElementById('emailEndpoint').value = '';
+        document.getElementById('senderProviderSelect').value = 'Workspace Gmail (Drafts Only)';
+        document.getElementById('senderEndpointInput').value = '';
+
+        document.getElementById('senderName').value = '';
+        document.getElementById('senderTitle').value = '';
+        document.getElementById('senderCompany').value = '';
+        document.getElementById('senderEmail').value = '';
+        document.getElementById('replyToEmail').value = '';
+
+        onSearchChanged();
+        onB2bDbChanged();
+        onVerifierChanged();
+        onSenderChanged();
+      }
+
+      function populateFormWithData(data) {
+        if (!data) return;
+        const cid = data.id || '';
+        document.getElementById('campaignIdInput').value = cid;
+        document.getElementById('campaignNameInput').value = data.name || cid;
+        document.getElementById('newClientBox').style.display = 'none';
+
+        const targetClient = data.department || getCampaignClient_(cid);
+        renderClientOptions(serverClients, targetClient);
+
+        setTargetCountriesValue_(data.country || 'United States & Canada');
+        setTargetIndustriesValue_(data.industry || 'Freight & Logistics, Industrial Equipment');
+        setCompanySizeValue_(data.size || '50 - 250 employees');
+        document.getElementById('companyLimit').value = Number(data.limit) || 5;
+
+        document.getElementById('researchDepth').value = data.researchDepth || 'Deep Persona';
+        document.getElementById('evidencePeriodMonths').value = String(data.evidencePeriodMonths || '12');
+
+        const compScoreSel = document.getElementById('minCompanyScore');
+        const compScoreVal = String(data.minCompanyScore || '80');
+        compScoreSel.value = compScoreVal;
+        if (!compScoreSel.value) compScoreSel.value = '80';
+
+        const persScoreSel = document.getElementById('minPersonaScore');
+        const persScoreVal = String(data.minPersonaScore || '85');
+        persScoreSel.value = persScoreVal;
+        if (!persScoreSel.value) persScoreSel.value = '85';
+
+        document.getElementById('targetTitles').value = data.titles || '';
+        document.getElementById('campaignFocus').value = data.campaignFocus || '';
+        document.getElementById('searchKeywords').value = data.searchKeywords || '';
+
+        const customNeedsText = data.customBusinessNeeds || '';
+        document.getElementById('customBusinessNeeds').value = customNeedsText;
+        document.getElementById('presetNeedSelect').value = detectMatchingPreset_(customNeedsText, data.presetNeed);
+
+        document.getElementById('incEsgObligations').checked = data.incEsgObligations !== false;
+        document.getElementById('incEsgMaturity').checked = data.incEsgMaturity !== false;
+        document.getElementById('incSupplyChain').checked = data.incSupplyChain !== false;
+        document.getElementById('incScope3').checked = data.incScope3 !== false;
+        document.getElementById('incDataChallenges').checked = data.incDataChallenges !== false;
+        document.getElementById('incDigital').checked = data.incDigital !== false;
+        document.getElementById('incEsgGovernance').checked = data.incEsgGovernance !== false;
+        document.getElementById('incTriggers').checked = data.incTriggers !== false;
+        document.getElementById('incEvaluater').checked = data.incEvaluater !== false;
+
+        document.getElementById('weightEsgReporting').value = formatWeightInput_(data.weightEsgReporting, '20%');
+        document.getElementById('weightSupplyChain').value = formatWeightInput_(data.weightSupplyChain, '15%');
+        document.getElementById('weightDataChallenges').value = formatWeightInput_(data.weightDataChallenges, '15%');
+        document.getElementById('weightDigital').value = formatWeightInput_(data.weightDigital, '15%');
+        document.getElementById('weightTriggers').value = formatWeightInput_(data.weightTriggers, '20%');
+        document.getElementById('weightEvaluaterFit').value = formatWeightInput_(data.weightEvaluaterFit, '15%');
+
+        document.getElementById('minEmailPriorityScore').value = Number(data.minEmailPriorityScore) || 80;
+        document.getElementById('weightEmailCompanyScore').value = formatWeightInput_(data.weightEmailCompanyScore, '40%');
+        document.getElementById('weightEmailPersonaFit').value = formatWeightInput_(data.weightEmailPersonaFit, '35%');
+        document.getElementById('weightEmailBuyingSignal').value = formatWeightInput_(data.weightEmailBuyingSignal, '25%');
+        document.getElementById('humanApprovalRequired').checked = data.humanApprovalRequired !== false;
+        document.getElementById('autoSendEnabled').checked = data.autoSendEnabled === true;
+
+        const aiProv = String(data.aiProvider || 'GEMINI').toUpperCase().indexOf('OPENAI') >= 0 ? 'OPENAI' : 'GEMINI';
+        document.getElementById('aiProviderSelect').value = aiProv;
+        renderAiModelOptions_(aiProv, data.aiModel || (aiProv === 'GEMINI' ? 'gemini-3.8-flash' : 'gpt-4o'));
+
+        document.getElementById('searchProviderSelect').value = normalizePresetSelectValue_(
+          data.searchProvider,
+          SEARCH_PROVIDER_PRESETS_,
+          'None (AI Grounding Only)'
+        );
+        document.getElementById('searchEndpointInput').value = data.searchEndpoint || '';
+
+        document.getElementById('b2bDbProviderSelect').value = normalizePresetSelectValue_(
+          data.b2bDbProvider,
+          B2B_PROVIDER_PRESETS_,
+          'None'
+        );
+        document.getElementById('b2bDbEndpointInput').value = data.b2bDbEndpoint || '';
+
+        document.getElementById('emailVerifierSelect').value = data.emailVerifier || 'ZeroBounce';
+        document.getElementById('emailEndpoint').value = data.emailEndpoint || '';
+
+        const senderSel = document.getElementById('senderProviderSelect');
+        senderSel.value = normalizeSenderProviderOption_(data.emailSenderProvider);
+        if (!senderSel.value) senderSel.value = 'Workspace Gmail (Drafts Only)';
+
+        document.getElementById('senderEndpointInput').value = data.emailSenderEndpoint || '';
+
+        document.getElementById('senderName').value = data.senderName || '';
+        document.getElementById('senderTitle').value = data.senderTitle || '';
+        document.getElementById('senderCompany').value = data.senderCompany || '';
+        document.getElementById('senderEmail').value = data.senderEmail || '';
+        document.getElementById('replyToEmail').value = data.replyToEmail || data.senderEmail || '';
+
+        onSearchChanged();
+        onB2bDbChanged();
+        onVerifierChanged();
+        onSenderChanged();
+      }
+
+      function onCampaignSelected(skipSync, statusPrefix) {
+        const cid = document.getElementById('campaignSelect').value;
+        if (!cid) return;
+        clearAuditBox_();
+
+        if (cid === '__NEW_CAMPAIGN__') {
+          const selectedVal = document.getElementById('departmentOwner').value;
+          const clientName = (selectedVal && selectedVal !== '__ADD_NEW_CLIENT__')
+            ? selectedVal
+            : (lastValidClientOwner || 'Growth Target');
+          populateNewCampaignDefaults_(clientName);
+          refreshDeliverabilitySnapshot_();
+          refreshBudgetSnapshot_();
+          const suggestedId = document.getElementById('campaignIdInput').value;
+          showStatus('🆕 Ready to create a new campaign for "' + clientName + '" (suggested ID: "' + suggestedId + '"). Customize fields and click Save.', 'info');
+          const idInput = document.getElementById('campaignIdInput');
+          if (idInput) idInput.focus();
+          return;
+        }
+
+        const localData = (serverConfigsMap && serverConfigsMap[cid]) ? serverConfigsMap[cid] : { id: cid };
+        populateFormWithData(localData);
+        refreshDeliverabilitySnapshot_();
+        refreshBudgetSnapshot_();
+        showStatus((statusPrefix || '') + 'Loaded configuration for ' + cid, 'info');
+
+        if (!skipSync) {
+          setPipelineBusy_(true);
+          google.script.run
+            .withSuccessHandler(function(res) {
+              setPipelineBusy_(false);
+              if (res && res.success) {
+                if (res.config) {
+                  serverConfigsMap[cid] = res.config;
+                  populateFormWithData(res.config);
+                  renderCampaignOptionsForClient(getCampaignClient_(cid), cid);
+                }
+                refreshDeliverabilitySnapshot_();
+                refreshBudgetSnapshot_();
+                showStatus('✅ ' + (statusPrefix || '') + cid + ' is now active on Dashboard and across all tabs!', 'success');
+              }
+            })
+            .withFailureHandler(function(err) {
+              setPipelineBusy_(false);
+              showStatus('⚠️ Loaded locally, but sheet sync failed: ' + err.message, 'error');
+            })
+            .selectAndActivateCampaign(cid);
+        }
+      }
+
+      function onProviderChanged() {
+        const p = document.getElementById('aiProviderSelect').value;
+        const defaultModel = (p === 'OPENAI') ? 'gpt-4o' : 'gemini-3.8-flash';
+        renderAiModelOptions_(p, defaultModel);
+      }
+
+      function onSearchChanged() {
+        const sel = document.getElementById('searchProviderSelect');
+        if (!sel) return;
+        const val = sel.value;
+        const endpointField = document.getElementById('searchEndpointField');
+        const hintEl = document.getElementById('searchHint');
+        const selectedClient = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : 'Growth Target';
+        const isLocal = isLocalBrand_(selectedClient);
+        const prefix = normalizeClientPrefix_(selectedClient);
+
+        if (endpointField) {
+          endpointField.style.display = (val === 'Custom HTTPS') ? 'block' : 'none';
+        }
+        if (!hintEl) return;
+
+        if (val === 'Serper.dev (Google Search)') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'SERPER_API_KEY' : prefix + 'SERPER_API_KEY') + ' ($0.001/query). Auto-bypasses with warning if out of credits.';
+        } else if (val === 'SearchAPI.io (Google Search)') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'SEARCHAPI_API_KEY' : prefix + 'SEARCHAPI_API_KEY') + ' (includes free $0.00 balance check & auto-bypass).';
+        } else if (val === 'SerpApi (Google Search)') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'SERPAPI_API_KEY' : prefix + 'SERPAPI_API_KEY') + ' (includes free $0.00 balance check & auto-bypass).';
+        } else if (val === 'Custom HTTPS') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'CUSTOM_SEARCH_API_KEY' : prefix + 'CUSTOM_SEARCH_API_KEY') + ' + HTTPS endpoint below.';
+        } else {
+          hintEl.textContent = 'Uses AI Search Grounding (or Apollo 0-credit Search if configured) at $0.00 Search API cost.';
+        }
+      }
+
+      function onB2bDbChanged() {
+        const sel = document.getElementById('b2bDbProviderSelect');
+        if (!sel) return;
+        const val = sel.value;
+        const endpointField = document.getElementById('b2bDbEndpointField');
+        const hintEl = document.getElementById('b2bDbHint');
+        const selectedClient = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : 'Growth Target';
+        const isLocal = isLocalBrand_(selectedClient);
+        const prefix = normalizeClientPrefix_(selectedClient);
+
+        if (endpointField) {
+          endpointField.style.display = (val === 'Custom HTTPS') ? 'block' : 'none';
+        }
+        if (!hintEl) return;
+
+        if (val === 'Apollo.io') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'APOLLO_API_KEY' : prefix + 'APOLLO_API_KEY') + ' (0-credit Search + Verified Match; phones OFF). Verified matches skip Verifier.';
+        } else if (val === 'Hunter.io') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'HUNTER_API_KEY' : prefix + 'HUNTER_API_KEY') + ' (Email Finder + Domain Pattern). Verified matches skip Verifier.';
+        } else if (val === 'People Data Labs') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'PDL_API_KEY' : prefix + 'PDL_API_KEY') + ' (last-resort enrichment; pairs with Verifier if enabled).';
+        } else if (val.indexOf('Auto Waterfall') >= 0) {
+          hintEl.textContent = 'Tries configured keys in cost order: Apollo -> Hunter -> PDL (' + (isLocal ? 'APOLLO_ / HUNTER_ / PDL_API_KEY' : prefix + '*') + '). Auto-skips exhausted services.';
+        } else if (val === 'Custom HTTPS') {
+          hintEl.textContent = 'Uses ' + (isLocal ? 'CUSTOM_B2B_API_KEY' : prefix + 'CUSTOM_B2B_API_KEY') + ' + HTTPS endpoint below.';
+        } else {
+          hintEl.textContent = 'Disabled — uses Search + $0.00 Domain-Pattern Memory + Email Verifier.';
+        }
+      }
+
+      function onVerifierChanged() {
+        const v = document.getElementById('emailVerifierSelect').value;
+        const ep = document.getElementById('emailEndpoint');
+        const hintEl = document.getElementById('verifierHint');
+        const selectedClient = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : 'Growth Target';
+        const isLocal = isLocalBrand_(selectedClient);
+        const prefix = normalizeClientPrefix_(selectedClient);
+
+        if (v === 'ZeroBounce') ep.placeholder = 'https://api.zerobounce.net/v2/validate';
+        if (v === 'MillionVerifier') ep.placeholder = 'https://api.millionverifier.com/api/v3/';
+        if (v === 'NeverBounce') ep.placeholder = 'https://api.neverbounce.com/v4/single/check';
+        if (v === 'Custom HTTPS') ep.placeholder = 'https://your-custom-api.com/verify';
+
+        if (!hintEl) return;
+        if (v === 'None') {
+          hintEl.textContent = 'Skipped — trusts B2B verified emails if active, or marks inferred guesses "unverified / Needs Review".';
+        } else {
+          const baseKey = (v === 'MillionVerifier')
+            ? 'MILLIONVERIFIER_API_KEY'
+            : ((v === 'NeverBounce')
+              ? 'NEVERBOUNCE_API_KEY'
+              : ((v === 'Custom HTTPS') ? 'CUSTOM_VERIFIER_API_KEY' : 'ZEROBOUNCE_API_KEY'));
+          hintEl.textContent = 'Uses ' + (isLocal ? baseKey : prefix + baseKey) + ' (or _VERIFIER_API_KEY). Skipped automatically if B2B DB already verified the email.';
+        }
+      }
+
+      function onSenderChanged() {
+        const p = document.getElementById('senderProviderSelect').value;
+        const label = document.getElementById('senderEndpointLabel');
+        const input = document.getElementById('senderEndpointInput');
+        const hint = document.getElementById('senderEndpointHint');
+        const emailHint = document.getElementById('senderEmailHint');
+        const selectedClient = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : 'Growth Target';
+        const isLocal = isLocalBrand_(selectedClient);
+        const prefix = normalizeClientPrefix_(selectedClient);
+
+        if (p.indexOf('Microsoft 365') >= 0) {
+          label.textContent = 'Email Sender Endpoint (Not Required for Microsoft 365)';
+          if (isLocal) {
+            input.placeholder = 'Not required — uses local MS_TENANT_ID / MS_CLIENT_ID / MS_CLIENT_SECRET';
+            hint.textContent = 'Requires MS_TENANT_ID, MS_CLIENT_ID, and MS_CLIENT_SECRET in Script Properties, plus Sender Email / Mailbox below.';
+          } else {
+            input.placeholder = 'Not required — uses ' + prefix + 'MS_* Script Properties';
+            hint.textContent = 'Requires ' + prefix + 'MS_TENANT_ID, ' + prefix + 'MS_CLIENT_ID, and ' + prefix + 'MS_CLIENT_SECRET in Script Properties, plus the client\'s Microsoft 365 primary mailbox in Sender Email below.';
+          }
+          if (emailHint) {
+            emailHint.textContent = 'Required for Microsoft 365: enter the exact Exchange Online primary mailbox / UPN (e.g. sales@clientdomain.com).';
+          }
+        } else if (p.indexOf('Gmail') >= 0) {
+          label.textContent = 'Email Sender Endpoint (Not Required for Gmail)';
+          if (isLocal) {
+            input.placeholder = 'Not required — sends via your local Google Workspace';
+            hint.textContent = 'Your local Google Workspace email will be used automatically. No endpoint required.';
+          } else {
+            input.placeholder = 'Not required — routed via client Gmail Relay Script Properties';
+            hint.textContent = 'Requires ' + prefix + 'GMAIL_RELAY_URL and ' + prefix + 'GMAIL_RELAY_SECRET in Script Properties so emails go from the client\'s Google Workspace mailbox (e.g. sales@evaluater.ai).';
+          }
+          if (emailHint) {
+            emailHint.textContent = 'For client Workspace Relay, this is their mailbox or alias.';
+          }
+        } else if (p === 'Smartlead') {
+          label.textContent = 'Smartlead Campaign ID';
+          input.placeholder = 'e.g. 123456';
+          hint.textContent = isLocal
+            ? 'Enter Smartlead Campaign ID (uses SMARTLEAD_API_KEY).'
+            : 'Enter Smartlead Campaign ID (uses ' + prefix + 'SMARTLEAD_API_KEY).';
+          if (emailHint) {
+            emailHint.textContent = 'Sender mailbox associated with your Smartlead campaign.';
+          }
+        } else if (p === 'Instantly') {
+          label.textContent = 'Instantly Campaign ID';
+          input.placeholder = 'e.g. 987654-abcd-ef01';
+          hint.textContent = isLocal
+            ? 'Enter Instantly Campaign UUID (uses INSTANTLY_API_KEY).'
+            : 'Enter Instantly Campaign UUID (uses ' + prefix + 'INSTANTLY_API_KEY).';
+          if (emailHint) {
+            emailHint.textContent = 'Sender mailbox associated with your Instantly campaign.';
+          }
+        } else if (p === 'Custom Webhook') {
+          label.textContent = 'Webhook URL (Make, Zapier, CRM)';
+          input.placeholder = 'https://hook.eu1.make.com/...';
+          hint.textContent = 'Enter the full HTTPS URL where approved leads will be posted.';
+          if (emailHint) {
+            emailHint.textContent = 'Sender email passed in the webhook JSON payload.';
+          }
+        }
+      }
+
+      function refreshBudgetSnapshot_() {
+        const meterEl = document.getElementById('clientBudgetMeter');
+        if (!meterEl) return;
+
+        const ownerVal = document.getElementById('departmentOwner').value;
+        const clientName = (ownerVal && ownerVal !== '__ADD_NEW_CLIENT__')
+          ? ownerVal
+          : (lastValidClientOwner || 'Growth Target');
+        const campSelectVal = document.getElementById('campaignSelect').value;
+        const typedCid = document.getElementById('campaignIdInput').value.trim();
+        const campaignId = (campSelectVal && campSelectVal !== '__NEW_CAMPAIGN__')
+          ? campSelectVal
+          : typedCid;
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            if (!res || !res.success) return;
+            renderBudgetMeter_(res.clientName, res.todaySpend, res.dailyCap, res.remainingUsd, res.isOverCap);
+          })
+          .withFailureHandler(function(err) {
+            meterEl.className = 'budget-pill';
+            meterEl.textContent = '💰 Daily Spend: Could not check cap (' + err.message + ')';
+          })
+          .getClientBudgetSnapshot(clientName, campaignId);
+      }
+
+      function renderBudgetMeter_(clientName, todaySpend, dailyCap, remainingUsd, isOverCap) {
+        const meterEl = document.getElementById('clientBudgetMeter');
+        if (!meterEl) return;
+        const spentNum = Number(todaySpend) || 0;
+        const capNum = Number(dailyCap) || 0;
+        const remNum = Number(remainingUsd) || 0;
+
+        if (isOverCap || spentNum >= capNum) {
+          meterEl.className = 'budget-pill over';
+          meterEl.textContent = '🛑 ' + clientName + ': $' + spentNum.toFixed(4) + ' / $' + capNum.toFixed(2) + ' daily cap REACHED (Locked)';
+        } else if (capNum > 0 && spentNum >= capNum * 0.8) {
+          meterEl.className = 'budget-pill warn';
+          meterEl.textContent = '⚠️ ' + clientName + ': $' + spentNum.toFixed(4) + ' / $' + capNum.toFixed(2) + ' cap ($' + remNum.toFixed(2) + ' left)';
+        } else {
+          meterEl.className = 'budget-pill ok';
+          meterEl.textContent = '💰 ' + clientName + ': $' + spentNum.toFixed(4) + ' spent today / $' + capNum.toFixed(2) + ' cap ($' + remNum.toFixed(2) + ' left)';
+        }
+      }
+
+      function runConnectionBudgetAudit() {
+        if (isPipelineBusy) return;
+        const ownerVal = document.getElementById('departmentOwner').value;
+        if (!ownerVal || ownerVal === '__ADD_NEW_CLIENT__') {
+          showStatus('⚠️ Select a Client / Owner first before running the connection audit.', 'error');
+          return;
+        }
+
+        const campSelectVal = document.getElementById('campaignSelect').value;
+        const typedCid = document.getElementById('campaignIdInput').value.trim();
+        const campaignId = (campSelectVal && campSelectVal !== '__NEW_CAMPAIGN__')
+          ? campSelectVal
+          : typedCid;
+
+        const auditInput = {
+          clientName: ownerVal,
+          campaignId: campaignId,
+          aiProvider: document.getElementById('aiProviderSelect').value,
+          aiModel: getSelectedAiModel_(),
+          searchProvider: document.getElementById('searchProviderSelect').value,
+          searchEndpoint: document.getElementById('searchEndpointInput').value.trim(),
+          b2bDbProvider: document.getElementById('b2bDbProviderSelect').value,
+          b2bDbEndpoint: document.getElementById('b2bDbEndpointInput').value.trim(),
+          emailVerifier: document.getElementById('emailVerifierSelect').value,
+          emailEndpoint: document.getElementById('emailEndpoint').value.trim(),
+          emailSenderProvider: document.getElementById('senderProviderSelect').value,
+          emailSenderEndpoint: document.getElementById('senderEndpointInput').value.trim(),
+          senderEmail: document.getElementById('senderEmail').value.trim()
+        };
+
+        setPipelineBusy_(true);
+        showStatus('🩺 Testing Budget, AI, Search API, B2B DB, Verifier & Sender for "' + ownerVal + '" ($0.00 dry-run)...', 'info');
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            setPipelineBusy_(false);
+            if (!res) {
+              showStatus('⚠️ Audit returned an empty response.', 'error');
+              return;
+            }
+            if (res.budget) {
+              renderBudgetMeter_(
+                res.clientName,
+                res.budget.todaySpend,
+                res.budget.dailyCap,
+                res.budget.remainingUsd,
+                res.budget.status === 'FAIL'
+              );
+            }
+            renderAuditResultsBox_(res);
+
+            if (res.overallStatus === 'PASS') {
+              showStatus('✅ All connections & budget checks PASSED for "' + res.clientName + '" (' + res.checkedAt + '). Ready to run!', 'success');
+            } else if (res.overallStatus === 'WARN') {
+              showStatus('⚠️ Connection audit passed with warnings for "' + res.clientName + '" (' + res.checkedAt + '). Review details above.', 'warn');
+            } else {
+              showStatus('❌ Connection / Budget audit detected blocking issue(s) for "' + res.clientName + '". Review details above before running.', 'error');
+            }
+          })
+          .withFailureHandler(function(err) {
+            setPipelineBusy_(false);
+            showStatus('Audit error: ' + err.message, 'error');
+          })
+          .runClientConnectionAndBudgetAudit(auditInput);
+      }
+
+      function renderAuditResultsBox_(res) {
+        const box = document.getElementById('auditResultsBox');
+        if (!box) return;
+        box.innerHTML = '';
+
+        function appendAuditRow(title, item) {
+          const st = (item && item.status) ? String(item.status).toUpperCase() : 'WARN';
+          const icon = st === 'PASS' ? '✅' : (st === 'WARN' ? '⚠️' : (st === 'INFO' ? 'ℹ️' : '❌'));
+          const cls = st === 'PASS' ? 'pass' : (st === 'WARN' ? 'warn' : (st === 'INFO' ? 'info' : 'fail'));
+
+          const row = document.createElement('div');
+          row.className = 'audit-row';
+
+          const badge = document.createElement('span');
+          badge.className = 'audit-tag ' + cls;
+          badge.textContent = icon + ' ' + title + ' [' + st + ']: ';
+
+          const txt = document.createElement('span');
+          txt.textContent = (item && item.message) ? item.message : 'No details';
+
+          row.appendChild(badge);
+          row.appendChild(txt);
+          box.appendChild(row);
+        }
+
+        appendAuditRow('Budget', res.budget);
+        appendAuditRow('AI (' + ((res.ai && res.ai.provider) || 'LLM') + ')', res.ai);
+        const searchItem = res.search || res.serper;
+        if (searchItem) {
+          appendAuditRow('Search (' + (searchItem.provider || 'None') + ')', searchItem);
+        }
+        if (res.b2bDb) {
+          appendAuditRow('B2B DB (' + (res.b2bDb.provider || 'None') + ')', res.b2bDb);
+        }
+        appendAuditRow('Verifier (' + ((res.verifier && res.verifier.provider) || 'None') + ')', res.verifier);
+        appendAuditRow('Sender (' + ((res.sender && res.sender.provider) || 'Gmail') + ')', res.sender);
+        box.style.display = 'block';
+      }
+
+      function saveConfiguration() {
+        if (isPipelineBusy) return;
+        const cid = document.getElementById('campaignIdInput').value.trim();
+        const cname = document.getElementById('campaignNameInput').value.trim();
+        const clientOwner = document.getElementById('departmentOwner').value;
+
+        if (!clientOwner || clientOwner === '__ADD_NEW_CLIENT__') {
+          showStatus('⚠️ Please select a Client / Owner or finish saving your new client name first.', 'error');
+          return;
+        }
+        if (!cid) {
+          const suggested = suggestNextCampaignId_(clientOwner);
+          showStatus('⚠️ Please enter a Campaign ID (e.g. ' + suggested + ') before saving.', 'error');
+          document.getElementById('campaignIdInput').focus();
+          return;
+        }
+        if (document.getElementById('targetCountriesSelect').value === '__CUSTOM_COUNTRY__' &&
+            !document.getElementById('targetCountriesCustomInput').value.trim()) {
+          ensureTargetingSectionExpanded_();
+          showStatus('⚠️ Please enter Custom Countries / Regions or select one of the preset options.', 'error');
+          document.getElementById('targetCountriesCustomInput').focus();
+          return;
+        }
+        if (document.getElementById('targetIndustriesSelect').value === '__CUSTOM_INDUSTRY__' &&
+            !document.getElementById('targetIndustriesCustomInput').value.trim()) {
+          ensureTargetingSectionExpanded_();
+          showStatus('⚠️ Please enter Custom Target Industries or select one of the preset options.', 'error');
+          document.getElementById('targetIndustriesCustomInput').focus();
+          return;
+        }
+        if (document.getElementById('companySizeSelect').value === '__CUSTOM_SIZE__' &&
+            !document.getElementById('companySizeCustomInput').value.trim()) {
+          ensureTargetingSectionExpanded_();
+          showStatus('⚠️ Please enter a Custom Company Size or select one of the preset ranges.', 'error');
+          document.getElementById('companySizeCustomInput').focus();
+          return;
+        }
+        if (document.getElementById('aiModelSelect').value === '__CUSTOM_MODEL__' &&
+            !document.getElementById('aiModelCustomInput').value.trim()) {
+          ensureSectionExpanded_('secAI', 'iconAI');
+          showStatus('⚠️ Please enter a Custom AI Model ID or select a preset model.', 'error');
+          document.getElementById('aiModelCustomInput').focus();
+          return;
+        }
+
+        const selectedSearchProvider = document.getElementById('searchProviderSelect').value;
+        const searchEndpointVal = document.getElementById('searchEndpointInput').value.trim();
+        if (selectedSearchProvider === 'Custom HTTPS' && !/^https:\/\//i.test(searchEndpointVal)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ Custom Search HTTPS requires a valid https:// endpoint URL in Section 5.', 'error');
+          document.getElementById('searchEndpointInput').focus();
+          return;
+        }
+
+        const selectedB2bProvider = document.getElementById('b2bDbProviderSelect').value;
+        const b2bEndpointVal = document.getElementById('b2bDbEndpointInput').value.trim();
+        if (selectedB2bProvider === 'Custom HTTPS' && !/^https:\/\//i.test(b2bEndpointVal)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ Custom B2B DB HTTPS requires a valid https:// endpoint URL in Section 5.', 'error');
+          document.getElementById('b2bDbEndpointInput').focus();
+          return;
+        }
+
+        const selectedSenderProvider = document.getElementById('senderProviderSelect').value;
+        const senderEmailVal = document.getElementById('senderEmail').value.trim();
+        if (selectedSenderProvider.indexOf('Microsoft 365') >= 0 && (!senderEmailVal || senderEmailVal.indexOf('@') < 1)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ Microsoft 365 requires a valid Sender Email / Mailbox (e.g. sales@clientdomain.com) in Section 5 before saving.', 'error');
+          document.getElementById('senderEmail').focus();
+          return;
+        }
+
+        const payload = {
+          id: cid,
+          name: cname || cid,
+          department: clientOwner,
+          country: getSelectedTargetCountries_(),
+          industry: getSelectedTargetIndustries_(),
+          size: getSelectedCompanySize_(),
+          limit: Number(document.getElementById('companyLimit').value) || 5,
+          researchDepth: document.getElementById('researchDepth').value,
+          evidencePeriodMonths: Number(document.getElementById('evidencePeriodMonths').value) || 12,
+          minCompanyScore: Number(document.getElementById('minCompanyScore').value) || 80,
+          minPersonaScore: Number(document.getElementById('minPersonaScore').value) || 85,
+          titles: document.getElementById('targetTitles').value.trim(),
+          campaignFocus: document.getElementById('campaignFocus').value.trim(),
+          searchKeywords: document.getElementById('searchKeywords').value.trim(),
+          presetNeed: document.getElementById('presetNeedSelect').value,
+          customBusinessNeeds: document.getElementById('customBusinessNeeds').value.trim(),
+
+          incEsgObligations: document.getElementById('incEsgObligations').checked,
+          incEsgMaturity: document.getElementById('incEsgMaturity').checked,
+          incSupplyChain: document.getElementById('incSupplyChain').checked,
+          incScope3: document.getElementById('incScope3').checked,
+          incDataChallenges: document.getElementById('incDataChallenges').checked,
+          incDigital: document.getElementById('incDigital').checked,
+          incEsgGovernance: document.getElementById('incEsgGovernance').checked,
+          incTriggers: document.getElementById('incTriggers').checked,
+          incEvaluater: document.getElementById('incEvaluater').checked,
+
+          weightEsgReporting: document.getElementById('weightEsgReporting').value.trim() || '20%',
+          weightSupplyChain: document.getElementById('weightSupplyChain').value.trim() || '15%',
+          weightDataChallenges: document.getElementById('weightDataChallenges').value.trim() || '15%',
+          weightDigital: document.getElementById('weightDigital').value.trim() || '15%',
+          weightTriggers: document.getElementById('weightTriggers').value.trim() || '20%',
+          weightEvaluaterFit: document.getElementById('weightEvaluaterFit').value.trim() || '15%',
+
+          minEmailPriorityScore: Number(document.getElementById('minEmailPriorityScore').value) || 80,
+          weightEmailCompanyScore: document.getElementById('weightEmailCompanyScore').value.trim() || '40%',
+          weightEmailPersonaFit: document.getElementById('weightEmailPersonaFit').value.trim() || '35%',
+          weightEmailBuyingSignal: document.getElementById('weightEmailBuyingSignal').value.trim() || '25%',
+          humanApprovalRequired: document.getElementById('humanApprovalRequired').checked,
+          autoSendEnabled: document.getElementById('autoSendEnabled').checked,
+
+          aiProvider: document.getElementById('aiProviderSelect').value,
+          aiModel: getSelectedAiModel_(),
+
+          searchProvider: selectedSearchProvider,
+          searchEndpoint: searchEndpointVal,
+          b2bDbProvider: selectedB2bProvider,
+          b2bDbEndpoint: b2bEndpointVal,
+
+          emailVerifier: document.getElementById('emailVerifierSelect').value,
+          emailEndpoint: document.getElementById('emailEndpoint').value.trim(),
+          emailSenderProvider: selectedSenderProvider,
+          emailSenderEndpoint: document.getElementById('senderEndpointInput').value.trim(),
+
+          senderName: document.getElementById('senderName').value.trim(),
+          senderTitle: document.getElementById('senderTitle').value.trim(),
+          senderCompany: document.getElementById('senderCompany').value.trim(),
+          senderEmail: senderEmailVal,
+          replyToEmail: document.getElementById('replyToEmail').value.trim()
+        };
+
+        serverConfigsMap[cid] = payload;
+
+        setPipelineBusy_(true);
+        showStatus('Saving campaign settings across all tabs & updating Dashboard...', 'info');
+        google.script.run
+          .withSuccessHandler(function(res) {
+            setPipelineBusy_(false);
+            showStatus('✅ ' + (res.message || 'Saved successfully!'), 'success');
+            refreshCampaigns(true, (res && res.campaignId) ? res.campaignId : cid);
+          })
+          .withFailureHandler(function(err) {
+            setPipelineBusy_(false);
+            showStatus('Save error: ' + err.message, 'error');
+          })
+          .studioDirectSaveCampaignPipeline(payload);
+      }
+
+      function runDiscovery() {
+        if (isPipelineBusy) return;
+        const cid = document.getElementById('campaignIdInput').value.trim();
+        if (!cid) {
+          showStatus('⚠️ Please select or enter a Campaign ID first.', 'error');
+          document.getElementById('campaignIdInput').focus();
+          return;
+        }
+        if (document.getElementById('campaignSelect').value === '__NEW_CAMPAIGN__' && !serverConfigsMap[cid]) {
+          showStatus('⚠️ Please click "💾 Save Campaign Settings" first so "' + cid + '" is saved before running Discovery.', 'error');
+          return;
+        }
+
+        setPipelineBusy_(true);
+        showStatus('🔍 Agent 1 is discovering target companies... Please wait (buttons locked until complete).', 'info');
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            setPipelineBusy_(false);
+            refreshBudgetSnapshot_();
+            if (res && res.success) {
+              showStatus('✅ ' + res.message, 'success');
+            } else {
+              showStatus('⚠️ ' + (res ? res.message : 'Discovery finished with no companies.'), 'error');
+            }
+          })
+          .withFailureHandler(function(err) {
+            setPipelineBusy_(false);
+            refreshBudgetSnapshot_();
+            showStatus('Discovery Error: ' + err.message, 'error');
+          })
+          .runCompanyDiscoveryFromSidebar(cid);
+      }
+
+      function runPersonaMapper() {
+        if (isPipelineBusy) return;
+        const cid = document.getElementById('campaignIdInput').value.trim();
+        if (!cid) {
+          showStatus('⚠️ Please select or enter a Campaign ID first.', 'error');
+          document.getElementById('campaignIdInput').focus();
+          return;
+        }
+        if (document.getElementById('campaignSelect').value === '__NEW_CAMPAIGN__' && !serverConfigsMap[cid]) {
+          showStatus('⚠️ Please click "💾 Save Campaign Settings" first so "' + cid + '" is saved before running Persona Mapper.', 'error');
+          return;
+        }
+
+        setPipelineBusy_(true);
+        showStatus('👤 Agent 2 is mapping decision-makers and emails... Please wait (buttons locked until complete).', 'info');
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            setPipelineBusy_(false);
+            refreshBudgetSnapshot_();
+            if (res && res.success) {
+              if (res.hasWarnings || (Array.isArray(res.warnings) && res.warnings.length > 0)) {
+                showStatus('⚠️ ' + res.message, 'warn');
+              } else {
+                showStatus('✅ ' + res.message, 'success');
+              }
+            } else {
+              showStatus('⚠️ ' + (res ? res.message : 'Persona Mapper finished with no leads.'), 'error');
+            }
+          })
+          .withFailureHandler(function(err) {
+            setPipelineBusy_(false);
+            refreshBudgetSnapshot_();
+            showStatus('Persona Mapper Error: ' + err.message, 'error');
+          })
+          .runPersonaMapperFromSidebar(cid);
+      }
+
+      function openReviewQueue() {
+        showStatus('Navigating to Prospect Review Queue...', 'info');
+        google.script.run
+          .withSuccessHandler(function(res) {
+            if (res && res.success) {
+              showStatus(res.message, 'success');
+            } else {
+              showStatus(res ? res.message : 'Review Queue sheet was not found.', 'error');
+            }
+          })
+          .withFailureHandler(function(err) {
+            showStatus('Failed to switch tab: ' + err.message, 'error');
+          })
+          .navigateToReviewQueueSheet();
+      }
+
+      function getCurrentDeliverabilityFilters_() {
+        const mode = document.getElementById('delivScopeSelect')
+          ? document.getElementById('delivScopeSelect').value
+          : 'matchFilters';
+
+        if (mode === 'all') {
+          return { clientFilter: 'All Clients', campaignFilter: 'All Campaigns' };
+        }
+
+        const ownerVal = document.getElementById('departmentOwner').value;
+        const clientFilter = (ownerVal && ownerVal !== '__ADD_NEW_CLIENT__')
+          ? ownerVal
+          : (lastValidClientOwner || 'Growth Target');
+
+        if (mode === 'clientAll') {
+          return { clientFilter: clientFilter, campaignFilter: 'All Campaigns' };
+        }
+
+        const campSelectVal = document.getElementById('campaignSelect').value;
+        const campaignFilter = (campSelectVal && campSelectVal !== '__NEW_CAMPAIGN__')
+          ? campSelectVal
+          : 'All Campaigns';
+
+        return { clientFilter: clientFilter, campaignFilter: campaignFilter };
+      }
+
+      function refreshDeliverabilitySnapshot_() {
+        const filters = getCurrentDeliverabilityFilters_();
+        const scopeText = document.getElementById('delivScopeText');
+        if (scopeText) {
+          scopeText.textContent = 'Querying: ' + filters.clientFilter + '  |  ' + filters.campaignFilter;
+        }
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            if (!res || !res.success) return;
+            document.getElementById('delivSent').textContent = res.sent || 0;
+            document.getElementById('delivDelivered').textContent = res.delivered || 0;
+            document.getElementById('delivHardBounce').textContent = res.hardBounces || 0;
+            document.getElementById('delivSoftBounce').textContent = res.softBounces || 0;
+            document.getElementById('delivReplied').textContent = res.replied || 0;
+            document.getElementById('delivDeliveryRate').textContent = ((res.deliveryRate || 0) * 100).toFixed(1) + '%';
+            document.getElementById('delivBounceRate').textContent = ((res.bounceRate || 0) * 100).toFixed(1) + '%';
+            document.getElementById('delivReplyRate').textContent = ((res.replyRate || 0) * 100).toFixed(1) + '%';
+
+            const metaEl = document.getElementById('delivMetaText');
+            if (metaEl) {
+              if ((res.sent || 0) === 0 && (res.hardBounces || 0) === 0 && (res.softBounces || 0) === 0 && (res.replied || 0) === 0) {
+                metaEl.textContent = 'No EmailEvents recorded for "' + res.clientFilter + ' | ' + res.campaignFilter + '" yet.';
+              } else {
+                const parts = [];
+                if (res.lastEventAt) parts.push('Last event: ' + res.lastEventAt);
+                if (res.topSmtpError) parts.push('Top SMTP bounce: ' + res.topSmtpError);
+                metaEl.textContent = parts.length > 0 ? parts.join(' • ') : 'Metrics synced from EmailEvents.';
+              }
+            }
+          })
+          .withFailureHandler(function(err) {
+            const metaEl = document.getElementById('delivMetaText');
+            if (metaEl) metaEl.textContent = 'Could not query EmailEvents: ' + err.message;
+          })
+          .queryEmailDeliverabilityMetrics(filters.clientFilter, filters.campaignFilter);
+      }
+
+      function syncDeliverabilityFromSidebar() {
+        if (isPipelineBusy) return;
+        const filters = getCurrentDeliverabilityFilters_();
+        setPipelineBusy_(true);
+        showStatus('⚡ Syncing deliverability events for ' + filters.clientFilter + ' | ' + filters.campaignFilter + '...', 'info');
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            setPipelineBusy_(false);
+            refreshDeliverabilitySnapshot_();
+            if (res && res.success && !res.hasWarnings) {
+              showStatus('✅ ' + (res.message || 'Deliverability events synced!'), 'success');
+            } else {
+              const msg = (res && res.message) ? res.message : 'Sync completed with warnings.';
+              showStatus('⚠️ ' + msg, 'error', res ? res.authUrl : '');
+            }
+          })
+          .withFailureHandler(function(err) {
+            setPipelineBusy_(false);
+            showStatus('Deliverability sync error: ' + err.message, 'error');
+          })
+          .syncEmailDeliverabilityFromSidebar(filters.clientFilter, filters.campaignFilter);
+      }
+
+      function openDeliverabilityTabFromSidebar() {
+        showStatus('Opening Email Deliverability tab...', 'info');
+        google.script.run
+          .withSuccessHandler(function(res) {
+            if (res && res.success) {
+              showStatus(res.message, 'success');
+            } else {
+              showStatus(res && res.message ? res.message : 'Could not open Email Deliverability tab.', 'error');
+            }
+          })
+          .withFailureHandler(function(err) {
+            showStatus('Tab switch error: ' + err.message, 'error');
+          })
+          .openEmailDeliverabilitySheet();
+      }
+    </script>
+  </body>
+</html>

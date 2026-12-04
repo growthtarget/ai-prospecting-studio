@@ -1,0 +1,2504 @@
+/**
+ * ============================================================================
+ * AI PROSPECTING STUDIO + PERSONA MAPPER (v2.0)
+ * AGENT 1: COMPANY DISCOVERY & RESEARCH AGENT (B2B DB + SEARCH + MULTI-AI)
+ * ============================================================================
+ * File: CompanyDiscovery.gs / CompanyDiscovery.js
+ *
+ * CAPABILITIES:
+ * 1. Clean Capability-Adaptive Handoff (Zero Email Verification):
+ *    - Stage 0: Fail-closed Client/Owner verification, O(1) pre-flight budget
+ *      cap & AI key gate, Lists & Settings domain suppression load, and $0.00
+ *      pre-run B2B/Search credit balance checks.
+ *    - Stage 1 (B2B DB): Sources real ICP accounts via Apollo Company Search
+ *      ($0.00), Hunter Discover ($0.00), PDL Company Search ($0.100/record w/
+ *      atomic pre-fetch budget reservation), Auto Waterfall, or Custom HTTPS.
+ *    - Stage 2 (Search API): Runs 1-2 compact queries via Serper.dev, SearchAPI.io,
+ *      SerpApi, or Custom Search for buying triggers, evidence URLs, and gap-fill
+ *      (using Serper Free Tier-safe syntax without @domain).
+ *    - Stage 3 (Primary AI): Evaluates, scores (0-100), synthesizes triggers &
+ *      fills gaps in one call—disabling redundant AI web_search/grounding when
+ *      Search API already supplied live web results, and enabling it when needed.
+ * 2. Out-of-Credits Auto-Bypass: Circuit-breaks exhausted optional Search/B2B
+ *    services, logs OUT_OF_CREDITS_BYPASS / SERVICE_BYPASSED to canonical 6-col
+ *    Execution Logs, sends 6h cooldown email alerts, and never halts.
+ * 3. Total Campaign Cap Enforcement & Scenario B Deduplication (Enhanced).
+ * 4. Dual-Tab Population ("Company Database" + 25-col "Company Intelligence")
+ *    & Grounded Citations ("Research Evidence"), strictly honoring dropdown rules.
+ * ============================================================================
+ */
+
+/**
+ * Helper: Identifies whether clientName explicitly names the local agency ("Growth Target").
+ * Empty/unresolved names return false (fail-closed).
+ */
+function isDiscoveryLocalAgencyClient_(clientName) {
+  const clean = String(clientName || '').trim();
+  if (!clean) return false;
+  if (typeof isLocalAgencyClient_ === 'function') {
+    return isLocalAgencyClient_(clean);
+  }
+  const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
+}
+
+function isValidDiscoverySecretValue_(val) {
+  if (typeof isStudioValidSecretValue_ === 'function') {
+    return isStudioValidSecretValue_(val);
+  }
+  const s = String(val || '').trim();
+  if (!s) return false;
+  const upper = s.toUpperCase();
+  if (upper.indexOf('PASTE_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
+  if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
+  if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 && s.length < 35)) return false;
+  if (upper === 'PLACEHOLDER' || upper === 'NONE' || upper === 'NULL' || upper === 'UNDEFINED') return false;
+  return true;
+}
+
+/**
+ * Resolves a client-scoped Script Property with strict zero-fallback for external clients.
+ */
+function resolveDiscoveryClientSecret_(ss, candidateKeys, campaignId, clientName, serviceLabel) {
+  const keys = Array.isArray(candidateKeys) ? candidateKeys : [candidateKeys];
+  if (typeof resolveClientScopedSecret_ === 'function') {
+    const resolved = resolveClientScopedSecret_(
+      keys,
+      { campaignId: campaignId || '', clientName: clientName || '' },
+      { serviceLabel: serviceLabel || keys[0], throwOnMissing: false, spreadsheet: ss }
+    );
+    return {
+      key: isValidDiscoverySecretValue_(resolved && resolved.key) ? String(resolved.key).trim() : '',
+      expectedProperty: (resolved && resolved.expectedProperty) ? resolved.expectedProperty : (keys[0] || '')
+    };
+  }
+
+  const cleanClient = String(clientName || '').trim();
+  if (!cleanClient) {
+    return { key: '', expectedProperty: keys[0] || '' };
+  }
+
+  const isLocal = isDiscoveryLocalAgencyClient_(cleanClient);
+  const prefix = isLocal
+    ? ''
+    : ('CLIENT_' + cleanClient.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') + '_');
+  const expectedProperty = prefix + (keys[0] || '');
+  const sp = PropertiesService.getScriptProperties().getProperties();
+
+  for (let i = 0; i < keys.length; i++) {
+    const rawProp = prefix + keys[i];
+    const normTarget = rawProp.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    for (let k in sp) {
+      if (isLocal && String(k).toUpperCase().indexOf('CLIENT_') === 0) continue;
+      if (k.toUpperCase().replace(/[^A-Z0-9]/g, '') === normTarget && isValidDiscoverySecretValue_(sp[k])) {
+        return { key: String(sp[k]).trim(), expectedProperty: expectedProperty };
+      }
+    }
+  }
+  return { key: '', expectedProperty: expectedProperty };
+}
+
+/**
+ * Safely writes an event row to "Execution Logs" (delegating to appendExecutionLogRow_ when loaded,
+ * with a standalone canonical 6-column A:F filter-safe fallback).
+ */
+function logDiscoveryExecutionEvent_(ss, campaignId, action, target, status, details) {
+  if (!ss) return;
+  if (typeof appendExecutionLogRow_ === 'function') {
+    appendExecutionLogRow_(ss, campaignId, action, target, status, details);
+    return;
+  }
+
+  try {
+    let logSheet = ss.getSheetByName('Execution Logs');
+    if (!logSheet) {
+      logSheet = ss.insertSheet('Execution Logs');
+    }
+    const headers = ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'];
+    if (logSheet.getLastRow() === 0 || logSheet.getLastColumn() < headers.length) {
+      logSheet.getRange(1, 1, 1, headers.length).setValues([headers])
+        .setFontWeight('bold')
+        .setFontColor('#174ea6')
+        .setBackground('#e8f0fe')
+        .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+      logSheet.setFrozenRows(1);
+    }
+
+    const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
+    logSheet.appendRow([
+      new Date(),
+      activeCamp,
+      String(action || 'COMPANY_DISCOVERY'),
+      String(target || ''),
+      String(status || 'WARN'),
+      String(details || '').slice(0, 500)
+    ]);
+
+    const existingFilter = logSheet.getFilter();
+    if (existingFilter) {
+      const fRange = existingFilter.getRange();
+      const lastRow = logSheet.getLastRow();
+      const lastCol = Math.max(headers.length, logSheet.getLastColumn());
+      if (fRange.getLastRow() < lastRow && lastRow > 1) {
+        existingFilter.remove();
+        const newFilter = logSheet.getRange(1, 1, lastRow, lastCol).createFilter();
+        const colVals = logSheet.getRange(2, 2, lastRow - 1, 1).getValues();
+        const hidden = [];
+        const seen = {};
+        for (let i = 0; i < colVals.length; i++) {
+          const val = String(colVals[i][0] || '').trim();
+          if (val && val !== activeCamp && !seen[val]) {
+            hidden.push(val);
+            seen[val] = true;
+          }
+        }
+        if (hidden.length > 0) {
+          newFilter.setColumnFilterCriteria(2, SpreadsheetApp.newFilterCriteria().setHiddenValues(hidden).build());
+        }
+      }
+    }
+  } catch (e) {
+    Logger.log('Discovery Execution Logs notice: ' + e.message);
+  }
+}
+
+function isDiscoveryCreditExhaustedResponse_(httpCode, responseText, parsedErrorText) {
+  if (typeof isCreditExhaustedResponse_ === 'function') {
+    return isCreditExhaustedResponse_(httpCode, responseText, parsedErrorText);
+  }
+  if (httpCode === 402) return true;
+  const msg = (String(responseText || '') + ' ' + String(parsedErrorText || '')).toLowerCase();
+  return /(out of credits|no credits|0 credits|credits remaining[:\s]*0|no remaining credits|insufficient credits|credit limit|credits exhausted|quota exceeded|out of searches|plan limit|monthly limit|monthly quota|daily limit|limit reached|exceeded your|balance is 0|not enough credits|payment required|insufficient balance|upgrade your plan)/i.test(msg);
+}
+
+function handleDiscoveryServiceBypass_(runtimeState, serviceLabel, clientName, campaignId, reasonDetail, isExhaustedCredits) {
+  if (!runtimeState) return;
+  if (!runtimeState.warnedServices) runtimeState.warnedServices = {};
+  const actionType = isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED';
+  const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + actionType;
+  if (runtimeState.warnedServices[dedupKey]) return;
+  runtimeState.warnedServices[dedupKey] = true;
+
+  let warningText = '';
+  if (isExhaustedCredits && typeof notifyServiceCreditsExhausted_ === 'function') {
+    const res = notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail);
+    warningText = (res && res.warning) ? res.warning : ('⚠️ ' + serviceLabel + ' out of credits — bypassed cleanly.');
+  } else {
+    warningText = (isExhaustedCredits ? '⚠️ OUT OF CREDITS [' : '⚠️ ') + serviceLabel +
+      (isExhaustedCredits ? (' / ' + clientName + ']: ') : (' bypassed for "' + clientName + '": ')) + reasonDetail;
+  }
+
+  if (Array.isArray(runtimeState.warnings)) runtimeState.warnings.push(warningText);
+
+  logDiscoveryExecutionEvent_(
+    runtimeState.spreadsheet,
+    campaignId || 'CMP-DEFAULT',
+    actionType,
+    serviceLabel,
+    'WARN',
+    '[' + clientName + '] ' + reasonDetail
+  );
+}
+
+/**
+ * Stage 0 Gate: Validates daily spend cap ($0.00 check) and Primary AI key BEFORE
+ * calling any paid Search API or B2B Database service. Never requires Email Verifier.
+ */
+function validateDiscoveryPreRunGuardrails_(ss, config) {
+  const clientName = String((config && config.department) || '').trim();
+  const campaignId = String((config && config.id) || '').trim();
+  if (!clientName) {
+    throw new Error('Campaign "' + campaignId + '" has no assigned Client / Owner ("Department").');
+  }
+
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    checkApiBudgetGuardrails_(campaignId, clientName, { reserveBudget: false });
+  }
+
+  const aiProv = String((config && config.aiProvider) || 'GEMINI').toUpperCase();
+  const aiKeyProp = aiProv.indexOf('OPENAI') >= 0 ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY';
+  const aiRes = resolveDiscoveryClientSecret_(ss, [aiKeyProp], campaignId, clientName, aiProv + ' AI');
+  if (!aiRes.key) {
+    throw new Error('Missing ' + aiRes.expectedProperty + ' in Project Settings > Script Properties for "' + clientName + '".');
+  }
+}
+
+/**
+ * Loads active suppressed/competitor/internal domains from "Lists & Settings".
+ */
+function loadDiscoverySuppressedDomains_(ss) {
+  const suppressed = {};
+  if (!ss) return suppressed;
+  const sheet = ss.getSheetByName('Lists & Settings');
+  if (!sheet || sheet.getLastRow() <= 1) return suppressed;
+
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    const ln = String(data[i][0] || '').trim().toLowerCase();
+    const val = String(data[i][1] || '').trim().toLowerCase();
+    const st = String(data[i][2] || '').trim().toLowerCase();
+    const isActive = (st === 'active' || st === 'true' || st === '');
+    const isSuppression = (
+      ln.indexOf('suppression') >= 0 ||
+      ln.indexOf('blacklist') >= 0 ||
+      ln.indexOf('competitor') >= 0 ||
+      ln.indexOf('exclusion') >= 0
+    );
+    if (isActive && isSuppression && val && val.indexOf('@') < 0) {
+      const dom = extractDiscoveryDomainFromUrl_(val.replace(/^@/, ''));
+      if (dom) suppressed[dom] = true;
+    }
+  }
+  return suppressed;
+}
+
+function isDiscoveryDomainSuppressed_(domain, suppressedDomainsMap) {
+  const dom = extractDiscoveryDomainFromUrl_(domain);
+  if (!dom || !suppressedDomainsMap) return false;
+  if (suppressedDomainsMap[dom]) return true;
+  const parts = dom.split('.');
+  for (let i = 1; i < parts.length - 1; i++) {
+    const parent = parts.slice(i).join('.');
+    if (suppressedDomainsMap[parent]) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks if Gemini fell back from Google Search Grounding to Standard JSON when
+ * AI web search was intentionally requested, and logs SERVICE_BYPASSED.
+ */
+function checkAndLogDiscoveryGroundingBypass_(ss, config, provider, aiResponse, aiWebSearchRequested, runtimeState) {
+  if (!aiWebSearchRequested || provider !== 'GEMINI' || !aiResponse) {
+    return '';
+  }
+
+  let usedGrounding = aiResponse.usedSearchGrounding;
+  if (usedGrounding === undefined && aiResponse.raw && aiResponse.raw.candidates && aiResponse.raw.candidates[0]) {
+    const gm = aiResponse.raw.candidates[0].groundingMetadata;
+    if (gm && ((Array.isArray(gm.webSearchQueries) && gm.webSearchQueries.length > 0) ||
+        (Array.isArray(gm.groundingChunks) && gm.groundingChunks.length > 0))) {
+      usedGrounding = true;
+    }
+  }
+  if (usedGrounding !== false) {
+    return '';
+  }
+
+  const groundingEnabled = (typeof isGeminiSearchGroundingEnabled_ === 'function')
+    ? isGeminiSearchGroundingEnabled_({ campaignId: config.id, clientName: config.department })
+    : true;
+
+  if (!groundingEnabled) return '';
+
+  const reasonDetail = 'Google Search Grounding unavailable or quota/429 exhausted — bypassed to Standard JSON.';
+  if (runtimeState) {
+    handleDiscoveryServiceBypass_(runtimeState, 'Gemini Search Grounding', config.department, config.id, reasonDetail, false);
+    return '';
+  }
+
+  logDiscoveryExecutionEvent_(
+    ss,
+    config.id,
+    'SERVICE_BYPASSED',
+    'Gemini Search Grounding',
+    'WARN',
+    '[' + config.department + '] ' + reasonDetail
+  );
+
+  return '⚠️ Gemini Search Grounding bypassed for "' + config.department + '": ' + reasonDetail;
+}
+
+/**
+ * Classifies and logs Company Discovery exceptions cleanly to "Execution Logs".
+ */
+function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
+  const errMsg = String((error && error.message) ? error.message : error || 'Unknown error');
+  const low = errMsg.toLowerCase();
+
+  let action = 'COMPANY_DISCOVERY_ERROR';
+  let target = 'Company Discovery';
+  if (low.indexOf('runaway loop aborted') >= 0 || low.indexOf('daily api spend') >= 0 || low.indexOf('remaining daily budget') >= 0) {
+    action = 'BUDGET_CAP_REACHED';
+    target = 'Daily Spend Cap';
+  } else if (low.indexOf('ownership') >= 0 || low.indexOf('fail-closed') >= 0 || low.indexOf('department') >= 0) {
+    action = 'SERVICE_BYPASSED';
+    target = 'Ownership Guard';
+  } else if (low.indexOf('missing') >= 0 && (low.indexOf('api_key') >= 0 || low.indexOf('credential') >= 0)) {
+    action = 'SERVICE_BYPASSED';
+    target = low.indexOf('openai') >= 0 ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY';
+  }
+
+  logDiscoveryExecutionEvent_(
+    ss,
+    campaignId || 'UNSPECIFIED',
+    action,
+    target,
+    'ERROR',
+    '[' + (clientName || 'Unresolved') + '] ' + errMsg.slice(0, 420)
+  );
+}
+
+/**
+ * Resolves configured B2B DB providers for Company Discovery and runs $0.00 balance pre-checks.
+ */
+function resolveDiscoveryB2bPlan_(ss, config, runtimeState) {
+  const rawChoice = String((config && config.b2bDbProvider) || 'None').trim();
+  const cLow = rawChoice.toLowerCase();
+  const campaignId = config.id;
+  const clientName = config.department;
+
+  if (!rawChoice || cLow === 'none' || !clientName) {
+    return { mode: 'None', providers: [] };
+  }
+
+  if (cLow.indexOf('waterfall') >= 0) {
+    const order = (typeof APP_CONFIG !== 'undefined' && Array.isArray(APP_CONFIG.b2bAutoWaterfallOrder))
+      ? APP_CONFIG.b2bAutoWaterfallOrder
+      : ['Apollo.io', 'Hunter.io', 'People Data Labs'];
+    const active = [];
+    const missingProps = [];
+    order.forEach(function(name) {
+      const nLow = name.toLowerCase();
+      const candKeys = nLow.indexOf('apollo') >= 0 ? ['APOLLO_API_KEY']
+        : (nLow.indexOf('hunter') >= 0 ? ['HUNTER_API_KEY'] : ['PDL_API_KEY']);
+      const res = resolveDiscoveryClientSecret_(ss, candKeys, campaignId, clientName, name);
+      if (res.key) active.push({ name: name, key: res.key, endpoint: '' });
+      else missingProps.push(res.expectedProperty);
+    });
+    if (!active.length) {
+      handleDiscoveryServiceBypass_(
+        runtimeState,
+        'B2B Auto Waterfall',
+        clientName,
+        campaignId,
+        'None of ' + missingProps.join(' / ') + ' set — handing off to Search / AI Grounding.',
+        false
+      );
+    }
+    return { mode: rawChoice, providers: active };
+  }
+
+  let candKeys = ['CUSTOM_B2B_API_KEY', 'B2B_DB_API_KEY'];
+  if (cLow.indexOf('apollo') >= 0) candKeys = ['APOLLO_API_KEY'];
+  else if (cLow.indexOf('hunter') >= 0) candKeys = ['HUNTER_API_KEY'];
+  else if (cLow.indexOf('people data labs') >= 0 || cLow === 'pdl') candKeys = ['PDL_API_KEY'];
+
+  const res = resolveDiscoveryClientSecret_(ss, candKeys, campaignId, clientName, rawChoice);
+  if (!res.key) {
+    handleDiscoveryServiceBypass_(
+      runtimeState,
+      rawChoice,
+      clientName,
+      campaignId,
+      'Missing ' + res.expectedProperty + ' — handing off to Search / AI Grounding.',
+      false
+    );
+    return { mode: rawChoice, providers: [] };
+  }
+
+  const customEndpoint = String((config && config.b2bDbEndpoint) || '').trim();
+  if (cLow.indexOf('custom') >= 0 && (!customEndpoint || !/^https:\/\//i.test(customEndpoint))) {
+    handleDiscoveryServiceBypass_(
+      runtimeState,
+      'Custom B2B',
+      clientName,
+      campaignId,
+      'Missing valid https:// B2B DB Endpoint — bypassed.',
+      false
+    );
+    return { mode: rawChoice, providers: [] };
+  }
+
+  return { mode: rawChoice, providers: [{ name: rawChoice, key: res.key, endpoint: customEndpoint }] };
+}
+
+/**
+ * Runs $0.00 pre-flight account/credit checks on Search API and B2B DB providers before spending.
+ */
+function runDiscoveryServiceCreditChecks_(ss, config, runtimeState, b2bPlan) {
+  const campaignId = config.id;
+  const clientName = config.department;
+
+  // 1. Search API pre-check
+  const searchProv = String((config && config.searchProvider) || 'None (AI Grounding Only)').trim();
+  const sLow = searchProv.toLowerCase();
+  if (!runtimeState.searchExhausted && searchProv && sLow !== 'none' && sLow.indexOf('ai grounding') < 0) {
+    const candKeys = sLow.indexOf('searchapi') >= 0 ? ['SEARCHAPI_API_KEY', 'SEARCH_API_KEY']
+      : (sLow.indexOf('serpapi') >= 0 ? ['SERPAPI_API_KEY', 'SEARCH_API_KEY']
+        : (sLow.indexOf('custom') >= 0 ? ['CUSTOM_SEARCH_API_KEY', 'SEARCH_API_KEY']
+          : [(typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serperApiKeyProperty) ? APP_CONFIG.serperApiKeyProperty : 'SERPER_API_KEY']));
+    const sKeyRes = resolveDiscoveryClientSecret_(ss, candKeys, campaignId, clientName, searchProv);
+
+    if (!sKeyRes.key) {
+      runtimeState.searchExhausted = true;
+      handleDiscoveryServiceBypass_(
+        runtimeState,
+        searchProv,
+        clientName,
+        campaignId,
+        'Missing ' + sKeyRes.expectedProperty + ' — handing off web research to Primary AI.',
+        false
+      );
+    } else if (sLow.indexOf('custom') >= 0 && (!config.searchEndpoint || !/^https:\/\//i.test(config.searchEndpoint))) {
+      runtimeState.searchExhausted = true;
+      handleDiscoveryServiceBypass_(
+        runtimeState,
+        searchProv,
+        clientName,
+        campaignId,
+        'Missing valid https:// Search Endpoint — bypassed to Primary AI.',
+        false
+      );
+    } else if (typeof fetchSearchCreditBalance_ === 'function') {
+      try {
+        const sBal = fetchSearchCreditBalance_(searchProv, sKeyRes.key);
+        if (sBal && sBal.supported) {
+          if (!sBal.ok) {
+            runtimeState.searchExhausted = true;
+            handleDiscoveryServiceBypass_(runtimeState, searchProv, clientName, campaignId, 'Auth/account check failed (' + sBal.error + ') — bypassed.', false);
+          } else if (sBal.credits !== null && sBal.credits <= 0 && !sBal.autoRenew) {
+            runtimeState.searchExhausted = true;
+            handleDiscoveryServiceBypass_(runtimeState, searchProv, clientName, campaignId, '0 search credits remaining ($0.00 pre-check) — bypassed.', true);
+          }
+        }
+      } catch (e) {}
+    }
+  }
+
+  // 2. B2B Database pre-check
+  if (b2bPlan && Array.isArray(b2bPlan.providers) && typeof fetchB2bCreditBalance_ === 'function') {
+    b2bPlan.providers.forEach(function(prov) {
+      if (!prov || !prov.key || runtimeState.b2bExhausted[prov.name]) return;
+      try {
+        const bBal = fetchB2bCreditBalance_(prov.name, prov.key);
+        if (bBal && bBal.supported) {
+          if (!bBal.ok) {
+            runtimeState.b2bExhausted[prov.name] = true;
+            handleDiscoveryServiceBypass_(runtimeState, prov.name, clientName, campaignId, 'Auth/account check failed (' + bBal.error + ') — bypassed.', false);
+          } else if (bBal.credits !== null && bBal.credits <= 0) {
+            runtimeState.b2bExhausted[prov.name] = true;
+            handleDiscoveryServiceBypass_(runtimeState, prov.name, clientName, campaignId, '0 credits remaining ($0.00 pre-check) — bypassed.', true);
+          }
+        }
+      } catch (e) {}
+    });
+  }
+}
+
+/**
+ * ============================================================================
+ * STAGE 1: B2B DATABASE COMPANY DISCOVERY (APOLLO / HUNTER / PDL / CUSTOM)
+ * ============================================================================
+ */
+
+function parseEmployeeSizeRange_(sizeStr) {
+  const clean = String(sizeStr || '').replace(/,/g, '').trim();
+  if (!clean) return null;
+  const nums = (clean.match(/\d+/g) || []).map(function(n) { return parseInt(n, 10); }).filter(function(n) { return isFinite(n) && n > 0; });
+  if (!nums.length) return null;
+  if (nums.length >= 2) {
+    const min = Math.min(nums[0], nums[1]);
+    const max = Math.max(nums[0], nums[1]);
+    return { min: min, max: max };
+  }
+  if (/\+|plus|more|over|above/i.test(clean)) {
+    return { min: nums[0], max: null };
+  }
+  return { min: Math.max(1, Math.floor(nums[0] * 0.5)), max: Math.ceil(nums[0] * 2) };
+}
+
+function splitTargetingList_(rawStr, splitAmpersand) {
+  const raw = String(rawStr || '').trim();
+  if (!raw) return [];
+  const regex = splitAmpersand ? /[,;\n|]+|\s+&\s+|\s+and\s+/i : /[,;\n|]+/;
+  return raw.split(regex).map(function(s) { return s.trim(); }).filter(function(s) {
+    return Boolean(s) && s.toLowerCase() !== 'any' && s.toLowerCase() !== 'all';
+  });
+}
+
+function logDiscoveryB2bUsage_(campaignId, clientName, serviceName, op, httpStatus, units, outUnits, status, details, reservationId) {
+  if (typeof logApiUsage_ === 'function') {
+    logApiUsage_({
+      campaignId: campaignId,
+      clientName: clientName,
+      serviceName: serviceName,
+      operation: op,
+      httpStatus: httpStatus,
+      inputUnits: units,
+      outputUnits: outUnits,
+      status: status,
+      details: details,
+      modelName: serviceName,
+      reservationId: reservationId || ''
+    });
+  } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+    releaseApiBudgetReservation_(campaignId, clientName, reservationId);
+  }
+}
+
+function normalizeDiscoveryB2bCandidate_(rawObj, providerName) {
+  if (!rawObj || typeof rawObj !== 'object') return null;
+  const companyName = String(rawObj.companyName || rawObj.name || rawObj.organization || rawObj.display_name || '').trim();
+  const rawSite = String(rawObj.website || rawObj.website_url || rawObj.primary_domain || rawObj.domain || '').trim();
+  const domain = extractDiscoveryDomainFromUrl_(rawSite);
+  if (!companyName || !domain) return null;
+
+  const website = /^https?:\/\//i.test(rawSite) ? rawSite : ('https://' + domain);
+  const empNum = Number(rawObj.estimated_num_employees || rawObj.employee_count || rawObj.employeeCount || 0);
+  const empSize = empNum > 0
+    ? (empNum + ' employees')
+    : String(rawObj.size || rawObj.employeeSize || '').trim();
+
+  let hq = String(rawObj.headquarters || '').trim();
+  if (!hq) {
+    const locObj = (rawObj.location && typeof rawObj.location === 'object') ? rawObj.location : rawObj;
+    const hqParts = [locObj.city || locObj.locality, locObj.state || locObj.region, locObj.country].map(function(p) {
+      return String(p || '').trim();
+    }).filter(Boolean);
+    hq = hqParts.join(', ');
+  }
+
+  const industry = String(rawObj.industry || '').trim();
+  const summary = String(rawObj.short_description || rawObj.summary || rawObj.headline || rawObj.description || '').trim();
+  const rawLi = String(rawObj.linkedin_url || rawObj.linkedinUrl || '').trim();
+  const linkedinUrl = rawLi ? (/^https?:\/\//i.test(rawLi) ? rawLi : ('https://' + rawLi.replace(/^\/+/, ''))) : '';
+
+  return {
+    provider: providerName,
+    companyName: companyName,
+    domain: domain,
+    website: website,
+    headquarters: hq,
+    industry: industry,
+    employeeSize: empSize,
+    summary: summary.slice(0, 320),
+    linkedinUrl: linkedinUrl,
+    sourceUrl: website
+  };
+}
+
+/**
+ * Apollo Company Search (POST /api/v1/mixed_companies/search) — $0.00 discovery endpoint.
+ */
+function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
+  if (!apiKey || (runtimeState && runtimeState.b2bExhausted['Apollo.io'])) return [];
+  const campaignId = config.id;
+  const clientName = config.department;
+
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    checkApiBudgetGuardrails_(campaignId, clientName, { reserveBudget: false });
+  }
+
+  const url = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.apolloCompanySearchUrl)
+    ? APP_CONFIG.apolloCompanySearchUrl
+    : 'https://api.apollo.io/api/v1/mixed_companies/search';
+
+  const countries = splitTargetingList_(config.country, true);
+  const industries = splitTargetingList_(config.industry, false);
+  const keywords = splitTargetingList_(config.searchKeywords, false);
+  const empRange = parseEmployeeSizeRange_(config.size);
+
+  function executeApolloSearch(tagList) {
+    const payload = {
+      page: 1,
+      per_page: Math.min(25, Math.max(5, targetCount))
+    };
+    if (countries.length > 0) payload.organization_locations = countries.slice(0, 5);
+    if (empRange) {
+      payload.organization_num_employees_ranges = [
+        empRange.max ? (empRange.min + ',' + empRange.max) : (empRange.min + ',1000000')
+      ];
+    }
+    if (tagList && tagList.length > 0) payload.q_organization_keyword_tags = tagList;
+
+    const res = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'x-api-key': apiKey, Accept: 'application/json' },
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const text = res.getContentText() || '';
+    let parsed = {};
+    try { parsed = JSON.parse(text || '{}'); } catch (e) {}
+    return { code: code, text: text, parsed: parsed };
+  }
+
+  const primaryTags = industries.concat(keywords).slice(0, 4);
+  let resp;
+  try {
+    resp = executeApolloSearch(primaryTags);
+    if (resp.code >= 200 && resp.code < 300) {
+      let rawList = (Array.isArray(resp.parsed.accounts) && resp.parsed.accounts.length)
+        ? resp.parsed.accounts
+        : (Array.isArray(resp.parsed.organizations) ? resp.parsed.organizations : []);
+      // If overly strict keyword tags yielded 0 hits at $0.00, broaden once to industry/geo/size only
+      if (rawList.length === 0 && primaryTags.length > 0) {
+        const retryTags = industries.length > 0 && primaryTags.length > industries.length ? industries.slice(0, 2) : [];
+        const retryResp = executeApolloSearch(retryTags);
+        if (retryResp.code >= 200 && retryResp.code < 300) {
+          resp = retryResp;
+        }
+      }
+    }
+  } catch (netErr) {
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Apollo Company Search', 'ApolloCompanySearch', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), '');
+    handleDiscoveryServiceBypass_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloCompanySearch network error: ' + netErr.message, false);
+    return [];
+  }
+
+  if (resp.code < 200 || resp.code >= 300 || resp.parsed.error) {
+    const errText = String(resp.parsed.error || resp.parsed.message || resp.text || '').slice(0, 180);
+    const exhausted = isDiscoveryCreditExhaustedResponse_(resp.code, resp.text, errText);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Apollo Company Search', 'ApolloCompanySearch', resp.code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + resp.code + ': ' + errText.slice(0, 130), '');
+    if (runtimeState) {
+      if (exhausted || resp.code === 401 || resp.code === 403) runtimeState.b2bExhausted['Apollo.io'] = true;
+      handleDiscoveryServiceBypass_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloCompanySearch bypassed (HTTP ' + resp.code + ': ' + errText.slice(0, 130) + ')', exhausted);
+    }
+    return [];
+  }
+
+  const rawCompanies = (Array.isArray(resp.parsed.accounts) && resp.parsed.accounts.length)
+    ? resp.parsed.accounts
+    : (Array.isArray(resp.parsed.organizations) ? resp.parsed.organizations : []);
+
+  logDiscoveryB2bUsage_(
+    campaignId,
+    clientName,
+    'Apollo Company Search',
+    'ApolloCompanySearch',
+    resp.code,
+    0,
+    rawCompanies.length,
+    'SUCCESS',
+    'Found: ' + rawCompanies.length + ' company candidate(s) (0 credits)',
+    ''
+  );
+
+  return rawCompanies.map(function(item) {
+    return normalizeDiscoveryB2bCandidate_(item, 'Apollo.io');
+  }).filter(Boolean);
+}
+
+/**
+ * Hunter.io Discover (POST /v2/discover) — Free ($0.00) company discovery endpoint.
+ */
+function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState) {
+  if (!apiKey || (runtimeState && runtimeState.b2bExhausted['Hunter.io'])) return [];
+  const campaignId = config.id;
+  const clientName = config.department;
+
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    checkApiBudgetGuardrails_(campaignId, clientName, { reserveBudget: false });
+  }
+
+  const url = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.hunterDiscoverUrl)
+    ? APP_CONFIG.hunterDiscoverUrl
+    : 'https://api.hunter.io/v2/discover';
+
+  const queryParts = [];
+  if (config.industry) queryParts.push(config.industry);
+  queryParts.push('companies');
+  if (config.country) queryParts.push('in ' + config.country);
+  if (config.size) queryParts.push('with ' + config.size);
+  if (config.searchKeywords) queryParts.push('related to ' + config.searchKeywords);
+  const nlQuery = queryParts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 280);
+
+  let res, code, text;
+  try {
+    res = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'X-API-KEY': apiKey, Accept: 'application/json' },
+      payload: JSON.stringify({
+        query: nlQuery,
+        limit: Math.min(100, Math.max(10, targetCount))
+      }),
+      muteHttpExceptions: true
+    });
+    code = res.getResponseCode();
+    text = res.getContentText() || '';
+  } catch (netErr) {
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Hunter Discover', 'HunterDiscover', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), '');
+    handleDiscoveryServiceBypass_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDiscover network error: ' + netErr.message, false);
+    return [];
+  }
+
+  let parsed = {};
+  try { parsed = JSON.parse(text || '{}'); } catch (e) {}
+
+  if (code < 200 || code >= 300 || parsed.errors) {
+    const errText = parsed.errors ? JSON.stringify(parsed.errors) : text.slice(0, 180);
+    const exhausted = isDiscoveryCreditExhaustedResponse_(code, text, errText);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Hunter Discover', 'HunterDiscover', code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + code + ': ' + errText.slice(0, 130), '');
+    if (runtimeState) {
+      if (exhausted || code === 401 || code === 403) runtimeState.b2bExhausted['Hunter.io'] = true;
+      handleDiscoveryServiceBypass_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDiscover bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted);
+    }
+    return [];
+  }
+
+  const rawList = Array.isArray(parsed.data) ? parsed.data : [];
+  logDiscoveryB2bUsage_(
+    campaignId,
+    clientName,
+    'Hunter Discover',
+    'HunterDiscover',
+    code,
+    0,
+    rawList.length,
+    'SUCCESS',
+    'Query: "' + nlQuery.slice(0, 80) + '" | Found: ' + rawList.length + ' (0 credits)',
+    ''
+  );
+
+  return rawList.map(function(item) {
+    return normalizeDiscoveryB2bCandidate_(item, 'Hunter.io');
+  }).filter(Boolean);
+}
+
+/**
+ * People Data Labs Company Search (POST /v5/company/search) — $0.100 per returned record.
+ * Strictly caps & reserves exact size * unit cost beforehand (leaving a small AI buffer).
+ */
+function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
+  if (!apiKey || (runtimeState && runtimeState.b2bExhausted['People Data Labs'])) return [];
+  const campaignId = config.id;
+  const clientName = config.department;
+
+  const pdlUnitCost = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_('PDL Company', 1, 0, 'PDL Company')) || 0.100)
+    : 0.100;
+
+  let pdlSize = Math.min(25, Math.max(1, targetCount));
+
+  // Ensure PDL pull leaves enough daily budget for Stage 3 AI scoring call
+  if (typeof getClientBudgetSummary_ === 'function') {
+    const summary = getClientBudgetSummary_(campaignId, clientName, runtimeState ? runtimeState.spreadsheet : null);
+    const maxAffordable = Math.floor(Math.max(0, summary.remainingUsd - 0.05) / pdlUnitCost);
+    if (maxAffordable < 1) {
+      handleDiscoveryServiceBypass_(
+        runtimeState,
+        'People Data Labs',
+        clientName,
+        campaignId,
+        'Remaining daily budget ($' + summary.remainingUsd.toFixed(4) + ') saved for AI synthesis — PDL Company Search bypassed.',
+        false
+      );
+      runtimeState.b2bExhausted['People Data Labs'] = true;
+      return [];
+    }
+    pdlSize = Math.min(pdlSize, maxAffordable);
+  }
+
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, {
+      reserveUsd: Number((pdlSize * pdlUnitCost).toFixed(4))
+    });
+  }
+
+  const url = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.pdlCompanySearchUrl)
+    ? APP_CONFIG.pdlCompanySearchUrl
+    : 'https://api.peopledatalabs.com/v5/company/search';
+
+  const countries = splitTargetingList_(config.country, true).map(function(c) { return c.toLowerCase(); });
+  const industries = splitTargetingList_(config.industry, false);
+  const keywords = splitTargetingList_(config.searchKeywords, false);
+  const empRange = parseEmployeeSizeRange_(config.size);
+
+  const mustClauses = [{ exists: { field: 'website' } }];
+  if (countries.length > 0) {
+    mustClauses.push({ terms: { 'location.country': countries.slice(0, 5) } });
+  }
+  if (empRange) {
+    const empFilter = { gte: empRange.min };
+    if (empRange.max) empFilter.lte = empRange.max;
+    mustClauses.push({ range: { employee_count: empFilter } });
+  }
+
+  const shouldClauses = [];
+  industries.slice(0, 3).forEach(function(ind) {
+    shouldClauses.push({ match: { industry: ind } });
+  });
+  keywords.slice(0, 3).forEach(function(kw) {
+    shouldClauses.push({ match: { tags: kw } });
+    shouldClauses.push({ match: { summary: kw } });
+  });
+
+  const esBool = { must: mustClauses };
+  if (shouldClauses.length > 0) {
+    esBool.should = shouldClauses;
+    esBool.minimum_should_match = 1;
+  }
+
+  const body = {
+    query: { bool: esBool },
+    size: pdlSize
+  };
+
+  let res, code, text;
+  try {
+    res = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'X-Api-Key': apiKey, Accept: 'application/json' },
+      payload: JSON.stringify(body),
+      muteHttpExceptions: true
+    });
+    code = res.getResponseCode();
+    text = res.getContentText() || '';
+  } catch (netErr) {
+    logDiscoveryB2bUsage_(campaignId, clientName, 'PDL Company', 'PdlCompanySearch', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), reservationId);
+    handleDiscoveryServiceBypass_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlCompanySearch network error: ' + netErr.message, false);
+    return [];
+  }
+
+  if (code === 404) {
+    logDiscoveryB2bUsage_(campaignId, clientName, 'PDL Company', 'PdlCompanySearch', 404, 0, 0, 'MISS', 'No matching PDL company records (0 credits)', reservationId);
+    return [];
+  }
+
+  let parsed = {};
+  try { parsed = JSON.parse(text || '{}'); } catch (e) {}
+
+  if (code < 200 || code >= 300 || parsed.error) {
+    const errText = parsed.error ? JSON.stringify(parsed.error) : text.slice(0, 180);
+    const exhausted = isDiscoveryCreditExhaustedResponse_(code, text, errText);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'PDL Company', 'PdlCompanySearch', code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + code + ': ' + errText.slice(0, 130), reservationId);
+    if (runtimeState) {
+      if (exhausted || code === 401 || code === 403) runtimeState.b2bExhausted['People Data Labs'] = true;
+      handleDiscoveryServiceBypass_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlCompanySearch bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted);
+    }
+    return [];
+  }
+
+  const records = Array.isArray(parsed.data) ? parsed.data : [];
+  logDiscoveryB2bUsage_(
+    campaignId,
+    clientName,
+    'PDL Company',
+    'PdlCompanySearch',
+    code,
+    records.length,
+    records.length,
+    'SUCCESS',
+    'Returned: ' + records.length + ' record(s) (billed ' + records.length + ' company credit(s))',
+    reservationId
+  );
+
+  return records.map(function(item) {
+    return normalizeDiscoveryB2bCandidate_(item, 'People Data Labs');
+  }).filter(Boolean);
+}
+
+/**
+ * Custom HTTPS B2B Company Search ($0.025 per call).
+ */
+function callCustomB2bCompanySearch_(apiKey, endpointUrl, config, targetCount, excludedDomains, runtimeState) {
+  if (!apiKey || !endpointUrl || (runtimeState && runtimeState.b2bExhausted['Custom B2B'])) return [];
+  const campaignId = config.id;
+  const clientName = config.department;
+
+  const reserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_('Custom B2B', 1, 0, 'Custom B2B')) || 0.025)
+    : 0.025;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: reserveUsd });
+  }
+
+  let res, code, text;
+  try {
+    res = UrlFetchApp.fetch(endpointUrl, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' },
+      payload: JSON.stringify({
+        action: 'company_discovery',
+        countries: config.country || '',
+        industries: config.industry || '',
+        sizeRange: config.size || '',
+        keywords: config.searchKeywords || '',
+        customNeeds: config.customBusinessNeeds || '',
+        limit: Math.min(25, Math.max(1, targetCount)),
+        excludedDomains: excludedDomains || []
+      }),
+      muteHttpExceptions: true
+    });
+    code = res.getResponseCode();
+    text = res.getContentText() || '';
+  } catch (netErr) {
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bCompanySearch', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), reservationId);
+    handleDiscoveryServiceBypass_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bCompanySearch network error: ' + netErr.message, false);
+    return [];
+  }
+
+  let parsed = {};
+  try { parsed = JSON.parse(text || '{}'); } catch (e) {}
+  if (code < 200 || code >= 300 || parsed.error) {
+    const errText = String(parsed.error || text || '').slice(0, 180);
+    const exhausted = isDiscoveryCreditExhaustedResponse_(code, text, errText);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bCompanySearch', code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + code + ': ' + errText.slice(0, 130), reservationId);
+    if (runtimeState) {
+      if (exhausted || code === 401 || code === 403) runtimeState.b2bExhausted['Custom B2B'] = true;
+      handleDiscoveryServiceBypass_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bCompanySearch bypassed (HTTP ' + code + ')', exhausted);
+    }
+    return [];
+  }
+
+  const rawList = Array.isArray(parsed.companies) ? parsed.companies
+    : (Array.isArray(parsed.data) ? parsed.data : (Array.isArray(parsed.results) ? parsed.results : []));
+  logDiscoveryB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bCompanySearch', code, 1, rawList.length, 'SUCCESS', 'Found: ' + rawList.length, reservationId);
+
+  return rawList.map(function(item) {
+    return normalizeDiscoveryB2bCandidate_(item, 'Custom B2B');
+  }).filter(Boolean);
+}
+
+/**
+ * Orchestrates Stage 1 B2B Company Discovery (Waterfall or single provider),
+ * filtering duplicates and suppressed domains immediately.
+ */
+function fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existingCompanies, suppressedDomains, runtimeState) {
+  const result = { candidates: [], providersUsed: [] };
+  if (!b2bPlan || !Array.isArray(b2bPlan.providers) || !b2bPlan.providers.length) return result;
+
+  const targetPool = Math.min(25, Math.max(1, remainingNeeded + 4));
+  const syntheticExisting = (existingCompanies || []).map(function(item) {
+    return {
+      'Campaign ID': config.id,
+      'Company Name': item.companyName,
+      'Domain': item.domain
+    };
+  });
+  const excludedDomains = Object.keys(suppressedDomains || {}).concat(
+    (existingCompanies || []).map(function(e) { return e.domain; }).filter(Boolean)
+  );
+
+  for (let i = 0; i < b2bPlan.providers.length; i++) {
+    if (result.candidates.length >= targetPool) break;
+    const prov = b2bPlan.providers[i];
+    if (!prov || !prov.key || (runtimeState && runtimeState.b2bExhausted[prov.name])) continue;
+
+    const slotsLeft = Math.min(25, Math.max(1, targetPool - result.candidates.length));
+    let fetched = [];
+    if (prov.name === 'Apollo.io') {
+      fetched = callApolloCompanySearch_(prov.key, config, slotsLeft, runtimeState);
+    } else if (prov.name === 'Hunter.io') {
+      fetched = callHunterCompanyDiscover_(prov.key, config, slotsLeft, runtimeState);
+    } else if (prov.name === 'People Data Labs') {
+      fetched = callPdlCompanySearch_(prov.key, config, slotsLeft, runtimeState);
+    } else if (prov.name.toLowerCase().indexOf('custom') >= 0) {
+      fetched = callCustomB2bCompanySearch_(prov.key, prov.endpoint, config, slotsLeft, excludedDomains, runtimeState);
+    }
+
+    if (fetched.length > 0 && result.providersUsed.indexOf(prov.name) < 0) {
+      result.providersUsed.push(prov.name);
+    }
+
+    fetched.forEach(function(cand) {
+      if (result.candidates.length >= targetPool) return;
+      if (isDiscoveryDomainSuppressed_(cand.domain, suppressedDomains)) return;
+      if (isDuplicateCompanyInCampaign_(cand.companyName, cand.domain, syntheticExisting, config.id)) return;
+
+      syntheticExisting.push({
+        'Campaign ID': config.id,
+        'Company Name': cand.companyName,
+        'Domain': cand.domain
+      });
+      result.candidates.push(cand);
+    });
+  }
+
+  return result;
+}
+
+/**
+ * ============================================================================
+ * STAGE 2: SEARCH API TRIGGER & EVIDENCE ENRICHMENT (ZERO @DOMAIN PATTERNS)
+ * ============================================================================
+ */
+
+function buildDiscoverySearchQueries_(config, b2bCandidates, remainingNeeded) {
+  const queries = [];
+  const countries = splitTargetingList_(config.country, true);
+  const industries = splitTargetingList_(config.industry, false);
+  const kwRaw = splitTargetingList_(config.searchKeywords, false);
+
+  const kwTerms = kwRaw.slice(0, 4).map(function(k) { return '"' + k.replace(/"/g, '') + '"'; });
+  const triggerClause = kwTerms.length > 0
+    ? ('(' + kwTerms.join(' OR ') + ')')
+    : '("ESG" OR "Scope 3" OR "compliance" OR "sustainability" OR "supply chain")';
+
+  const hasEnoughB2b = Array.isArray(b2bCandidates) && b2bCandidates.length >= remainingNeeded;
+
+  // 1. If B2B DB was None/short/exhausted, run 1 ICP discovery + trigger query
+  if (!hasEnoughB2b) {
+    const indPart = industries.slice(0, 2).map(function(i) { return '"' + i.replace(/"/g, '') + '"'; }).join(' OR ');
+    const geoPart = countries.slice(0, 2).map(function(c) { return '"' + c.replace(/"/g, '') + '"'; }).join(' OR ');
+    const broadParts = [];
+    if (indPart) broadParts.push('(' + indPart + ')');
+    if (geoPart) broadParts.push('(' + geoPart + ')');
+    broadParts.push(triggerClause);
+    broadParts.push('(company OR news OR report OR initiative)');
+    queries.push({
+      label: 'SearchCompanyTriggers',
+      query: broadParts.join(' ')
+    });
+  }
+
+  // 2. If Stage 1 B2B found candidates, run 1-2 compact batched site:domain trigger queries
+  if (Array.isArray(b2bCandidates) && b2bCandidates.length > 0) {
+    const maxDomainQueries = hasEnoughB2b ? 2 : 1;
+    const chunkSize = 4;
+    const domains = b2bCandidates.map(function(c) { return c.domain; }).filter(Boolean);
+    for (let q = 0; q < maxDomainQueries && (q * chunkSize) < domains.length; q++) {
+      const slice = domains.slice(q * chunkSize, (q + 1) * chunkSize);
+      const siteGroup = '(' + slice.map(function(d) { return 'site:' + d; }).join(' OR ') + ')';
+      queries.push({
+        label: 'SearchB2bAccountTriggers',
+        query: siteGroup + ' ' + triggerClause
+      });
+    }
+  }
+
+  return queries;
+}
+
+function callDiscoverySearchApi_(searchProviderName, apiKey, searchEndpoint, queryText, glCode, campaignId, clientName, opLabel, runtimeState) {
+  if (runtimeState && runtimeState.searchExhausted) return [];
+
+  const pLow = String(searchProviderName || '').toLowerCase();
+  let serviceLogName = 'Serper', url = '', fetchOpts = {};
+
+  if (pLow.indexOf('searchapi') >= 0) {
+    serviceLogName = 'SearchAPI.io';
+    const base = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.searchApiIoUrl) ? APP_CONFIG.searchApiIoUrl : 'https://www.searchapi.io/api/v1/search';
+    url = base + '?engine=google&q=' + encodeURIComponent(queryText) + '&num=10&hl=en' + (glCode ? ('&gl=' + encodeURIComponent(glCode)) : '');
+    fetchOpts = { method: 'get', headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }, muteHttpExceptions: true };
+  } else if (pLow.indexOf('serpapi') >= 0) {
+    serviceLogName = 'SerpApi';
+    const base = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serpApiSearchUrl) ? APP_CONFIG.serpApiSearchUrl : 'https://serpapi.com/search.json';
+    url = base + '?engine=google&q=' + encodeURIComponent(queryText) + '&num=10&hl=en&api_key=' + encodeURIComponent(apiKey) + (glCode ? ('&gl=' + encodeURIComponent(glCode)) : '');
+    fetchOpts = { method: 'get', muteHttpExceptions: true };
+  } else if (pLow.indexOf('custom') >= 0) {
+    serviceLogName = 'Custom Search';
+    url = searchEndpoint;
+    fetchOpts = {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { Authorization: 'Bearer ' + apiKey },
+      payload: JSON.stringify({ query: queryText, gl: glCode || '' }),
+      muteHttpExceptions: true
+    };
+  } else {
+    serviceLogName = 'Serper';
+    url = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serperSearchUrl) ? APP_CONFIG.serperSearchUrl : 'https://google.serper.dev/search';
+    const payload = { q: queryText, num: 10, hl: 'en' };
+    if (glCode) payload.gl = glCode;
+    fetchOpts = { method: 'post', contentType: 'application/json', headers: { 'X-API-KEY': apiKey }, payload: JSON.stringify(payload), muteHttpExceptions: true };
+  }
+
+  const reserveUsd = (typeof calculateApiCost_ === 'function')
+    ? (Number(calculateApiCost_(serviceLogName, 1, 0, serviceLogName)) || 0.015)
+    : 0.015;
+  let reservationId = '';
+  if (typeof checkApiBudgetGuardrails_ === 'function') {
+    reservationId = checkApiBudgetGuardrails_(campaignId, clientName, { reserveUsd: reserveUsd });
+  }
+
+  let res, code, text;
+  try {
+    res = UrlFetchApp.fetch(url, fetchOpts);
+    code = res.getResponseCode();
+    text = res.getContentText() || '';
+  } catch (netErr) {
+    if (typeof logApiUsage_ === 'function') {
+      logApiUsage_({
+        campaignId: campaignId, clientName: clientName, serviceName: serviceLogName,
+        operation: opLabel || 'DiscoveryGoogleSearch', httpStatus: 500, inputUnits: 0, outputUnits: 0,
+        status: 'ERROR', details: 'Network error: ' + netErr.toString().slice(0, 150), modelName: serviceLogName,
+        reservationId: reservationId
+      });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(campaignId, clientName, reservationId);
+    }
+    handleDiscoveryServiceBypass_(runtimeState, serviceLogName, clientName, campaignId, (opLabel || 'Search') + ' bypassed (Network error: ' + netErr.message.slice(0, 120) + ')', false);
+    return [];
+  }
+
+  let parsed = {};
+  try { parsed = JSON.parse(text || '{}'); } catch (e) {}
+
+  if (code < 200 || code >= 300 || parsed.error) {
+    const errText = parsed.error ? String(parsed.error) : (parsed.message ? String(parsed.message) : text.slice(0, 180));
+    const exhausted = isDiscoveryCreditExhaustedResponse_(code, text, errText);
+    if (typeof logApiUsage_ === 'function') {
+      logApiUsage_({
+        campaignId: campaignId, clientName: clientName, serviceName: serviceLogName,
+        operation: opLabel || 'DiscoveryGoogleSearch', httpStatus: code, inputUnits: 0, outputUnits: 0,
+        status: exhausted ? 'OUT_OF_CREDITS' : 'ERROR',
+        details: 'Query: ' + queryText.slice(0, 90) + ' | HTTP ' + code + ': ' + errText.slice(0, 130),
+        modelName: serviceLogName, reservationId: reservationId
+      });
+    } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+      releaseApiBudgetReservation_(campaignId, clientName, reservationId);
+    }
+    if (runtimeState) {
+      if (exhausted || code === 401 || code === 403) runtimeState.searchExhausted = true;
+      handleDiscoveryServiceBypass_(runtimeState, serviceLogName, clientName, campaignId, (opLabel || 'Search') + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted);
+    }
+    return [];
+  }
+
+  const rawItems = Array.isArray(parsed.organic) ? parsed.organic
+    : (Array.isArray(parsed.organic_results) ? parsed.organic_results : (Array.isArray(parsed.results) ? parsed.results : []));
+  const normalized = rawItems.map(function(item) {
+    return {
+      link: String(item.link || item.url || '').trim(),
+      title: String(item.title || '').trim(),
+      snippet: String(item.snippet || item.description || '').trim(),
+      queryUsed: queryText
+    };
+  }).filter(function(item) { return Boolean(item.link); });
+
+  if (typeof logApiUsage_ === 'function') {
+    logApiUsage_({
+      campaignId: campaignId, clientName: clientName, serviceName: serviceLogName,
+      operation: opLabel || 'DiscoveryGoogleSearch', httpStatus: code, inputUnits: 1, outputUnits: normalized.length,
+      status: 'SUCCESS', details: 'Query: ' + queryText.slice(0, 110) + ' | Results: ' + normalized.length,
+      modelName: serviceLogName, reservationId: reservationId
+    });
+  } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
+    releaseApiBudgetReservation_(campaignId, clientName, reservationId);
+  }
+
+  return normalized;
+}
+
+function fetchDiscoverySearchContext_(ss, config, b2bCandidates, remainingNeeded, suppressedDomains, runtimeState) {
+  const empty = { enabled: false, provider: 'None', hasResults: false, results: [], verifiedUrls: {}, queries: [] };
+  if (runtimeState && runtimeState.searchExhausted) return empty;
+
+  const searchProviderName = String((config && config.searchProvider) || 'None (AI Grounding Only)').trim();
+  const sLow = searchProviderName.toLowerCase();
+  if (!searchProviderName || sLow === 'none' || sLow.indexOf('ai grounding') >= 0) return empty;
+
+  const candKeys = sLow.indexOf('searchapi') >= 0 ? ['SEARCHAPI_API_KEY', 'SEARCH_API_KEY']
+    : (sLow.indexOf('serpapi') >= 0 ? ['SERPAPI_API_KEY', 'SEARCH_API_KEY']
+      : (sLow.indexOf('custom') >= 0 ? ['CUSTOM_SEARCH_API_KEY', 'SEARCH_API_KEY']
+        : [(typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serperApiKeyProperty) ? APP_CONFIG.serperApiKeyProperty : 'SERPER_API_KEY']));
+  const keyInfo = resolveDiscoveryClientSecret_(ss, candKeys, config.id, config.department, searchProviderName);
+  if (!keyInfo.key) return empty;
+
+  const glCode = (typeof mapCountryToSerperGl_ === 'function') ? mapCountryToSerperGl_(config.country || '') : '';
+  const queryJobs = buildDiscoverySearchQueries_(config, b2bCandidates, remainingNeeded);
+  const results = [];
+  const verifiedUrls = {};
+  const queriesRun = [];
+
+  for (let i = 0; i < queryJobs.length; i++) {
+    if (runtimeState && runtimeState.searchExhausted) break;
+    const job = queryJobs[i];
+    queriesRun.push(job.query);
+    const items = callDiscoverySearchApi_(
+      searchProviderName,
+      keyInfo.key,
+      config.searchEndpoint || '',
+      job.query,
+      glCode,
+      config.id,
+      config.department,
+      job.label,
+      runtimeState
+    );
+    items.forEach(function(item) {
+      const dom = extractDiscoveryDomainFromUrl_(item.link);
+      if (dom && isDiscoveryDomainSuppressed_(dom, suppressedDomains)) return;
+      const normUrl = (typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(item.link) : item.link.replace(/\/+$/, '').toLowerCase();
+      if (!verifiedUrls[normUrl]) {
+        verifiedUrls[normUrl] = job.query;
+        results.push(item);
+      }
+    });
+  }
+
+  return {
+    enabled: true,
+    provider: searchProviderName,
+    hasResults: results.length > 0,
+    results: results,
+    verifiedUrls: verifiedUrls,
+    queries: queriesRun
+  };
+}
+
+/**
+ * ============================================================================
+ * MENU & SIDEBAR ENTRY POINTS
+ * ============================================================================
+ */
+
+/**
+ * Called directly from the Sidebar Control Panel (Resolves active campaign if parameter is blank)
+ */
+function runCompanyDiscoveryFromSidebar(campaignId) {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const lock = LockService.getDocumentLock();
+
+  if (!lock.tryLock(5000)) {
+    return { success: false, message: 'A research run is already in progress. Please wait.' };
+  }
+
+  let resolvedCampaignId = String(campaignId || '').trim();
+  let resolvedClientName = '';
+
+  try {
+    const activeCampaignId = resolvedCampaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
+    if (!activeCampaignId) {
+      return { success: false, message: 'No Campaign ID provided and no Active Campaign is selected. Save or select a campaign first.' };
+    }
+    resolvedCampaignId = activeCampaignId;
+    const config = getCampaignConfigurationRecord_(spreadsheet, activeCampaignId);
+
+    if (!config || !config.id) {
+      return { success: false, message: 'No configuration found for Campaign ID: ' + activeCampaignId };
+    }
+
+    resolvedCampaignId = config.id;
+    resolvedClientName = config.department || '';
+
+    const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
+    const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
+    const existingCount = existingCompanies.length;
+    const remainingNeeded = Math.max(0, companyLimit - existingCount);
+
+    if (remainingNeeded === 0) {
+      return {
+        success: true,
+        count: 0,
+        alreadyAtLimit: true,
+        message: 'No new companies added: Campaign ' + config.id + ' already has ' + existingCount +
+          ' discovered company record(s), meeting your Discovery Limit of ' + companyLimit +
+          '. Increase Discovery Limit above ' + existingCount + ' in the Control Panel to discover more.'
+      };
+    }
+
+    // Stage 0: Fail-closed budget & AI key check before spending any Search/B2B credits
+    validateDiscoveryPreRunGuardrails_(spreadsheet, config);
+
+    const runtimeState = {
+      spreadsheet: spreadsheet,
+      searchExhausted: false,
+      b2bExhausted: {},
+      warnings: [],
+      warnedServices: {}
+    };
+
+    const suppressedDomains = loadDiscoverySuppressedDomains_(spreadsheet);
+    const b2bPlan = resolveDiscoveryB2bPlan_(spreadsheet, config, runtimeState);
+    runDiscoveryServiceCreditChecks_(spreadsheet, config, runtimeState, b2bPlan);
+
+    // Stage 1: B2B Database Company Discovery (no Email Verification)
+    const b2bResult = fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existingCompanies, suppressedDomains, runtimeState);
+
+    // Stage 2: Search API Trigger & Evidence Discovery (or gap-fill)
+    const searchContext = fetchDiscoverySearchContext_(spreadsheet, config, b2bResult.candidates, remainingNeeded, suppressedDomains, runtimeState);
+
+    // Stage 3: Primary AI Evaluation, Scoring & Gap-Filling
+    // Only invoke AI's built-in web_search/grounding if Search API did not return live results
+    const useAiWebSearch = !searchContext.hasResults;
+    const promptCandidateCount = existingCount > 0
+      ? Math.min(25, remainingNeeded + 2)
+      : remainingNeeded;
+
+    const prompt = buildCompanyDiscoveryPrompt_(
+      config,
+      promptCandidateCount,
+      existingCompanies,
+      remainingNeeded,
+      suppressedDomains,
+      b2bResult.candidates,
+      searchContext
+    );
+
+    const provider = String(config.aiProvider || 'GEMINI').toUpperCase();
+    const model = resolveAiModel_(provider, config.aiModel);
+    const aiLabel = provider === 'OPENAI' ? 'OpenAI (' + model + ')' : 'Google Gemini (' + model + ')';
+    const stackParts = [];
+    if (b2bResult.providersUsed.length > 0) stackParts.push(b2bResult.providersUsed.join(' / '));
+    if (searchContext.hasResults) stackParts.push(searchContext.provider.split(' ')[0]);
+    stackParts.push(aiLabel);
+    const discoveryMethodLabel = stackParts.join(' + ');
+
+    Logger.log(
+      'Launching Agent 1 [' + discoveryMethodLabel + '] for ' + config.id +
+      ' (Client: ' + config.department + ', Existing: ' + existingCount +
+      ', Cap: ' + companyLimit + ', Remaining: ' + remainingNeeded +
+      ', B2B Hits: ' + b2bResult.candidates.length + ', Search Hits: ' + searchContext.results.length +
+      ', AI WebSearch: ' + useAiWebSearch + ')'
+    );
+
+    const aiResponse = executeAiDiscoveryCall_({
+      campaignId: config.id,
+      clientName: config.department,
+      provider: provider,
+      model: model,
+      prompt: prompt,
+      enableWebSearch: useAiWebSearch,
+      json: true,
+      operation: 'CompanyDiscovery'
+    });
+
+    const groundingWarn = checkAndLogDiscoveryGroundingBypass_(spreadsheet, config, provider, aiResponse, useAiWebSearch, runtimeState);
+    if (groundingWarn && runtimeState.warnings.indexOf(groundingWarn) < 0) {
+      runtimeState.warnings.push(groundingWarn);
+    }
+
+    const discoveredCompanies = extractDiscoveredCompaniesList_(aiResponse);
+
+    if (!discoveredCompanies.length) {
+      const preview = String(aiResponse && aiResponse.text ? aiResponse.text : '').replace(/\s+/g, ' ').slice(0, 160);
+      Logger.log('Agent 1 returned 0 companies. Raw response preview: ' + preview);
+      logDiscoveryExecutionEvent_(
+        spreadsheet,
+        config.id,
+        'COMPANY_DISCOVERY_EMPTY',
+        discoveryMethodLabel,
+        'WARN',
+        '[' + config.department + '] Returned 0 matching companies.' + (preview ? (' Preview: ' + preview) : '')
+      );
+      return {
+        success: false,
+        hasWarnings: runtimeState.warnings.length > 0,
+        warnings: runtimeState.warnings,
+        message: discoveryMethodLabel + ' found no matching companies. Broaden your criteria or custom business needs in the sidebar.' +
+          (preview ? (' (Response: ' + preview + ')') : '') +
+          (runtimeState.warnings.length ? ('\n\n' + runtimeState.warnings.join('\n')) : '')
+      };
+    }
+
+    const addedCount = saveDiscoveredCompanies_(
+      spreadsheet,
+      config.id,
+      discoveredCompanies,
+      config,
+      discoveryMethodLabel,
+      aiResponse,
+      remainingNeeded,
+      suppressedDomains,
+      b2bResult.candidates,
+      searchContext
+    );
+    updateCampaignDiscoveryCounts_(spreadsheet, config.id);
+
+    if (typeof updateDashboardForActiveCampaign === 'function' &&
+        typeof getStudioActiveCampaignId_ === 'function' &&
+        config.id === getStudioActiveCampaignId_()) {
+      updateDashboardForActiveCampaign(config.id);
+    }
+
+    const hasWarnings = runtimeState.warnings.length > 0;
+    const warningSuffix = hasWarnings ? ('\n\n' + runtimeState.warnings.join('\n')) : '';
+
+    if (addedCount === 0) {
+      return {
+        success: false,
+        count: 0,
+        hasWarnings: hasWarnings,
+        warnings: runtimeState.warnings,
+        message: discoveryMethodLabel + ' returned only duplicate or suppressed companies for ' + config.id +
+          '. Try running Discovery again or broadening your criteria.' + warningSuffix
+      };
+    }
+
+    return {
+      success: true,
+      count: addedCount,
+      hasWarnings: hasWarnings,
+      warnings: runtimeState.warnings,
+      message: 'Discovered ' + addedCount + ' net-new company record(s) (Campaign total: ' +
+        (existingCount + addedCount) + ' / ' + companyLimit + ') using ' + discoveryMethodLabel +
+        ' for ' + config.department + '! Populated in "Company Database", "Company Intelligence", and "Research Evidence".' +
+        warningSuffix
+    };
+  } catch (error) {
+    Logger.log('Discovery Error: ' + error.stack);
+    logDiscoveryFailureEvent_(spreadsheet, resolvedCampaignId, resolvedClientName, error);
+    return { success: false, message: 'Discovery failed: ' + error.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Called from the Top Menu (Uses standard Google Sheets dialogs with safe context fallback)
+ */
+function runCompanyDiscoveryForSelectedCampaign() {
+  let ui = null;
+  try {
+    ui = SpreadsheetApp.getUi();
+  } catch (e) {}
+
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const lock = LockService.getDocumentLock();
+
+  if (!lock.tryLock(5000)) {
+    if (ui) ui.alert('A research run is already in progress. Please wait for it to finish.');
+    else Logger.log('A research run is already in progress.');
+    return;
+  }
+
+  let resolvedCampaignId = '';
+  let resolvedClientName = '';
+
+  try {
+    const activeCampaignId = getActiveCampaignId_(spreadsheet, ui) || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
+    if (!activeCampaignId) {
+      const noCampMsg = 'No Active Campaign is selected. Save or select a campaign in the Control Panel first.';
+      if (ui) ui.alert('Active Campaign Required', noCampMsg, ui.ButtonSet.OK);
+      else Logger.log(noCampMsg);
+      return;
+    }
+
+    resolvedCampaignId = activeCampaignId;
+    const config = getCampaignConfigurationRecord_(spreadsheet, activeCampaignId);
+
+    if (!config || !config.id) {
+      if (ui) ui.alert('No configuration found for Campaign ID: ' + activeCampaignId);
+      else Logger.log('No configuration found for Campaign ID: ' + activeCampaignId);
+      return;
+    }
+
+    resolvedCampaignId = config.id;
+    resolvedClientName = config.department || '';
+
+    const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
+    const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
+    const existingCount = existingCompanies.length;
+    const remainingNeeded = Math.max(0, companyLimit - existingCount);
+
+    if (remainingNeeded === 0) {
+      const limitMsg = 'Campaign ' + config.id + ' already has ' + existingCount +
+        ' discovered company record(s), meeting your Discovery Limit of ' + companyLimit + '.\n\n' +
+        'To discover more companies, increase Discovery Limit above ' + existingCount +
+        ' in the Campaign Control Panel (or remove unwanted/duplicate rows first).';
+      if (ui) ui.alert('Discovery Limit Reached', limitMsg, ui.ButtonSet.OK);
+      else Logger.log(limitMsg);
+      return;
+    }
+
+    validateDiscoveryPreRunGuardrails_(spreadsheet, config);
+
+    const provider = String(config.aiProvider || 'GEMINI').toUpperCase();
+    const model = resolveAiModel_(provider, config.aiModel);
+    const aiLabel = provider === 'OPENAI' ? 'OpenAI (' + model + ')' : 'Google Gemini (' + model + ')';
+
+    if (ui) {
+      ui.alert(
+        'Starting Company Discovery (Agent 1)',
+        'Searching for ' + remainingNeeded + ' net-new company(s) (Existing: ' + existingCount + ', Target Cap: ' + companyLimit + ') for Campaign ' + config.id + ':\n' +
+        '• Client / Owner: ' + config.department + '\n' +
+        '• B2B DB: ' + (config.b2bDbProvider || 'None') + '\n' +
+        '• Search API: ' + (config.searchProvider || 'None (AI Grounding Only)') + '\n' +
+        '• Primary AI: ' + aiLabel + '\n' +
+        '• Industry: ' + (config.industry || 'Any') + '\n' +
+        '• Geography: ' + (config.country || 'Any') + '\n\n' +
+        'Click OK to begin.',
+        ui.ButtonSet.OK
+      );
+    }
+
+    const runtimeState = {
+      spreadsheet: spreadsheet,
+      searchExhausted: false,
+      b2bExhausted: {},
+      warnings: [],
+      warnedServices: {}
+    };
+
+    const suppressedDomains = loadDiscoverySuppressedDomains_(spreadsheet);
+    const b2bPlan = resolveDiscoveryB2bPlan_(spreadsheet, config, runtimeState);
+    runDiscoveryServiceCreditChecks_(spreadsheet, config, runtimeState, b2bPlan);
+
+    const b2bResult = fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existingCompanies, suppressedDomains, runtimeState);
+    const searchContext = fetchDiscoverySearchContext_(spreadsheet, config, b2bResult.candidates, remainingNeeded, suppressedDomains, runtimeState);
+    const useAiWebSearch = !searchContext.hasResults;
+
+    const stackParts = [];
+    if (b2bResult.providersUsed.length > 0) stackParts.push(b2bResult.providersUsed.join(' / '));
+    if (searchContext.hasResults) stackParts.push(searchContext.provider.split(' ')[0]);
+    stackParts.push(aiLabel);
+    const discoveryMethodLabel = stackParts.join(' + ');
+
+    const promptCandidateCount = existingCount > 0
+      ? Math.min(25, remainingNeeded + 2)
+      : remainingNeeded;
+
+    const prompt = buildCompanyDiscoveryPrompt_(
+      config,
+      promptCandidateCount,
+      existingCompanies,
+      remainingNeeded,
+      suppressedDomains,
+      b2bResult.candidates,
+      searchContext
+    );
+
+    const aiResponse = executeAiDiscoveryCall_({
+      campaignId: config.id,
+      clientName: config.department,
+      provider: provider,
+      model: model,
+      prompt: prompt,
+      enableWebSearch: useAiWebSearch,
+      json: true,
+      operation: 'CompanyDiscovery'
+    });
+
+    const groundingWarn = checkAndLogDiscoveryGroundingBypass_(spreadsheet, config, provider, aiResponse, useAiWebSearch, runtimeState);
+    if (groundingWarn && runtimeState.warnings.indexOf(groundingWarn) < 0) {
+      runtimeState.warnings.push(groundingWarn);
+    }
+
+    const discoveredCompanies = extractDiscoveredCompaniesList_(aiResponse);
+    const warningSuffix = runtimeState.warnings.length ? ('\n\n' + runtimeState.warnings.join('\n')) : '';
+
+    if (!discoveredCompanies.length) {
+      const preview = String(aiResponse && aiResponse.text ? aiResponse.text : '').replace(/\s+/g, ' ').slice(0, 160);
+      Logger.log('Agent 1 returned 0 companies. Raw response preview: ' + preview);
+      logDiscoveryExecutionEvent_(
+        spreadsheet,
+        config.id,
+        'COMPANY_DISCOVERY_EMPTY',
+        discoveryMethodLabel,
+        'WARN',
+        '[' + config.department + '] Returned 0 matching companies.' + (preview ? (' Preview: ' + preview) : '')
+      );
+      if (ui) ui.alert(discoveryMethodLabel + ' did not return any companies matching the given criteria. Try broadening your criteria.' + warningSuffix);
+      else Logger.log(discoveryMethodLabel + ' did not return any companies.');
+      return;
+    }
+
+    const addedCount = saveDiscoveredCompanies_(
+      spreadsheet,
+      config.id,
+      discoveredCompanies,
+      config,
+      discoveryMethodLabel,
+      aiResponse,
+      remainingNeeded,
+      suppressedDomains,
+      b2bResult.candidates,
+      searchContext
+    );
+    updateCampaignDiscoveryCounts_(spreadsheet, config.id);
+
+    if (typeof updateDashboardForActiveCampaign === 'function' &&
+        typeof getStudioActiveCampaignId_ === 'function' &&
+        config.id === getStudioActiveCampaignId_()) {
+      updateDashboardForActiveCampaign(config.id);
+    }
+
+    if (ui) {
+      if (addedCount === 0) {
+        ui.alert(
+          'No Net-New Companies Added',
+          discoveryMethodLabel + ' returned only duplicate or suppressed companies for ' + config.id + '.\nTry running Discovery again or broadening your criteria.' + warningSuffix,
+          ui.ButtonSet.OK
+        );
+      } else {
+        ui.alert(
+          'Company Discovery Complete',
+          'Discovered and added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
+          (existingCount + addedCount) + ' / ' + companyLimit + ') to "Company Database", "Company Intelligence", and "Research Evidence" using ' +
+          discoveryMethodLabel + ' for ' + config.department + '.\n\n' +
+          'Next Step: Run "Agent 2: Persona Mapping" from the sidebar to find decision-makers and draft outreach.' + warningSuffix,
+          ui.ButtonSet.OK
+        );
+      }
+    } else {
+      Logger.log('Company Discovery Complete: Added ' + addedCount + ' companies.');
+    }
+  } catch (error) {
+    logDiscoveryFailureEvent_(spreadsheet, resolvedCampaignId, resolvedClientName, error);
+    if (ui) ui.alert('Error during Company Discovery: ' + error.message);
+    else Logger.log('Error during Company Discovery: ' + error.message);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Safely normalizes AI JSON outputs regardless of wrapper key or top-level array formatting.
+ */
+function extractDiscoveredCompaniesList_(aiResponse) {
+  if (!aiResponse) return [];
+  let payload = aiResponse.json;
+
+  if (!payload && aiResponse.text && typeof parseGeminiJsonOutput_ === 'function') {
+    payload = parseGeminiJsonOutput_(aiResponse.text);
+  }
+  if (!payload) return [];
+
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload.companies)) return payload.companies;
+  if (Array.isArray(payload.Companies)) return payload.Companies;
+  if (Array.isArray(payload.results)) return payload.results;
+  if (Array.isArray(payload.data)) return payload.data;
+  if (Array.isArray(payload.accounts)) return payload.accounts;
+  if (payload.company && typeof payload.company === 'object') return [payload.company];
+
+  return [];
+}
+
+/**
+ * Builds the Structured Discovery & Qualification Prompt (incorporating B2B DB candidates,
+ * live Search API trigger snippets, Campaign Exclusion List, and Suppressed Domains).
+ */
+function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainingNeeded, suppressedDomains, b2bCandidates, searchContext) {
+  const existingList = Array.isArray(existingCompanies) ? existingCompanies : [];
+  const suppressedList = Object.keys(suppressedDomains || {});
+  const b2bList = Array.isArray(b2bCandidates) ? b2bCandidates : [];
+  const hasB2b = b2bList.length > 0;
+  const hasSearch = Boolean(searchContext && searchContext.hasResults && Array.isArray(searchContext.results) && searchContext.results.length > 0);
+  const targetNetNew = Number(remainingNeeded || limit || 1);
+
+  const lines = [
+    'Act as the Senior B2B Account Research & Market Intelligence Agent.',
+    'Your goal is to evaluate, score, and deliver REAL, active, operating enterprise or mid-market companies matching the campaign profile below.',
+    '',
+    'CAMPAIGN PARAMETERS:',
+    '• Client / Account Owner: ' + config.department,
+    '• Target Geographies / Countries: ' + (config.country || 'United States & Canada'),
+    '• Target Industry Verticals: ' + (config.industry || 'Freight & Logistics, Manufacturing'),
+    '• Target Company Size (Headcount): ' + (config.size || '50 - 250 employees'),
+    '• Research Depth: ' + (config.researchDepth || 'Deep Persona'),
+    '• Evidence Lookback Period: Last ' + (config.evidencePeriodMonths || 12) + ' months',
+    '• Campaign Focus: ' + (config.campaignFocus || 'Operational resilience & compliance readiness'),
+    '• Search Keywords: ' + (config.searchKeywords || 'Scope 3, CSRD, compliance audits'),
+    '• Target Minimum Fit Score: ' + (config.minCompanyScore || 80) + ' out of 100',
+    '• Specific Business Needs / Buying Signals to Match: ',
+    config.customBusinessNeeds || 'Scope 3 vendor emissions transparency, supply chain audits, vendor questionnaires',
+    ''
+  ];
+
+  if (existingList.length > 0 || suppressedList.length > 0) {
+    lines.push('STRICT EXCLUSION LIST (DO NOT RETURN ANY OF THESE):');
+    existingList.forEach(function(item) {
+      lines.push('• [Already Discovered] ' + item.companyName + (item.domain ? ' (' + item.domain + ')' : ''));
+    });
+    suppressedList.slice(0, 30).forEach(function(dom) {
+      lines.push('• [Suppressed Domain] ' + dom);
+    });
+    lines.push('CRITICAL EXCLUSION RULE: Do NOT return any company or domain listed above, nor any division, subsidiary, business unit, affiliate, parent company, or alternate domain belonging to those same organizations.');
+    lines.push('');
+  }
+
+  if (hasB2b) {
+    lines.push('STAGE 1 B2B DATABASE VERIFIED CANDIDATES (PRIORITIZE & EVALUATE THESE FIRST):');
+    b2bList.forEach(function(c) {
+      lines.push(
+        '• ' + c.companyName +
+        ' | Domain: ' + c.domain +
+        (c.headquarters ? (' | HQ: ' + c.headquarters) : '') +
+        (c.industry ? (' | Industry: ' + c.industry) : '') +
+        (c.employeeSize ? (' | Size: ' + c.employeeSize) : '') +
+        (c.summary ? (' | Summary: ' + c.summary) : '') +
+        ' | Source: ' + c.provider
+      );
+    });
+    lines.push('HANDOFF RULE: Use the verified company names, root domains, headcounts, and industries supplied above without altering their root domains. Score each against the campaign needs and attach specific buying triggers.');
+    if (b2bList.length < targetNetNew) {
+      lines.push('GAP-FILL RULE: Stage 1 supplied ' + b2bList.length + ' candidate(s), which is below the ' + targetNetNew + ' needed. Supplement with additional real operating companies from the search results or verified knowledge to reach ' + limit + ' total.');
+    }
+    lines.push('');
+  }
+
+  if (hasSearch) {
+    lines.push('LIVE GOOGLE SEARCH TRIGGER & EVIDENCE RESULTS (' + String(searchContext.provider || 'SEARCH API').toUpperCase() + '):');
+    searchContext.results.slice(0, 14).forEach(function(r) {
+      lines.push('• ' + r.title + ' | URL: ' + r.link + (r.snippet ? (' | Snippet: ' + r.snippet) : ''));
+    });
+    lines.push('Use the exact URLs and trigger signals above as "sourceUrl" and "businessTriggers" wherever relevant.');
+    lines.push('');
+  }
+
+  lines.push('DISCOVERY & QUALIFICATION RULES:');
+  lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, and size. Never invent fictional company names.');
+  lines.push('2. Return official root website URLs (e.g. "https://companyname.com").');
+  if (existingList.length > 0 && limit > targetNetNew) {
+    lines.push('3. Return ' + limit + ' distinct net-new real companies ranked highest fit first (so at least ' + targetNetNew + ' unique company qualifies without overlapping the exclusion list).');
+  } else {
+    lines.push('3. Return up to ' + limit + ' distinct real companies that best match the criteria.');
+  }
+  lines.push('4. Score each company from 0 to 100 on how closely they exhibit the specified business needs, pain points, or buying signals.');
+  lines.push('5. Prioritize companies scoring ' + (config.minCompanyScore || 80) + ' or higher.');
+  lines.push('6. Include the official company URL or relevant public evidence URL in "sourceUrl".');
+  lines.push('');
+  lines.push('Return ONLY a valid, parsable JSON object with NO markdown formatting, matching this exact schema:');
+  lines.push('{');
+  lines.push('  "companies": [');
+  lines.push('    {');
+  lines.push('      "companyName": "Exact Operating Name",');
+  lines.push('      "website": "https://companydomain.com",');
+  lines.push('      "headquarters": "City, Country",');
+  lines.push('      "industry": "Specific Industry Sector",');
+  lines.push('      "companySize": "Estimated employee count (e.g. 150 employees)",');
+  lines.push('      "businessSummary": "1-2 sentence description of primary business activities",');
+  lines.push('      "businessTriggers": "Specific pain points or buying triggers detected matching the campaign needs",');
+  lines.push('      "solutionFit": "High, Medium, or Low",');
+  lines.push('      "companyOpportunityScore": 90,');
+  lines.push('      "companyOpportunity": "Core commercial opportunity or bottleneck to address",');
+  lines.push('      "digitalSignals": "Cloud systems, ERP/TMS, tooling, or modernization signals detected",');
+  lines.push('      "scoreRationale": "Clear explanation of why this company matches qualification criteria",');
+  lines.push('      "sourceUrl": "Direct URL where company profile or trigger was verified"');
+  lines.push('    }');
+  lines.push('  ]');
+  lines.push('}');
+
+  return lines.join('\n');
+}
+
+/**
+ * Resilient AI Router honoring ApiTracker budget guardrails and strict client key routing
+ */
+function executeAiDiscoveryCall_(options) {
+  if (typeof callAI === 'function') {
+    return callAI(options);
+  }
+
+  const provider = String(options.provider || 'GEMINI').toUpperCase();
+
+  if (provider === 'OPENAI') {
+    if (typeof requestOpenAIChatCompletion_ === 'function') {
+      const rawOpenAi = requestOpenAIChatCompletion_(options);
+      const text = rawOpenAi && rawOpenAi.choices && rawOpenAi.choices[0] && rawOpenAi.choices[0].message
+        ? rawOpenAi.choices[0].message.content
+        : '{}';
+      return { text: text, json: JSON.parse(text), citations: [], raw: rawOpenAi };
+    }
+    throw new Error('OpenAIProvider / AIProvider not loaded.');
+  }
+
+  if (provider === 'GEMINI' && typeof callGemini_ === 'function') {
+    return callGemini_(options);
+  }
+
+  throw new Error('AI router not available for ' + provider);
+}
+
+function normalizeDiscoveryEsgMaturity_(rawVal, isEsg) {
+  const lower = String(rawVal || '').trim().toLowerCase();
+  const allowed = ['Early Stage', 'Developing / Spreadsheet-reliant', 'Developing', 'Mature', 'Advanced', 'N/A'];
+  for (let i = 0; i < allowed.length; i++) {
+    if (allowed[i].toLowerCase() === lower) return allowed[i];
+  }
+  if (!isEsg) return 'N/A';
+  if (lower.indexOf('spreadsheet') >= 0) return 'Developing / Spreadsheet-reliant';
+  if (lower.indexOf('early') >= 0) return 'Early Stage';
+  if (lower.indexOf('develop') >= 0) return 'Developing';
+  if (lower.indexOf('mature') >= 0) return 'Mature';
+  if (lower.indexOf('advanc') >= 0) return 'Advanced';
+  return 'Developing / Spreadsheet-reliant';
+}
+
+function normalizeDiscoverySolutionFit_(rawVal, status, score) {
+  const lower = String(rawVal || '').trim().toLowerCase();
+  const allowed = ['High', 'Medium', 'Low', 'Disqualified - Direct Competitor'];
+  for (let i = 0; i < allowed.length; i++) {
+    if (allowed[i].toLowerCase() === lower) return allowed[i];
+  }
+  if (lower.indexOf('competitor') >= 0 || lower.indexOf('disqualified') >= 0) {
+    return 'Disqualified - Direct Competitor';
+  }
+  if (status === 'Disqualified') return 'Low';
+  if (lower === 'high' || score >= 85) return 'High';
+  if (lower === 'medium' || score >= 70) return 'Medium';
+  return 'Low';
+}
+
+/**
+ * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence".
+ * Merges verified B2B firmographics when matched, blocks suppressed domains & Scenario B duplicates,
+ * enforces strict dropdown validation values, and honors maxToAdd cap.
+ */
+function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, config, providerLabel, aiResponse, maxToAdd, suppressedDomains, b2bCandidates, searchContext) {
+  let dbSheet = spreadsheet.getSheetByName('Company Database');
+  let intelSheet = spreadsheet.getSheetByName('Company Intelligence');
+  const evidenceSheet = spreadsheet.getSheetByName('Research Evidence');
+
+  if (!dbSheet) dbSheet = spreadsheet.insertSheet('Company Database');
+  if (!intelSheet) intelSheet = spreadsheet.insertSheet('Company Intelligence');
+
+  const canonicalDbHeaders = [
+    'Company ID', 'Company Name', 'Domain', 'Country', 'Industry',
+    'Employee Size', 'Discovery Method', 'Discovery Date', 'Status', 'Campaign ID'
+  ];
+  const canonicalIntelHeaders = [
+    'Campaign ID','Campaign Name','Company ID','Company Name','Country','Industry','Company Size',
+    'ESG Frameworks','Reporting Obligations','ESG Reporting Maturity','Supply Chain Profile',
+    'Scope 3 Exposure','Sustainability Data Needs','Digital Transformation Signals','ESG Governance',
+    'Business Triggers','eValuater Solution Fit','Company Opportunity Score','Company Opportunity',
+    'Evidence URLs','Evidence Checked Date','Verification Status','Human Review Status',
+    'Last Enriched At','Company Score Rationale'
+  ];
+  const canonicalEvidenceHeaders = [
+    'Evidence ID', 'Campaign ID', 'Entity Name', 'Entity Type',
+    'Search Query Used', 'Grounding Evidence URL', 'Extracted Snippet / Signal',
+    'Verification Score', 'Date Captured'
+  ];
+
+  if (dbSheet.getLastRow() === 0 || dbSheet.getLastColumn() === 0) {
+    dbSheet.getRange(1, 1, 1, canonicalDbHeaders.length).setValues([canonicalDbHeaders]);
+  } else {
+    const lastCol = Math.max(dbSheet.getLastColumn(), 10);
+    const currentDbHeaders = dbSheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    const hasCampaignCol = currentDbHeaders.some(function(h) {
+      return String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '') === 'campaignid';
+    });
+    if (!hasCampaignCol) {
+      dbSheet.getRange(1, 10).setValue('Campaign ID');
+    }
+  }
+
+  if (intelSheet.getLastRow() === 0 || intelSheet.getLastColumn() === 0) {
+    intelSheet.getRange(1, 1, 1, canonicalIntelHeaders.length).setValues([canonicalIntelHeaders]);
+  }
+  if (evidenceSheet && (evidenceSheet.getLastRow() === 0 || evidenceSheet.getLastColumn() === 0)) {
+    evidenceSheet.getRange(1, 1, 1, canonicalEvidenceHeaders.length).setValues([canonicalEvidenceHeaders]);
+  }
+
+  [dbSheet, intelSheet, evidenceSheet].forEach(function(sh) {
+    if (sh && sh.getLastColumn() > 0) {
+      sh.getRange(1, 1, 1, sh.getLastColumn())
+        .setFontWeight('bold')
+        .setFontColor('#174ea6')
+        .setBackground('#e8f0fe')
+        .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+      sh.setFrozenRows(1);
+    }
+  });
+
+  const existingDbRecords = getDiscoverySheetRecords_(dbSheet);
+  const existingIntelRecords = getDiscoverySheetRecords_(intelSheet);
+  const intelHeaders = intelSheet.getRange(1, 1, 1, intelSheet.getLastColumn()).getValues()[0];
+  const dbHeaders = dbSheet.getRange(1, 1, 1, dbSheet.getLastColumn()).getValues()[0];
+
+  // Index Stage 1 B2B candidates so verified root domains/headcount/HQ are preserved cleanly
+  const b2bByDomain = {};
+  const b2bByName = {};
+  const b2bEvidenceUrls = {};
+  (b2bCandidates || []).forEach(function(c) {
+    if (!c) return;
+    if (c.domain) b2bByDomain[c.domain] = c;
+    const normN = normalizeCompanyNameForDedup_(c.companyName);
+    if (normN) b2bByName[normN] = c;
+    if (c.website) {
+      const nw = (typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(c.website) : c.website.replace(/\/+$/, '').toLowerCase();
+      b2bEvidenceUrls[nw] = c.provider;
+    }
+    if (c.linkedinUrl) {
+      const nl = (typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(c.linkedinUrl) : c.linkedinUrl.replace(/\/+$/, '').toLowerCase();
+      b2bEvidenceUrls[nl] = c.provider;
+    }
+  });
+
+  const grounding = (typeof extractGroundingMetadata_ === 'function' && aiResponse)
+    ? extractGroundingMetadata_(aiResponse.raw || aiResponse)
+    : { citationsByUrl: {}, searchQueries: [] };
+
+  const searchQueries = grounding.searchQueries || [];
+  const searchApiQueries = (searchContext && Array.isArray(searchContext.queries)) ? searchContext.queries : [];
+  const defaultSearchQuery = searchQueries.length > 0
+    ? searchQueries.join('; ')
+    : (searchApiQueries.length > 0
+      ? searchApiQueries.join('; ')
+      : (config.department + ' Target Discovery: ' + (config.industry || '') + ' ' + (config.country || '')));
+
+  const addCap = (maxToAdd !== undefined && maxToAdd !== null && Number(maxToAdd) > 0)
+    ? Number(maxToAdd)
+    : 0;
+
+  let addedCount = 0;
+  let suppressedSkippedCount = 0;
+  const now = new Date();
+  const dateStr = now.toISOString().split('T')[0];
+
+  const esgSignalText = [
+    config.name,
+    config.campaignFocus,
+    config.searchKeywords,
+    config.customBusinessNeeds,
+    config.industry
+  ].join(' ').toLowerCase();
+  const isEsg = /\b(esg|scope\s*3|csrd|sustainability|emissions|ghg|clean\s*energy|cleantech|gri)\b/.test(esgSignalText);
+
+  discoveredCompanies.forEach(function(item) {
+    if (addCap > 0 && addedCount >= addCap) return;
+    if (!item || typeof item !== 'object') return;
+
+    const rawName = String(item.companyName || item.name || item.company_name || item.organization || '').trim();
+    if (!rawName) return;
+
+    const rawSite = String(item.website || item.url || item.domain || item.websiteUrl || '').trim();
+    const rawDomain = extractDiscoveryDomainFromUrl_(rawSite);
+    const matchedB2b = (rawDomain && b2bByDomain[rawDomain]) || b2bByName[normalizeCompanyNameForDedup_(rawName)] || null;
+
+    const companyName = rawName || (matchedB2b ? matchedB2b.companyName : '');
+    const domain = (matchedB2b && matchedB2b.domain) ? matchedB2b.domain : rawDomain;
+    const website = rawSite || (matchedB2b ? matchedB2b.website : (domain ? ('https://' + domain) : ''));
+
+    if (domain && isDiscoveryDomainSuppressed_(domain, suppressedDomains)) {
+      suppressedSkippedCount++;
+      Logger.log('Skipped suppressed domain in ' + campaignId + ': ' + companyName + ' (' + domain + ')');
+      return;
+    }
+
+    if (isDuplicateCompanyInCampaign_(companyName, domain, existingDbRecords, campaignId)) {
+      Logger.log('Skipped duplicate/variant company in ' + campaignId + ': ' + companyName + ' (' + domain + ')');
+      return;
+    }
+
+    const companyId = 'CMP-' + Utilities.getUuid().slice(0, 6).toUpperCase();
+    const score = Math.round(Number(item.companyOpportunityScore || item.fitScore || item.score || item.initialScore || 85));
+    const status = score >= (config.minCompanyScore || 80) ? 'Qualified' : 'Disqualified';
+
+    const hq = String(item.headquarters || item.country || item.location || (matchedB2b && matchedB2b.headquarters) || config.country || '').trim();
+    const ind = String(item.industry || item.sector || (matchedB2b && matchedB2b.industry) || config.industry || '').trim();
+    const empSize = String((matchedB2b && matchedB2b.employeeSize) || item.companySize || item.employeeSize || item.company_size || item.size || config.size || '').trim();
+    const sourceUrl = String(item.sourceUrl || item.evidenceUrl || item.source_url || (matchedB2b && (matchedB2b.website || matchedB2b.linkedinUrl)) || website).trim();
+
+    const dbRecord = {
+      'Company ID': companyId,
+      'Campaign ID': campaignId,
+      'Company Name': companyName,
+      'Domain': domain || website,
+      'Country': hq,
+      'Industry': ind,
+      'Employee Size': empSize,
+      'Discovery Method': providerLabel + ' - ' + config.department,
+      'Discovery Date': dateStr,
+      'Status': status
+    };
+    dbSheet.appendRow(buildDiscoveryRowFromHeaders_(dbHeaders, dbRecord));
+
+    // Track immediately inside existingDbRecords so within-batch duplicates are also blocked.
+    existingDbRecords.push({
+      'Campaign ID': campaignId,
+      'Company ID': companyId,
+      'Company Name': companyName,
+      'Domain': domain || website
+    });
+
+    const fitLabel = normalizeDiscoverySolutionFit_(item.solutionFit, status, score);
+    const oppLabel = score >= 75 ? 'High' : (score >= 50 ? 'Medium' : 'Low');
+
+    if (!isDuplicateCompanyInCampaign_(companyName, domain, existingIntelRecords, campaignId)) {
+      const intelRecord = {
+        'Campaign ID': campaignId,
+        'Campaign Name': config.name || config.id,
+        'Company ID': companyId,
+        'Company Name': companyName,
+        'Country': hq,
+        'Industry': ind,
+        'Company Size': empSize,
+        'ESG Frameworks': isEsg ? 'CSRD, CDP, GHG Protocol' : 'N/A (Enterprise Stack)',
+        'Reporting Obligations': isEsg ? 'Mandatory Tier 1 Scope 3 Reporting' : 'Standard Regulatory Compliance',
+        'ESG Reporting Maturity': normalizeDiscoveryEsgMaturity_(item.reportingMaturity, isEsg),
+        'Supply Chain Profile': 'Multi-tier supplier & infrastructure network',
+        'Scope 3 Exposure': isEsg ? 'High (Supply Chain Emissions)' : 'N/A',
+        'Sustainability Data Needs': isEsg ? 'Automated vendor ESG data ingestion' : 'System observability & audit automation',
+        'Digital Transformation Signals': item.digitalSignals || item.digitalTransformationSignals || item.businessSummary || 'Cloud infrastructure detected',
+        'ESG Governance': isEsg ? 'Director of Sustainability' : 'VP of Engineering / Operations',
+        'Business Triggers': item.businessTriggers || item.triggers || item.businessSummary || String(config.customBusinessNeeds || '').slice(0, 150),
+        'eValuater Solution Fit': fitLabel,
+        'Company Opportunity Score': score,
+        'Company Opportunity': item.companyOpportunity || oppLabel,
+        'Evidence URLs': sourceUrl,
+        'Evidence Checked Date': dateStr,
+        'Verification Status': 'Verified',
+        'Human Review Status': 'Accepted',
+        'Last Enriched At': now.toLocaleString(),
+        'Company Score Rationale': item.scoreRationale || ('Qualified based on ' + config.department + ' criteria via ' + providerLabel + '.')
+      };
+      intelSheet.appendRow(buildDiscoveryRowFromHeaders_(intelHeaders, intelRecord));
+
+      existingIntelRecords.push({
+        'Campaign ID': campaignId,
+        'Company ID': companyId,
+        'Company Name': companyName,
+        'Domain': domain || website
+      });
+    }
+
+    if (evidenceSheet && sourceUrl) {
+      const normUrl = typeof normalizeSourceUrl_ === 'function' ? normalizeSourceUrl_(sourceUrl) : sourceUrl.replace(/\/+$/, '').toLowerCase();
+      const isSearchVerified = Boolean(searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normUrl]);
+      const isGrounded = Boolean(isSearchVerified || (grounding.citationsByUrl && grounding.citationsByUrl[normUrl]) || b2bEvidenceUrls[normUrl]);
+      const verificationScore = isGrounded ? 'High' : (score >= 80 ? 'Medium' : 'Unknown');
+      const snippet = String(item.businessTriggers || item.solutionFit || item.businessSummary || (matchedB2b && matchedB2b.summary) || companyName).trim();
+      const queryUsedForUrl = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normUrl]) || defaultSearchQuery;
+
+      evidenceSheet.appendRow([
+        'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
+        campaignId,
+        companyName,
+        'Company',
+        queryUsedForUrl,
+        sourceUrl,
+        snippet,
+        verificationScore,
+        now.toLocaleString()
+      ]);
+    }
+
+    addedCount++;
+  });
+
+  if (suppressedSkippedCount > 0) {
+    logDiscoveryExecutionEvent_(
+      spreadsheet,
+      campaignId,
+      'SUPPRESSION_EXCLUDED',
+      'Lists & Settings',
+      'INFO',
+      '[' + config.department + '] Excluded ' + suppressedSkippedCount + ' suppressed/competitor domain candidate(s) during Company Discovery.'
+    );
+  }
+
+  return addedCount;
+}
+
+/**
+ * Reads existing companies already discovered for a specific Campaign ID from "Company Database".
+ */
+function getExistingCampaignCompanies_(spreadsheet, campaignId) {
+  const dbSheet = spreadsheet.getSheetByName('Company Database');
+  if (!dbSheet || dbSheet.getLastRow() <= 1) return [];
+
+  const targetCamp = String(campaignId || '').trim();
+  const records = getDiscoverySheetRecords_(dbSheet);
+  const seenKeys = {};
+  const list = [];
+
+  records.forEach(function(row) {
+    const rowCampaign = String(row['Campaign ID'] || '').trim();
+    if (!targetCamp || rowCampaign !== targetCamp) return;
+
+    const companyName = String(row['Company Name'] || row['Company name'] || '').trim();
+    const domain = extractDiscoveryDomainFromUrl_(row['Domain'] || row['Website'] || '');
+    if (!companyName && !domain) return;
+
+    const dedupKey = normalizeCompanyNameForDedup_(companyName) + '|' + domain;
+    if (seenKeys[dedupKey]) return;
+    seenKeys[dedupKey] = true;
+
+    list.push({
+      companyId: String(row['Company ID'] || '').trim(),
+      companyName: companyName,
+      domain: domain
+    });
+  });
+
+  return list;
+}
+
+/**
+ * Checks whether a candidate company is a duplicate or division/brand variant of an existing
+ * company in the SAME Campaign ID (Scenario B keeps separate campaigns cleanly isolated).
+ */
+function isDuplicateCompanyInCampaign_(companyName, domain, existingRecords, campaignId) {
+  const targetCamp = String(campaignId || '').trim();
+  const candDomain = extractDiscoveryDomainFromUrl_(domain || '');
+  const candStem = extractDomainBrandStem_(candDomain);
+  const candVariants = getCompanyNameVariantsForDedup_(companyName);
+  const candPrimaryNorm = candVariants.length ? candVariants[0] : '';
+  const candFirstWord = candPrimaryNorm ? candPrimaryNorm.split(' ')[0] : '';
+
+  return (existingRecords || []).some(function(row) {
+    const rowCampaign = String(row['Campaign ID'] || '').trim();
+    if (rowCampaign !== targetCamp) return false;
+
+    const rowDomain = extractDiscoveryDomainFromUrl_(row['Domain'] || row['Website'] || '');
+    if (candDomain && rowDomain && candDomain === rowDomain) {
+      return true;
+    }
+
+    const rowName = String(row['Company Name'] || row['Company name'] || '').trim();
+    const rowVariants = getCompanyNameVariantsForDedup_(rowName);
+
+    for (let i = 0; i < candVariants.length; i++) {
+      if (rowVariants.indexOf(candVariants[i]) >= 0) {
+        return true;
+      }
+    }
+
+    const rowPrimaryNorm = rowVariants.length ? rowVariants[0] : '';
+    const rowStem = extractDomainBrandStem_(rowDomain);
+
+    // Same root domain stem across different TLDs (e.g. .com vs .ca) when primary brand word aligns
+    if (candStem && rowStem && candStem === rowStem && candStem.length >= 6) {
+      const rowFirstWord = rowPrimaryNorm ? rowPrimaryNorm.split(' ')[0] : '';
+      if (candFirstWord && rowFirstWord && candFirstWord.length >= 4 && candFirstWord === rowFirstWord) {
+        return true;
+      }
+    }
+
+    // Parent/subsidiary brand prefix match (e.g. "Enbridge Inc." + enbridge.com vs "Enbridge Gas Inc." + enbridgegas.com)
+    if (candPrimaryNorm && rowPrimaryNorm && candStem && rowStem) {
+      const shorterName = candPrimaryNorm.length <= rowPrimaryNorm.length ? candPrimaryNorm : rowPrimaryNorm;
+      const longerName = candPrimaryNorm.length > rowPrimaryNorm.length ? candPrimaryNorm : rowPrimaryNorm;
+      const shorterStem = candStem.length <= rowStem.length ? candStem : rowStem;
+      const longerStem = candStem.length > rowStem.length ? candStem : rowStem;
+
+      if (shorterName.length >= 5 &&
+          !isGenericCompanyPrefixWord_(shorterName) &&
+          (longerName === shorterName || longerName.indexOf(shorterName + ' ') === 0) &&
+          shorterStem.length >= 5 &&
+          longerStem.indexOf(shorterStem) === 0) {
+        return true;
+      }
+    }
+
+    return false;
+  });
+}
+
+function getCompanyNameVariantsForDedup_(name) {
+  const raw = String(name || '').trim();
+  if (!raw) return [];
+
+  const variants = [];
+  const fullNorm = normalizeCompanyNameForDedup_(raw);
+  if (fullNorm) variants.push(fullNorm);
+
+  if (raw.indexOf('/') >= 0) {
+    raw.split('/').forEach(function(part) {
+      const normPart = normalizeCompanyNameForDedup_(part);
+      if (normPart && normPart.length >= 4 && variants.indexOf(normPart) < 0) {
+        variants.push(normPart);
+      }
+    });
+  }
+
+  return variants;
+}
+
+function normalizeCompanyNameForDedup_(name) {
+  let clean = String(name || '').trim().toLowerCase();
+  if (!clean) return '';
+
+  // Remove parenthetical qualifiers such as "(Affiliated Clean Infrastructure Division)"
+  clean = clean.replace(/\([^)]*\)/g, ' ');
+  clean = clean.replace(/[.,'"&]+/g, ' ').replace(/[-_/]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const stopSuffixes = {
+    'inc': true, 'incorporated': true, 'corp': true, 'corporation': true,
+    'ltd': true, 'limited': true, 'llc': true, 'llp': true, 'lp': true,
+    'plc': true, 'gmbh': true, 'sa': true, 'ag': true, 'co': true,
+    'company': true, 'companies': true, 'of': true, 'group': true,
+    'holdings': true, 'canada': true, 'usa': true, 'us': true,
+    'division': true, 'subsidiary': true, 'branch': true
+  };
+
+  const words = clean.split(' ').filter(Boolean);
+  while (words.length > 1 && stopSuffixes[words[words.length - 1]]) {
+    words.pop();
+  }
+
+  return words.join(' ').trim();
+}
+
+function extractDomainBrandStem_(domain) {
+  const clean = extractDiscoveryDomainFromUrl_(domain);
+  if (!clean) return '';
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length === 1) return parts[0];
+
+  const secondLevelPrefixes = { 'co': true, 'com': true, 'org': true, 'net': true, 'gov': true, 'edu': true };
+  if (parts.length >= 3 &&
+      secondLevelPrefixes[parts[parts.length - 2]] &&
+      parts[parts.length - 1].length === 2) {
+    return parts[parts.length - 3];
+  }
+  return parts[parts.length - 2];
+}
+
+function isGenericCompanyPrefixWord_(word) {
+  const generic = {
+    'american': true, 'canadian': true, 'north': true, 'south': true, 'east': true, 'west': true,
+    'global': true, 'national': true, 'united': true, 'clean': true, 'green': true, 'energy': true,
+    'power': true, 'solar': true, 'carbon': true, 'pacific': true, 'atlantic': true, 'western': true,
+    'eastern': true, 'northern': true, 'southern': true, 'first': true, 'premier': true
+  };
+  return Boolean(generic[String(word || '').trim().toLowerCase()]);
+}
+
+function resolveAiModel_(provider, configuredModel) {
+  if (configuredModel && String(configuredModel).trim() !== '') {
+    return String(configuredModel).trim();
+  }
+  return (provider === 'OPENAI') ? 'gpt-4o' : 'gemini-3.8-flash';
+}
+
+function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
+  const configSheet = spreadsheet.getSheetByName('Campaign Configuration');
+  const campaignsSheet = spreadsheet.getSheetByName('Campaigns');
+  const agentSheet = spreadsheet.getSheetByName('Agent Settings');
+
+  const targetId = String(campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '')).trim();
+  if (!targetId) {
+    throw new Error('Cannot load Campaign Configuration: no Campaign ID provided or active.');
+  }
+
+  const config = {
+    id: targetId,
+    name: '',
+    department: '',
+    industry: 'Freight & Logistics, Manufacturing',
+    country: 'United States & Canada',
+    size: '50 - 250 employees',
+    companyLimit: 5,
+    researchDepth: 'Deep Persona',
+    evidencePeriodMonths: 12,
+    campaignFocus: '',
+    searchKeywords: '',
+    minCompanyScore: 80,
+    minPersonaScore: 85,
+    customBusinessNeeds: '',
+    aiProvider: '',
+    aiModel: '',
+    searchProvider: 'None (AI Grounding Only)',
+    searchEndpoint: '',
+    b2bDbProvider: 'None',
+    b2bDbEndpoint: ''
+  };
+
+  let hydratedFromSidebar = false;
+  if (typeof getSidebarInitialData === 'function') {
+    try {
+      const sData = getSidebarInitialData();
+      if (sData && sData.configsMap && sData.configsMap[targetId]) {
+        const c = sData.configsMap[targetId];
+        if (c.name) config.name = String(c.name).trim();
+        if (c.department) config.department = String(c.department).trim();
+        if (c.industry) config.industry = String(c.industry).trim();
+        if (c.country) config.country = String(c.country).trim();
+        if (c.size) config.size = String(c.size).trim();
+        if (c.limit) config.companyLimit = Number(c.limit) || 5;
+        if (c.researchDepth) config.researchDepth = String(c.researchDepth).trim();
+        if (c.evidencePeriodMonths) config.evidencePeriodMonths = Number(c.evidencePeriodMonths) || 12;
+        if (c.campaignFocus) config.campaignFocus = String(c.campaignFocus).trim();
+        if (c.searchKeywords) config.searchKeywords = String(c.searchKeywords).trim();
+        if (c.minCompanyScore) config.minCompanyScore = Number(c.minCompanyScore) || 80;
+        if (c.minPersonaScore) config.minPersonaScore = Number(c.minPersonaScore) || 85;
+        if (c.customBusinessNeeds) config.customBusinessNeeds = String(c.customBusinessNeeds).trim();
+        if (c.aiProvider) config.aiProvider = String(c.aiProvider).trim().toUpperCase();
+        if (c.aiModel) config.aiModel = String(c.aiModel).trim();
+        if (c.searchProvider) config.searchProvider = String(c.searchProvider).trim();
+        if (c.searchEndpoint) config.searchEndpoint = String(c.searchEndpoint).trim();
+        if (c.b2bDbProvider) config.b2bDbProvider = String(c.b2bDbProvider).trim();
+        if (c.b2bDbEndpoint) config.b2bDbEndpoint = String(c.b2bDbEndpoint).trim();
+        hydratedFromSidebar = true;
+      }
+    } catch (e) {}
+  }
+
+  // Standalone fallback read from "Campaigns" (including Col AA Campaign Config JSON)
+  if (!hydratedFromSidebar && campaignsSheet && campaignsSheet.getLastRow() > 1) {
+    const campMatch = getDiscoverySheetRecords_(campaignsSheet).find(function(row) {
+      return String(row['Campaign ID'] || '').trim().toLowerCase() === targetId.toLowerCase();
+    });
+    if (campMatch) {
+      if (campMatch['Campaign Config JSON']) {
+        try {
+          const parsed = JSON.parse(campMatch['Campaign Config JSON']);
+          if (parsed && typeof parsed === 'object') {
+            if (parsed.department) config.department = String(parsed.department).trim();
+            if (parsed.searchProvider) config.searchProvider = String(parsed.searchProvider).trim();
+            if (parsed.searchEndpoint) config.searchEndpoint = String(parsed.searchEndpoint).trim();
+            if (parsed.b2bDbProvider) config.b2bDbProvider = String(parsed.b2bDbProvider).trim();
+            if (parsed.b2bDbEndpoint) config.b2bDbEndpoint = String(parsed.b2bDbEndpoint).trim();
+            if (parsed.customBusinessNeeds) config.customBusinessNeeds = String(parsed.customBusinessNeeds).trim();
+          }
+        } catch (e) {}
+      }
+      if (campMatch['Campaign Name']) config.name = String(campMatch['Campaign Name']).trim();
+      if (campMatch['Department']) config.department = String(campMatch['Department']).trim();
+      if (campMatch['Target Countries']) config.country = String(campMatch['Target Countries']).trim();
+      if (campMatch['Target Industries']) config.industry = String(campMatch['Target Industries']).trim();
+      if (campMatch['Company Size']) config.size = String(campMatch['Company Size']).trim();
+      if (campMatch['Discovery Limit']) config.companyLimit = Number(campMatch['Discovery Limit']) || 5;
+      if (campMatch['Research Depth']) config.researchDepth = String(campMatch['Research Depth']).trim();
+      if (campMatch['Evidence Period Months']) config.evidencePeriodMonths = Number(campMatch['Evidence Period Months']) || 12;
+      if (campMatch['Campaign Focus']) config.campaignFocus = String(campMatch['Campaign Focus']).trim();
+      if (campMatch['Search Keywords']) config.searchKeywords = String(campMatch['Search Keywords']).trim();
+      if (campMatch['Min Company Score']) config.minCompanyScore = Number(campMatch['Min Company Score']) || 80;
+      if (campMatch['Min Persona Score']) config.minPersonaScore = Number(campMatch['Min Persona Score']) || 85;
+      if (campMatch['Custom Business Needs']) config.customBusinessNeeds = String(campMatch['Custom Business Needs']).trim();
+      if (campMatch['AI Provider']) config.aiProvider = String(campMatch['AI Provider']).trim().toUpperCase();
+      if (campMatch['AI Model']) config.aiModel = String(campMatch['AI Model']).trim();
+    }
+  }
+
+  if (configSheet && configSheet.getLastRow() > 1) {
+    const data = configSheet.getDataRange().getValues();
+    const dict = {};
+    for (let r = 1; r < data.length; r++) {
+      const cleanKey = String(data[r][0] || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (cleanKey) dict[cleanKey] = data[r][1];
+    }
+
+    const activeCfgId = String(dict['CAMPAIGNID'] || dict['ID'] || '').trim();
+    if (activeCfgId && activeCfgId.toLowerCase() === targetId.toLowerCase()) {
+      if (dict['CAMPAIGNNAME'] || dict['NAME']) config.name = String(dict['CAMPAIGNNAME'] || dict['NAME']).trim();
+      if (!config.department && (dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT'])) {
+        config.department = String(dict['DEPARTMENT'] || dict['DEPARTMENTOWNER'] || dict['CLIENTOWNER'] || dict['CLIENT']).trim();
+      }
+      if (dict['TARGETCOUNTRIES'] || dict['TARGETGEOGRAPHY'] || dict['COUNTRIESREGIONS'] || dict['COUNTRY']) config.country = String(dict['TARGETCOUNTRIES'] || dict['TARGETGEOGRAPHY'] || dict['COUNTRIESREGIONS'] || dict['COUNTRY']).trim();
+      if (dict['TARGETINDUSTRIES'] || dict['INDUSTRIES'] || dict['INDUSTRY']) config.industry = String(dict['TARGETINDUSTRIES'] || dict['INDUSTRIES'] || dict['INDUSTRY']).trim();
+      if (dict['COMPANYSIZERANGE'] || dict['COMPANYSIZE'] || dict['SIZE']) config.size = String(dict['COMPANYSIZERANGE'] || dict['COMPANYSIZE'] || dict['SIZE']).trim();
+      if (dict['MAXCOMPANIES'] || dict['MAXCOMPANIESLIMIT'] || dict['COMPANYLIMIT']) config.companyLimit = Number(dict['MAXCOMPANIES'] || dict['MAXCOMPANIESLIMIT'] || dict['COMPANYLIMIT']) || 5;
+      if (dict['RESEARCHDEPTH']) config.researchDepth = String(dict['RESEARCHDEPTH']).trim();
+      if (dict['EVIDENCEPERIODMONTHS']) config.evidencePeriodMonths = Number(dict['EVIDENCEPERIODMONTHS']) || 12;
+      if (dict['CAMPAIGNFOCUS']) config.campaignFocus = String(dict['CAMPAIGNFOCUS']).trim();
+      if (dict['SEARCHKEYWORDS']) config.searchKeywords = String(dict['SEARCHKEYWORDS']).trim();
+      if (dict['MINCOMPANYSCORE'] || dict['MINCOMPANYFITSCORE']) config.minCompanyScore = Number(dict['MINCOMPANYSCORE'] || dict['MINCOMPANYFITSCORE']) || 80;
+      if (dict['MINPERSONASCORE'] || dict['MINPERSONAFITSCORE']) config.minPersonaScore = Number(dict['MINPERSONASCORE'] || dict['MINPERSONAFITSCORE']) || 85;
+      if (dict['CUSTOMBUSINESSNEEDS']) config.customBusinessNeeds = String(dict['CUSTOMBUSINESSNEEDS']).trim();
+      if (dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']) config.aiProvider = String(dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']).trim().toUpperCase();
+      if (dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']) config.aiModel = String(dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']).trim();
+    }
+  }
+
+  // Strictly verify ownership (fail-closed: never fall back to Growth Target)
+  if (typeof resolveCampaignClientName_ === 'function') {
+    config.department = resolveCampaignClientName_(config.id, config.department, spreadsheet, {
+      throwOnUnresolved: true,
+      throwOnMismatch: true
+    });
+  } else if (!config.department) {
+    throw new Error('Campaign "' + config.id + '" has no assigned Client / Owner ("Department") in Campaigns.');
+  }
+
+  // Only read Growth Target default model/provider overrides from Agent Settings for Growth Target
+  if (agentSheet && agentSheet.getLastRow() > 1 && isDiscoveryLocalAgencyClient_(config.department)) {
+    const agentData = agentSheet.getDataRange().getValues();
+    for (let i = 1; i < agentData.length; i++) {
+      const k = String(agentData[i][1] || agentData[i][0] || '').trim().toUpperCase();
+      const rawVal = agentData[i].length >= 3 ? agentData[i][2] : agentData[i][1];
+      const v = String(rawVal || '').trim();
+      if (!v) continue;
+
+      if (k === 'PRIMARY_AI_PROVIDER' && !config.aiProvider) {
+        config.aiProvider = v.toUpperCase();
+      }
+      if (config.aiProvider === 'OPENAI' && k === 'OPENAI_MODEL' && !config.aiModel) {
+        config.aiModel = v;
+      }
+      if (config.aiProvider === 'GEMINI' && k === 'GEMINI_MODEL' && !config.aiModel) {
+        config.aiModel = v;
+      }
+    }
+  }
+
+  if (!config.aiProvider) config.aiProvider = 'GEMINI';
+  if (!config.aiModel) config.aiModel = config.aiProvider === 'OPENAI' ? 'gpt-4o' : 'gemini-3.8-flash';
+
+  return config;
+}
+
+function getActiveCampaignId_(spreadsheet, ui) {
+  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!ss) return '';
+
+  const dashSheet = ss.getSheetByName('Dashboard');
+  if (dashSheet) {
+    const b2 = String(dashSheet.getRange('B2').getValue() || '').trim();
+    if (b2 && b2 !== 'Select Campaign' && b2 !== 'No Active Campaign' && b2 !== 'None') return b2;
+  }
+
+  const configSheet = ss.getSheetByName('Campaign Configuration');
+  if (configSheet && configSheet.getLastRow() > 1) {
+    const cId = String(configSheet.getRange(2, 2).getValue() || '').trim();
+    if (cId && cId !== 'None') return cId;
+  }
+
+  try {
+    const sheet = ss.getActiveSheet ? ss.getActiveSheet() : null;
+    const allowed = ['Campaigns', 'Campaign Configuration', 'Company Database', 'Dashboard', 'Company Intelligence'];
+    if (sheet && allowed.indexOf(sheet.getName()) >= 0) {
+      const range = sheet.getActiveRange ? sheet.getActiveRange() : null;
+      if (range && range.getRow() > 1) {
+        const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+        const values = sheet.getRange(range.getRow(), 1, 1, headers.length).getValues()[0];
+        const record = {};
+        headers.forEach(function(h, i) { record[h] = values[i]; });
+        if (record['Campaign ID']) return String(record['Campaign ID']).trim();
+      }
+    }
+  } catch (e) {}
+
+  if (ui && typeof ui.prompt === 'function') {
+    try {
+      const prompt = ui.prompt('Company Discovery', 'Enter the Campaign ID to discover companies for (e.g. CMP-005):', ui.ButtonSet.OK_CANCEL);
+      if (prompt.getSelectedButton() === ui.Button.OK) {
+        const resp = String(prompt.getResponseText() || '').trim();
+        if (resp) return resp;
+      }
+    } catch (e) {}
+  }
+
+  return '';
+}
+
+function updateCampaignDiscoveryCounts_(spreadsheet, campaignId) {
+  const campSheet = spreadsheet.getSheetByName('Campaigns');
+  if (!campSheet || campSheet.getLastRow() <= 1) return;
+
+  const campRows = campSheet.getRange(2, 1, campSheet.getLastRow() - 1, campSheet.getLastColumn()).getValues();
+  const campHeaders = campSheet.getRange(1, 1, 1, campSheet.getLastColumn()).getDisplayValues()[0];
+  const idCol = campHeaders.indexOf('Campaign ID');
+  let updatedCol = campHeaders.indexOf('Last Modified');
+  if (updatedCol < 0) updatedCol = campHeaders.indexOf('Last updated');
+
+  for (let i = 0; i < campRows.length; i++) {
+    if (String(campRows[i][idCol]).trim() === String(campaignId).trim()) {
+      if (updatedCol >= 0) campSheet.getRange(i + 2, updatedCol + 1).setValue(new Date().toLocaleString());
+      break;
+    }
+  }
+}
+
+function extractDiscoveryDomainFromUrl_(url) {
+  if (!url) return '';
+  let clean = String(url).trim().toLowerCase();
+  clean = clean.replace(/^https?:\/\//i, '').replace(/^www\./i, '');
+  return clean.split('/')[0].split('?')[0].split('#')[0];
+}
+
+function getDiscoverySheetRecords_(sheet) {
+  if (!sheet || sheet.getLastRow() <= 1) return [];
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0].map(function(h) { return String(h).trim(); });
+  const records = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const obj = {};
+    headers.forEach(function(h, idx) { obj[h] = row[idx]; });
+    records.push(obj);
+  }
+  return records;
+}
+
+function buildDiscoveryRowFromHeaders_(sheetHeaders, dataObject) {
+  return sheetHeaders.map(function(header) {
+    const cleanHeader = String(header).trim();
+    return dataObject.hasOwnProperty(cleanHeader) ? dataObject[cleanHeader] : '';
+  });
+}
