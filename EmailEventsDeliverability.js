@@ -11,9 +11,10 @@
  * 2. Creates and formats the "Email Deliverability" dashboard tab with Client
  *    and Campaign filter dropdowns, KPI tiles, rate formulas, comparison/error/
  *    daily-volume tables, and 3 native Google Sheets charts.
- * 3. Non-contending Sync Lease + Short Sheet-Write Lock: Claims a lightweight
- *    sync lease under a sub-second ScriptLock, runs all Gmail, Client Relay,
- *    and Microsoft 365 Graph polling OUTSIDE ScriptLock, and reacquires
+ * 3. Non-contending Sync Lease + Short Sheet-Write Lock + Bounded HTTP Timeouts:
+ *    Claims a lightweight sync lease under a sub-second ScriptLock, runs all
+ *    Gmail, Client Relay, and Microsoft 365 Graph polling OUTSIDE ScriptLock
+ *    within bounded timeoutSeconds and a 250s poll runtime budget, and reacquires
  *    ScriptLock only for shared sheet writes + flush before releasing.
  * 4. Automatically promotes sent Gmail/M365 drafts to "Sent" safely, filters
  *    DSN bounce messages strictly by sender/subject, auto-suppresses Hard
@@ -31,6 +32,11 @@ const DELIVERABILITY_DELIVERY_GRACE_HOURS = 4;
 const DELIVERABILITY_LOOKBACK_DAYS = 7;
 const DELIVERABILITY_SYNC_LEASE_PROP = 'DELIVERABILITY_SYNC_LEASE';
 const DELIVERABILITY_SYNC_LEASE_TTL_MS = 6 * 60 * 1000; // 6 minutes (matches Apps Script max execution)
+const DELIVERABILITY_MAX_POLL_RUNTIME_MS = 250000; // ~4.1 min poll budget leaving safe time for Phase 3 commit
+const DELIVERABILITY_RELAY_TIMEOUT_SECONDS = 30;
+const DELIVERABILITY_M365_DRAFT_TIMEOUT_SECONDS = 20;
+const DELIVERABILITY_M365_TRACE_TIMEOUT_SECONDS = 25;
+const DELIVERABILITY_M365_MSG_TIMEOUT_SECONDS = 30;
 
 const EMAIL_EVENTS_HEADERS = [
   'event_id',
@@ -58,6 +64,51 @@ function isDeliverabilityLocalClient_(clientName) {
   }
   const norm = clean.toUpperCase().replace(/[^A-Z0-9]/g, '');
   return (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT');
+}
+
+/**
+ * Normalizes a Message-ID for reliable matching whether wrapped in <...> or not.
+ */
+function normalizeDeliverabilityMsgIdKey_(rawId) {
+  return String(rawId || '').trim().replace(/^<+|>+$/g, '').trim().toLowerCase();
+}
+
+/**
+ * Stores a value in lookupMap under both exact lowercase and stripped-bracket Message-ID keys.
+ */
+function indexDeliverabilityMsgId_(lookupMap, rawId, val) {
+  if (!lookupMap || !rawId) return;
+  const exactLow = String(rawId).trim().toLowerCase();
+  const normLow = normalizeDeliverabilityMsgIdKey_(rawId);
+  if (exactLow) lookupMap[exactLow] = val;
+  if (normLow) lookupMap[normLow] = val;
+}
+
+/**
+ * Checks whether a Message-ID matches lookupMap (exact or stripped brackets).
+ */
+function lookupDeliverabilityByMsgId_(lookupMap, rawId) {
+  if (!lookupMap || !rawId) return null;
+  const exactLow = String(rawId).trim().toLowerCase();
+  if (exactLow && lookupMap[exactLow]) return lookupMap[exactLow];
+  const normLow = normalizeDeliverabilityMsgIdKey_(rawId);
+  if (normLow && lookupMap[normLow]) return lookupMap[normLow];
+  return null;
+}
+
+/**
+ * Computes a bounded UrlFetchApp timeoutSeconds clamped to the remaining poll budget.
+ */
+function computeDeliverabilityTimeoutSec_(preferredSec, pollDeadlineMs) {
+  const pref = Math.max(8, Math.floor(Number(preferredSec) || 25));
+  if (!pollDeadlineMs || !isFinite(Number(pollDeadlineMs))) {
+    return pref;
+  }
+  const remainingSec = Math.floor((Number(pollDeadlineMs) - Date.now()) / 1000);
+  if (remainingSec < 8) {
+    throw new Error('Deliverability sync poll time budget reached; remaining requests deferred.');
+  }
+  return Math.max(8, Math.min(pref, remainingSec));
 }
 
 /**
@@ -1304,7 +1355,8 @@ function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
 /**
  * MASTER INGESTION RUNNER
  * Phase 1: Claims short lease under brief ScriptLock (immediately released).
- * Phase 2: Performs all Gmail, Client Relay, and Microsoft 365 polling OUTSIDE ScriptLock.
+ * Phase 2: Performs all Gmail, Client Relay, and Microsoft 365 polling OUTSIDE ScriptLock
+ *          using bounded timeoutSeconds and a 250s runtime budget.
  * Phase 3: Re-acquires ScriptLock ONLY for deduplicated shared sheet writes, flushes, and releases.
  */
 function runEmailDeliverabilitySync_(silentMode, options) {
@@ -1403,7 +1455,6 @@ function runEmailDeliverabilitySync_(silentMode, options) {
 
         if (eId) existingEventIds[eId] = true;
 
-        const msgIdLow = msgId.toLowerCase();
         const recipKey = (clientId + '::' + recip).toLowerCase();
         const campRecipKey = (clientId + '::' + campId + '::' + recip).toLowerCase();
 
@@ -1417,7 +1468,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             recipient: recip
           });
         } else if (eType === 'Bounced') {
-          if (msgIdLow) bouncedByMsgId[msgIdLow] = true;
+          if (msgId) indexDeliverabilityMsgId_(bouncedByMsgId, msgId, true);
           if (recip) bouncedByCampRecip[campRecipKey] = true;
 
           if (bounceType === 'hard' && recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
@@ -1437,10 +1488,10 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             }
           }
         } else if (eType === 'Delivered') {
-          if (msgIdLow) deliveredByMsgId[msgIdLow] = true;
+          if (msgId) indexDeliverabilityMsgId_(deliveredByMsgId, msgId, true);
           if (recip) deliveredByRecipient[recipKey] = true;
           if (eId && reason.indexOf('No DSN bounce received') >= 0) {
-            const msgKey = (clientId + '::' + (msgId || recip)).toLowerCase();
+            const msgKey = (clientId + '::' + (normalizeDeliverabilityMsgIdKey_(msgId) || recip)).toLowerCase();
             assumedDeliveredIdByMsgKey[msgKey] = eId;
           }
         }
@@ -1461,6 +1512,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
     const clientNotes = [];
     const msTokenCache = {};
     let detectedAuthUrl = '';
+    const pollDeadlineMs = Date.now() + DELIVERABILITY_MAX_POLL_RUNTIME_MS;
 
     function stageNewEvent(evt) {
       const eType = normalizeDeliverabilityEventType_(evt.event_type);
@@ -1478,12 +1530,13 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         : '';
       const reason = String(evt.reason || '').trim().slice(0, 500);
 
-      const msgIdLow = msgId.toLowerCase();
+      const normMsgIdLow = normalizeDeliverabilityMsgIdKey_(msgId);
       const recipKey = (clientId + '::' + recip).toLowerCase();
       const campRecipKey = (clientId + '::' + campId + '::' + recip).toLowerCase();
 
       if (eType === 'Delivered') {
-        if ((msgIdLow && deliveredByMsgId[msgIdLow]) || (!msgIdLow && recip && deliveredByRecipient[recipKey])) {
+        if ((msgId && lookupDeliverabilityByMsgId_(deliveredByMsgId, msgId)) ||
+            (!msgId && recip && deliveredByRecipient[recipKey])) {
           return false;
         }
       }
@@ -1500,7 +1553,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         campId: campId,
         prov: prov,
         msgId: msgId,
-        msgIdLow: msgIdLow,
+        normMsgIdLow: normMsgIdLow,
         eType: eType,
         eDate: eDate,
         recip: recip,
@@ -1534,15 +1587,15 @@ function runEmailDeliverabilitySync_(silentMode, options) {
           recipient: recip
         });
       } else if (eType === 'Delivered') {
-        if (msgIdLow) deliveredByMsgId[msgIdLow] = true;
+        if (msgId) indexDeliverabilityMsgId_(deliveredByMsgId, msgId, true);
         if (recip) deliveredByRecipient[recipKey] = true;
       } else if (eType === 'Bounced') {
-        if (msgIdLow) bouncedByMsgId[msgIdLow] = true;
+        if (msgId) indexDeliverabilityMsgId_(bouncedByMsgId, msgId, true);
         if (recip) bouncedByCampRecip[campRecipKey] = true;
         if (bounceType === 'Hard' && recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
           hardBounceMap[recip] = { smtpCode: smtpCode || '550', reason: reason };
         }
-        const msgKey = (clientId + '::' + (msgId || recip)).toLowerCase();
+        const msgKey = (clientId + '::' + (normMsgIdLow || recip)).toLowerCase();
         if (assumedDeliveredIdByMsgKey[msgKey]) {
           assumedEventIdsToDelete[assumedDeliveredIdByMsgKey[msgKey]] = true;
         }
@@ -1555,7 +1608,16 @@ function runEmailDeliverabilitySync_(silentMode, options) {
     }
 
     // Poll each isolated client mailbox target outside ScriptLock
-    mailboxTargets.forEach(function(target) {
+    for (let tIdx = 0; tIdx < mailboxTargets.length; tIdx++) {
+      if (Date.now() > pollDeadlineMs - 10000) {
+        const remainingTargets = mailboxTargets.length - tIdx;
+        clientNotes.push(
+          'Paused near sync time cap; ' + remainingTargets + ' remaining mailbox target(s) deferred to next sync.'
+        );
+        break;
+      }
+
+      const target = mailboxTargets[tIdx];
       try {
         if (target.provider === 'Microsoft 365') {
           syncMicrosoft365MailboxEvents_(
@@ -1565,7 +1627,8 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             msTokenCache,
             stageNewEvent,
             ss,
-            scopeOpts
+            scopeOpts,
+            pollDeadlineMs
           );
         } else {
           syncGmailMailboxEvents_(
@@ -1574,7 +1637,8 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             queueInfo,
             stageNewEvent,
             ss,
-            scopeOpts
+            scopeOpts,
+            pollDeadlineMs
           );
         }
       } catch (clientErr) {
@@ -1584,7 +1648,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
           detectedAuthUrl = clientErr.authUrl;
         }
       }
-    });
+    }
 
     // Apply 4-hour no-bounce delivery confirmation for scoped Sent messages without Delivered/Bounced
     const graceCutoffMs = Date.now() - (DELIVERABILITY_DELIVERY_GRACE_HOURS * 60 * 60 * 1000);
@@ -1594,13 +1658,14 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       if (filterByClient && String(s.client_id || '').toLowerCase() !== rawClientFilter.toLowerCase()) continue;
       if (filterByCamp && String(s.campaign_id || '').toLowerCase() !== rawCampFilter.toLowerCase()) continue;
 
-      const msgIdLow = String(s.provider_message_id || '').toLowerCase();
+      const msgId = String(s.provider_message_id || '').trim();
       const recipKey = (s.client_id + '::' + s.recipient).toLowerCase();
       const campRecipKey = (s.client_id + '::' + s.campaign_id + '::' + s.recipient).toLowerCase();
 
       if (bouncedByCampRecip[campRecipKey]) continue;
-      if (msgIdLow) {
-        if (bouncedByMsgId[msgIdLow] || deliveredByMsgId[msgIdLow]) continue;
+      if (msgId) {
+        if (lookupDeliverabilityByMsgId_(bouncedByMsgId, msgId) ||
+            lookupDeliverabilityByMsgId_(deliveredByMsgId, msgId)) continue;
       } else {
         if (deliveredByRecipient[recipKey]) continue;
       }
@@ -1661,18 +1726,17 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             freshEventIds[eId] = true;
             freshRowByEventId[eId] = i + 2;
           }
-          const msgIdLow = msgId.toLowerCase();
           const recipKey = (clientId + '::' + recip).toLowerCase();
           const campRecipKey = (clientId + '::' + campId + '::' + recip).toLowerCase();
 
           if (eType === 'Bounced') {
-            if (msgIdLow) freshBouncedByMsgId[msgIdLow] = true;
+            if (msgId) indexDeliverabilityMsgId_(freshBouncedByMsgId, msgId, true);
             if (recip) freshBouncedByCampRecip[campRecipKey] = true;
           } else if (eType === 'Delivered') {
-            if (msgIdLow) freshDeliveredByMsgId[msgIdLow] = true;
+            if (msgId) indexDeliverabilityMsgId_(freshDeliveredByMsgId, msgId, true);
             if (recip) freshDeliveredByRecipient[recipKey] = true;
             if (eId && reason.indexOf('No DSN bounce received') >= 0) {
-              freshAssumedIdByMsgKey[(clientId + '::' + (msgId || recip)).toLowerCase()] = eId;
+              freshAssumedIdByMsgKey[(clientId + '::' + (normalizeDeliverabilityMsgIdKey_(msgId) || recip)).toLowerCase()] = eId;
             }
           }
         }
@@ -1683,15 +1747,16 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         if (freshEventIds[ev.eId]) return;
         if (ev.eType === 'Delivered') {
           if (freshBouncedByCampRecip[ev.campRecipKey]) return;
-          if (ev.msgIdLow) {
-            if (freshBouncedByMsgId[ev.msgIdLow] || freshDeliveredByMsgId[ev.msgIdLow]) return;
+          if (ev.msgId) {
+            if (lookupDeliverabilityByMsgId_(freshBouncedByMsgId, ev.msgId) ||
+                lookupDeliverabilityByMsgId_(freshDeliveredByMsgId, ev.msgId)) return;
           } else if (ev.recip && freshDeliveredByRecipient[ev.recipKey]) {
             return;
           }
-          if (ev.msgIdLow) freshDeliveredByMsgId[ev.msgIdLow] = true;
+          if (ev.msgId) indexDeliverabilityMsgId_(freshDeliveredByMsgId, ev.msgId, true);
           if (ev.recip) freshDeliveredByRecipient[ev.recipKey] = true;
         } else if (ev.eType === 'Bounced') {
-          const mKey = (ev.clientId + '::' + (ev.msgId || ev.recip)).toLowerCase();
+          const mKey = (ev.clientId + '::' + (ev.normMsgIdLow || ev.recip)).toLowerCase();
           if (freshAssumedIdByMsgKey[mKey]) {
             assumedEventIdsToDelete[freshAssumedIdByMsgKey[mKey]] = true;
           }
@@ -1792,6 +1857,26 @@ function runEmailDeliverabilitySync_(silentMode, options) {
 }
 
 /**
+ * Helper: Finds a queue match for recipient restricted to allowedCampaignIds map.
+ */
+function findQueueItemForRecipientAndCampaigns_(queueInfo, recipient, allowedCampaignIds) {
+  if (!queueInfo || !recipient) return null;
+  const recipLow = String(recipient).trim().toLowerCase();
+  const list = (queueInfo.byRecipientList && queueInfo.byRecipientList[recipLow]) || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const it = list[i];
+    if (!allowedCampaignIds || allowedCampaignIds[it.campaignId]) {
+      return it;
+    }
+  }
+  const single = queueInfo.byRecipient ? queueInfo.byRecipient[recipLow] : null;
+  if (single && (!allowedCampaignIds || allowedCampaignIds[single.campaignId])) {
+    return single;
+  }
+  return null;
+}
+
+/**
  * Reads Prospect Review Queue rows for draft promotion & campaign attribution.
  */
 function readQueueTrackingContext_(ss) {
@@ -1801,6 +1886,7 @@ function readQueueTrackingContext_(ss) {
     draftRows: [],
     byMsgId: {},
     byRecipient: {},
+    byRecipientList: {},
     pendingPromotions: [],
     promotedCount: 0
   };
@@ -1857,9 +1943,11 @@ function readQueueTrackingContext_(ss) {
       ctx.draftRows.push(item);
     }
     if (msgId) {
-      ctx.byMsgId[msgId.toLowerCase()] = item;
+      indexDeliverabilityMsgId_(ctx.byMsgId, msgId, item);
     }
     ctx.byRecipient[email] = item;
+    if (!ctx.byRecipientList[email]) ctx.byRecipientList[email] = [];
+    ctx.byRecipientList[email].push(item);
   }
 
   return ctx;
@@ -1903,7 +1991,20 @@ function collectActiveMailboxTargets_(ss, sentEvents, queueInfo, scopeOpts) {
     if (!matchesScope(resolvedClient, campaignId)) return;
 
     const normProv = normalizeDeliverabilityProvider_(providerRaw);
-    const cleanBox = String(mailbox || '').trim().toLowerCase();
+    let cleanBox = String(mailbox || '').trim().toLowerCase();
+
+    // For Microsoft 365 targets without senderEmail in Campaign Config JSON, fall back safely to client-scoped MS_SENDER_EMAIL
+    if (!cleanBox && normProv === 'Microsoft 365' && typeof resolveClientScopedSecret_ === 'function') {
+      const boxRes = resolveClientScopedSecret_(
+        ['MS_SENDER_EMAIL'],
+        { campaignId: campaignId || '', clientName: resolvedClient },
+        { throwOnMissing: false, spreadsheet: ss }
+      );
+      if (boxRes && boxRes.key && boxRes.key.indexOf('@') > 0) {
+        cleanBox = String(boxRes.key).trim().toLowerCase();
+      }
+    }
+
     const key = (resolvedClient + '||' + normProv + '||' + cleanBox).toLowerCase();
 
     if (!targetsMap[key]) {
@@ -1999,7 +2100,7 @@ function buildGmailPermissionError_(rawErrMsg) {
  * Polls Gmail events (Local Agency GmailApp OR External Client GmailRelay.gs v2.2+).
  * Runs completely OUTSIDE ScriptLock; stages draft promotions into queueInfo.pendingPromotions.
  */
-function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, ss, scopeOpts) {
+function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, ss, scopeOpts, pollDeadlineMs) {
   const clientName = String((target && target.clientName) || '').trim();
   if (!clientName) {
     throw new Error('Cannot poll Gmail events: Client / Owner is unresolved.');
@@ -2024,7 +2125,7 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
       }
     }
     if (s.provider_message_id) {
-      sentByMsgId[s.provider_message_id.toLowerCase()] = s;
+      indexDeliverabilityMsgId_(sentByMsgId, s.provider_message_id, s);
     }
   });
 
@@ -2095,7 +2196,7 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
               event_date: sentAt,
               provider_message_id: sentMsgId
             };
-            sentByMsgId[sentMsgId.toLowerCase()] = sentObj;
+            indexDeliverabilityMsgId_(sentByMsgId, sentMsgId, sentObj);
             sentByRecipient[draftItem.email] = sentObj;
           }
         });
@@ -2125,9 +2226,10 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
           const recip = parsedBounce.recipient;
           if (!recip) return;
 
-          const matchSent = (parsedBounce.originalMessageId && sentByMsgId[parsedBounce.originalMessageId.toLowerCase()]) ||
+          const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
+          const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, parsedBounce.originalMessageId) ||
             sentByRecipient[recip] ||
-            (queueInfo.byRecipient[recip] && target.campaignIds[queueInfo.byRecipient[recip].campaignId] ? { campaign_id: queueInfo.byRecipient[recip].campaignId } : null);
+            (qMatch ? { campaign_id: qMatch.campaignId } : null);
           if (!matchSent) return;
 
           stageNewEvent({
@@ -2166,7 +2268,8 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
 
               const sender = extractEmailAddress_(msg.getFrom());
               if (!sender || sender === myEmail || !trackedRecipients[sender]) return;
-              const matchSent = sentByRecipient[sender] || { campaign_id: (queueInfo.byRecipient[sender] ? queueInfo.byRecipient[sender].campaignId : '') };
+              const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, sender, target.campaignIds);
+              const matchSent = sentByRecipient[sender] || (qMatch ? { campaign_id: qMatch.campaignId } : null);
               if (!matchSent || !matchSent.campaign_id) return;
 
               const msgSubj = String(msg.getSubject() || '');
@@ -2224,12 +2327,22 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
     clientName: clientName
   };
 
-  const res = UrlFetchApp.fetch(urlRes.key, {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(pollPayload),
-    muteHttpExceptions: true
-  });
+  const relayTimeoutSec = computeDeliverabilityTimeoutSec_(DELIVERABILITY_RELAY_TIMEOUT_SECONDS, pollDeadlineMs);
+  let res;
+  try {
+    res = UrlFetchApp.fetch(urlRes.key, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(pollPayload),
+      muteHttpExceptions: true,
+      timeoutSeconds: relayTimeoutSec
+    });
+  } catch (relayFetchErr) {
+    throw new Error(
+      'Relay pollEvents transport/timeout (' + relayTimeoutSec + 's limit): ' +
+      String(relayFetchErr && relayFetchErr.message ? relayFetchErr.message : relayFetchErr)
+    );
+  }
 
   const code = res.getResponseCode();
   const bodyText = res.getContentText() || '';
@@ -2250,7 +2363,7 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
     const campId = (pd.campaignId || (matchDraft ? matchDraft.campaignId : ''));
     const recip = String(pd.recipient || (matchDraft ? matchDraft.email : '')).toLowerCase();
     const sentAt = pd.eventDate ? new Date(pd.eventDate) : new Date();
-    const sentMsgId = String(pd.messageId || pd.draftId || '');
+    const sentMsgId = String(pd.rfcMessageId || pd.messageId || pd.draftId || '');
 
     if (matchDraft) {
       promoteQueueDraftToSent_(queueInfo, matchDraft, sentMsgId, sentAt);
@@ -2268,14 +2381,16 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
         reason: 'Promoted from Client Gmail Draft to Sent'
       });
       trackedRecipients[recip] = true;
-      sentByRecipient[recip] = { campaign_id: campId, recipient: recip, provider_message_id: sentMsgId, event_date: sentAt };
+      const sentObj = { campaign_id: campId, recipient: recip, provider_message_id: sentMsgId, event_date: sentAt };
+      indexDeliverabilityMsgId_(sentByMsgId, sentMsgId, sentObj);
+      sentByRecipient[recip] = sentObj;
     }
   });
 
   (parsed.bounces || []).forEach(function(b) {
     const recip = String(b.recipient || '').toLowerCase();
-    const matchSent = (b.originalMessageId && sentByMsgId[String(b.originalMessageId).toLowerCase()]) || sentByRecipient[recip];
-    const qMatch = (recip && queueInfo.byRecipient[recip] && target.campaignIds[queueInfo.byRecipient[recip].campaignId]) ? queueInfo.byRecipient[recip] : null;
+    const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
+    const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, b.originalMessageId) || sentByRecipient[recip];
     if (!matchSent && !qMatch) return;
     const campId = matchSent ? matchSent.campaign_id : qMatch.campaignId;
 
@@ -2296,8 +2411,8 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
 
   (parsed.replies || []).forEach(function(r) {
     const recip = String(r.recipient || '').toLowerCase();
-    const matchSent = sentByRecipient[recip];
-    const qMatch = (recip && queueInfo.byRecipient[recip] && target.campaignIds[queueInfo.byRecipient[recip].campaignId]) ? queueInfo.byRecipient[recip] : null;
+    const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
+    const matchSent = (r.inReplyTo && lookupDeliverabilityByMsgId_(sentByMsgId, r.inReplyTo)) || sentByRecipient[recip];
     const campId = matchSent ? matchSent.campaign_id : (qMatch ? qMatch.campaignId : '');
     if (!campId || !recip) return;
 
@@ -2327,16 +2442,28 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
 
 /**
  * Polls Microsoft 365 / Exchange Online events via Microsoft Graph API v1.0.
- * Runs completely OUTSIDE ScriptLock; stages draft promotions into queueInfo.pendingPromotions.
+ * Runs completely OUTSIDE ScriptLock with bounded timeoutSeconds; stages draft
+ * promotions into queueInfo.pendingPromotions.
  */
-function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCache, stageNewEvent, ss, scopeOpts) {
+function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCache, stageNewEvent, ss, scopeOpts, pollDeadlineMs) {
   const clientName = String((target && target.clientName) || '').trim();
   if (!clientName) {
     throw new Error('Cannot poll Microsoft 365 events: Client / Owner is unresolved.');
   }
 
-  const mailbox = target.mailbox;
+  let mailbox = String(target.mailbox || '').trim().toLowerCase();
   const filterByCamp = Boolean(scopeOpts && scopeOpts.filterByCamp);
+  if ((!mailbox || mailbox.indexOf('@') < 1) && typeof resolveClientScopedSecret_ === 'function') {
+    const boxFallback = resolveClientScopedSecret_(
+      ['MS_SENDER_EMAIL'],
+      { clientName: clientName },
+      { throwOnMissing: false, spreadsheet: ss }
+    );
+    if (boxFallback && boxFallback.key && boxFallback.key.indexOf('@') > 0) {
+      mailbox = String(boxFallback.key).trim().toLowerCase();
+    }
+  }
+
   if (!mailbox || mailbox.indexOf('@') < 1) {
     throw new Error('No Sender Email / Mailbox configured for Microsoft 365 campaign.');
   }
@@ -2349,7 +2476,8 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
     throw new Error('Missing MS_TENANT_ID / MS_CLIENT_ID / MS_CLIENT_SECRET for "' + clientName + '".');
   }
 
-  const accessToken = getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache);
+  const oauthDeadlineMs = pollDeadlineMs ? Math.min(pollDeadlineMs, Date.now() + 30000) : (Date.now() + 30000);
+  const accessToken = getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache, oauthDeadlineMs);
 
   const clientSent = sentEvents.filter(function(s) {
     return s.client_id.toLowerCase() === clientName.toLowerCase() &&
@@ -2368,7 +2496,7 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
       }
     }
     if (s.provider_message_id) {
-      sentByMsgId[s.provider_message_id.toLowerCase()] = s;
+      indexDeliverabilityMsgId_(sentByMsgId, s.provider_message_id, s);
     }
   });
 
@@ -2377,15 +2505,21 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
     return target.campaignIds[d.campaignId] && normalizeDeliverabilityProvider_(d.dispatchMode || '') === 'Microsoft 365';
   });
 
-  clientDrafts.forEach(function(draftItem) {
+  for (let dIdx = 0; dIdx < clientDrafts.length; dIdx++) {
+    const draftItem = clientDrafts[dIdx];
     try {
+      const draftTimeoutSec = computeDeliverabilityTimeoutSec_(DELIVERABILITY_M365_DRAFT_TIMEOUT_SECONDS, pollDeadlineMs);
       const msgUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(mailbox) +
         '/messages/' + encodeURIComponent(draftItem.msgId) +
         '?$select=id,isDraft,sentDateTime,internetMessageId,conversationId';
       const dRes = UrlFetchApp.fetch(msgUrl, {
         method: 'get',
-        headers: { Authorization: 'Bearer ' + accessToken },
-        muteHttpExceptions: true
+        headers: {
+          Authorization: 'Bearer ' + accessToken,
+          Prefer: 'IdType="ImmutableId"'
+        },
+        muteHttpExceptions: true,
+        timeoutSeconds: draftTimeoutSec
       });
       if (dRes.getResponseCode() === 200) {
         const dJson = JSON.parse(dRes.getContentText() || '{}');
@@ -2405,14 +2539,23 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
             reason: 'Promoted from Microsoft 365 Draft to Sent'
           });
           trackedRecipients[draftItem.email] = true;
-          sentByMsgId[finalMsgId.toLowerCase()] = { campaign_id: draftItem.campaignId, recipient: draftItem.email, event_date: sentAt, provider_message_id: finalMsgId };
-          sentByRecipient[draftItem.email] = sentByMsgId[finalMsgId.toLowerCase()];
+          const sentObj = {
+            campaign_id: draftItem.campaignId,
+            recipient: draftItem.email,
+            event_date: sentAt,
+            provider_message_id: finalMsgId
+          };
+          indexDeliverabilityMsgId_(sentByMsgId, finalMsgId, sentObj);
+          sentByRecipient[draftItem.email] = sentObj;
         }
       }
     } catch (e) {
       Logger.log('M365 draft check notice (' + draftItem.msgId + '): ' + e.message);
+      if (String(e && e.message || '').indexOf('poll time budget reached') >= 0) {
+        throw e;
+      }
     }
-  });
+  }
 
   // 2. Optional Native Exchange Message Trace (Graph v1.0) if client granted ExchangeMessageTrace.Read.All
   const nowDate = new Date();
@@ -2421,6 +2564,7 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
   const traceEndIso = nowDate.toISOString().replace(/\.\d{3}Z$/, 'Z');
 
   try {
+    const traceTimeoutSec = computeDeliverabilityTimeoutSec_(DELIVERABILITY_M365_TRACE_TIMEOUT_SECONDS, pollDeadlineMs);
     const traceFilter = "receivedDateTime ge " + traceStartIso + " and receivedDateTime le " + traceEndIso +
       " and senderAddress eq '" + mailbox.replace(/'/g, "''") + "'";
     const traceUrl = 'https://graph.microsoft.com/v1.0/admin/exchange/tracing/messageTraces?$filter=' +
@@ -2428,7 +2572,8 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
     const traceRes = UrlFetchApp.fetch(traceUrl, {
       method: 'get',
       headers: { Authorization: 'Bearer ' + accessToken },
-      muteHttpExceptions: true
+      muteHttpExceptions: true,
+      timeoutSeconds: traceTimeoutSec
     });
 
     if (traceRes.getResponseCode() === 200) {
@@ -2438,7 +2583,7 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
         const recip = String(tr.recipientAddress || '').trim().toLowerCase();
         const internetId = String(tr.messageId || '').trim();
         const status = String(tr.status || '').trim().toLowerCase();
-        const matchSent = (internetId && sentByMsgId[internetId.toLowerCase()]) || sentByRecipient[recip];
+        const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, internetId) || sentByRecipient[recip];
         if (!matchSent) return;
 
         const evDate = tr.receivedDateTime ? new Date(tr.receivedDateTime) : new Date();
@@ -2473,21 +2618,34 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
     }
   } catch (traceErr) {
     Logger.log('Exchange Message Trace skipped (' + clientName + '): ' + traceErr.message);
+    if (String(traceErr && traceErr.message || '').indexOf('poll time budget reached') >= 0) {
+      throw traceErr;
+    }
   }
 
   // 3. Poll Mailbox Messages via Mail.ReadWrite for Exchange NDR Bounces & Prospect Replies (+ Unsubscribe Guard)
   let nextUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(mailbox) +
     '/messages?$filter=' + encodeURIComponent('receivedDateTime ge ' + startIso) +
-    '&$top=100&$select=id,subject,from,receivedDateTime,conversationId,internetMessageId,bodyPreview,body';
+    '&$top=100&$select=id,isDraft,subject,from,receivedDateTime,conversationId,internetMessageId,bodyPreview,body';
 
   let pageCount = 0;
   while (nextUrl && pageCount < 3) {
     pageCount++;
-    const msgRes = UrlFetchApp.fetch(nextUrl, {
-      method: 'get',
-      headers: { Authorization: 'Bearer ' + accessToken },
-      muteHttpExceptions: true
-    });
+    const msgTimeoutSec = computeDeliverabilityTimeoutSec_(DELIVERABILITY_M365_MSG_TIMEOUT_SECONDS, pollDeadlineMs);
+    let msgRes;
+    try {
+      msgRes = UrlFetchApp.fetch(nextUrl, {
+        method: 'get',
+        headers: { Authorization: 'Bearer ' + accessToken },
+        muteHttpExceptions: true,
+        timeoutSeconds: msgTimeoutSec
+      });
+    } catch (msgFetchErr) {
+      throw new Error(
+        'Microsoft Graph mailbox read transport/timeout (' + msgTimeoutSec + 's limit): ' +
+        String(msgFetchErr && msgFetchErr.message ? msgFetchErr.message : msgFetchErr)
+      );
+    }
 
     if (msgRes.getResponseCode() !== 200) {
       throw new Error(parseMicrosoftGraphError_(msgRes.getResponseCode(), msgRes.getContentText(), 'read mailbox messages', mailbox));
@@ -2497,6 +2655,7 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
     const messages = Array.isArray(msgJson.value) ? msgJson.value : [];
 
     messages.forEach(function(msg) {
+      if (msg.isDraft === true) return;
       const fromAddr = String((msg.from && msg.from.emailAddress && msg.from.emailAddress.address) || '').trim().toLowerCase();
       if (!fromAddr || fromAddr === mailbox) return;
 
@@ -2521,9 +2680,10 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
         const recip = parsedBounce.recipient;
         if (!recip) return;
 
-        const matchSent = (parsedBounce.originalMessageId && sentByMsgId[parsedBounce.originalMessageId.toLowerCase()]) ||
+        const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
+        const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, parsedBounce.originalMessageId) ||
           sentByRecipient[recip] ||
-          (queueInfo.byRecipient[recip] && target.campaignIds[queueInfo.byRecipient[recip].campaignId] ? { campaign_id: queueInfo.byRecipient[recip].campaignId } : null);
+          (qMatch ? { campaign_id: qMatch.campaignId } : null);
         if (!matchSent) return;
 
         stageNewEvent({
@@ -2540,7 +2700,7 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
           fallbackSeed: msg.id
         });
       } else if (trackedRecipients[fromAddr]) {
-        const qMatch = (queueInfo.byRecipient[fromAddr] && target.campaignIds[queueInfo.byRecipient[fromAddr].campaignId]) ? queueInfo.byRecipient[fromAddr] : null;
+        const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, fromAddr, target.campaignIds);
         const matchSent = sentByRecipient[fromAddr] || (qMatch ? { campaign_id: qMatch.campaignId } : null);
         if (!matchSent || !matchSent.campaign_id) return;
 
@@ -2681,6 +2841,8 @@ function parseSmtpBounceDetails_(subject, plainBody, rawContent) {
     /Original-Recipient:\s*(?:rfc822;)?\s*([^\s<>;"'\r\n]+@[^\s<>;"'\r\n]+)/i,
     /X-Failed-Recipients:\s*([^\s<>;"',\r\n]+@[^\s<>;"',\r\n]+)/i,
     /(?:delivery to the following recipient failed permanently|wasn't delivered to|undeliverable to|could not be delivered to)[:\s]+([^\s<>;"'\r\n]+@[^\s<>;"'\r\n]+)/i,
+    /Your message to\s+<?([^\s<>;"'\r\n]+@[^\s<>;"'\r\n]+)>?\s+(?:couldn't|could not)\s+be delivered/i,
+    /<([^\s<>;"'\r\n]+@[^\s<>;"'\r\n]+)>\s+wasn't found at/i,
     /To:\s*([^\s<>;"'\r\n]+@[^\s<>;"'\r\n]+)/i
   ];
   for (let i = 0; i < recipPatterns.length; i++) {

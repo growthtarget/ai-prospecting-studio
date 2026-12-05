@@ -8,13 +8,18 @@
  * Handles LLM calls to OpenAI Responses API & Chat Completions with
  * fail-closed campaign/client ownership verification, client-isolated budget
  * hard-cap checks with per-call pre-flight reservations, enforced payload
- * max_output_tokens / max_completion_tokens bounds, strict Script Properties
- * key resolution, accurate token extraction, and API usage logging.
+ * max_output_tokens / max_completion_tokens bounds, bounded HTTP timeouts,
+ * strict Script Properties key resolution, accurate token extraction, and
+ * API usage logging.
  * ============================================================================
  */
 
 const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS_ = 16384;
 const OPENAI_HARD_MAX_OUTPUT_TOKENS_ = 32768;
+const OPENAI_DEFAULT_TIMEOUT_SECONDS_ = 45;
+const OPENAI_WEB_SEARCH_TIMEOUT_SECONDS_ = 60;
+const OPENAI_MIN_TIMEOUT_SECONDS_ = 15;
+const OPENAI_MAX_TIMEOUT_SECONDS_ = 90;
 
 /**
  * Resolves a bounded integer output-token cap enforced in BOTH the OpenAI
@@ -29,12 +34,55 @@ function resolveOpenAiMaxOutputTokens_(requestedMax) {
 }
 
 /**
+ * Identifies OpenAI reasoning/no-temperature models (o-series & gpt-5 family
+ * excluding gpt-5-chat*) so Chat Completions omits unsupported temperature.
+ */
+function isOpenAiReasoningOrNoTempModel_(model) {
+  const m = String(model || '').trim();
+  if (!m) return false;
+  return /^(o\d|gpt-5)/i.test(m) && !/^gpt-5-chat/i.test(m);
+}
+
+/**
+ * Computes a bounded integer UrlFetchApp timeoutSeconds (prevents 360s stalls)
+ * and optionally clamps against a caller-provided batch deadlineMs.
+ */
+function resolveOpenAiTimeoutSeconds_(requestObj, hasTools, model) {
+  const req = requestObj || {};
+  const reqTimeout = Number(req.timeoutSeconds);
+  let baseSec = (hasTools || isOpenAiReasoningOrNoTempModel_(model))
+    ? OPENAI_WEB_SEARCH_TIMEOUT_SECONDS_
+    : OPENAI_DEFAULT_TIMEOUT_SECONDS_;
+
+  if (isFinite(reqTimeout) && reqTimeout > 0) {
+    baseSec = Math.max(
+      OPENAI_MIN_TIMEOUT_SECONDS_,
+      Math.min(OPENAI_MAX_TIMEOUT_SECONDS_, Math.floor(reqTimeout))
+    );
+  }
+
+  if (req.deadlineMs !== undefined && req.deadlineMs !== null && isFinite(Number(req.deadlineMs))) {
+    const remainingMs = Number(req.deadlineMs) - Date.now();
+    if (remainingMs <= 8000) {
+      throw new Error(
+        'OpenAI request skipped: remaining batch time budget (' +
+        Math.max(0, Math.ceil(remainingMs / 1000)) + 's) is too low.'
+      );
+    }
+    const remainingSec = Math.max(8, Math.floor(remainingMs / 1000) - 2);
+    baseSec = Math.min(baseSec, remainingSec);
+  }
+
+  return Math.max(8, Math.floor(baseSec));
+}
+
+/**
  * Helper: Verifies campaign/client ownership strictly (fail-closed) before budget or key access.
  */
 function resolveVerifiedOpenAiClientName_(requestObj) {
   const req = requestObj || {};
   const verified = (typeof resolveCampaignClientName_ === 'function')
-    ? resolveCampaignClientName_(req.campaignId || '', req.clientName || '', null, {
+    ? resolveCampaignClientName_(req.campaignId || '', req.clientName || '', req.spreadsheet || null, {
         throwOnUnresolved: true,
         throwOnMismatch: true
       })
@@ -117,11 +165,13 @@ function requestOpenAIResponse_(request) {
 
 /**
  * Executes a single fetch to OpenAI /v1/responses with an enforced max_output_tokens
- * limit matching the pre-flight atomic budget reservation, and logs usage accurately.
+ * limit matching the pre-flight atomic budget reservation, bounded timeoutSeconds,
+ * and accurate usage logging.
  */
 function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTools) {
   const hasTools = Boolean(includeTools && Array.isArray(request.tools) && request.tools.length > 0);
   const maxOutputTokens = resolveOpenAiMaxOutputTokens_(request.maxOutputTokens);
+  const timeoutSeconds = resolveOpenAiTimeoutSeconds_(request, hasTools, request.model);
 
   const payload = {
     model: request.model,
@@ -166,7 +216,8 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
       contentType: 'application/json',
       headers: { Authorization: 'Bearer ' + apiKey },
       payload: serializedPayload,
-      muteHttpExceptions: true
+      muteHttpExceptions: true,
+      timeoutSeconds: timeoutSeconds
     });
     status = response.getResponseCode();
     rawText = response.getContentText();
@@ -181,14 +232,14 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
         inputUnits: 0,
         outputUnits: 0,
         status: 'ERROR',
-        details: netErr.toString(),
+        details: 'Timeout/Network (' + timeoutSeconds + 's limit): ' + netErr.toString(),
         modelName: request.model,
         reservationId: reservationId
       });
     } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
       releaseApiBudgetReservation_(request.campaignId, request.clientName, reservationId);
     }
-    throw new Error('OpenAI Network Error: ' + netErr.toString());
+    throw new Error('OpenAI Network/Timeout Error (' + timeoutSeconds + 's limit): ' + netErr.toString());
   }
 
   if (status < 200 || status >= 300) {
@@ -276,7 +327,7 @@ function executeOpenAIResponsesFetch_(responsesUrl, apiKey, request, includeTool
 /**
  * Guarded Chat Completions helper (/v1/chat/completions) with fail-closed ownership
  * verification, enforced max_completion_tokens bound matching pre-flight budget
- * reservation, and usage logging.
+ * reservation, bounded timeoutSeconds, and usage logging.
  */
 function requestOpenAIChatCompletion_(options) {
   if (!options || !options.prompt) {
@@ -303,7 +354,8 @@ function requestOpenAIChatCompletion_(options) {
     : 'https://api.openai.com/v1/chat/completions';
 
   const maxCompletionTokens = resolveOpenAiMaxOutputTokens_(scopedOptions.maxOutputTokens);
-  const isReasoningModel = /^o\d/i.test(String(model || '').trim());
+  const isReasoningModel = isOpenAiReasoningOrNoTempModel_(model);
+  const timeoutSeconds = resolveOpenAiTimeoutSeconds_(scopedOptions, false, model);
 
   const payload = {
     model: model,
@@ -349,7 +401,8 @@ function requestOpenAIChatCompletion_(options) {
       contentType: 'application/json',
       headers: { Authorization: 'Bearer ' + apiKey },
       payload: serializedPayload,
-      muteHttpExceptions: true
+      muteHttpExceptions: true,
+      timeoutSeconds: timeoutSeconds
     });
     statusCode = res.getResponseCode();
     rawText = res.getContentText();
@@ -364,14 +417,14 @@ function requestOpenAIChatCompletion_(options) {
         inputUnits: 0,
         outputUnits: 0,
         status: 'ERROR',
-        details: netErr.toString(),
+        details: 'Timeout/Network (' + timeoutSeconds + 's limit): ' + netErr.toString(),
         modelName: model,
         reservationId: reservationId
       });
     } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
       releaseApiBudgetReservation_(scopedOptions.campaignId, scopedOptions.clientName, reservationId);
     }
-    throw new Error('OpenAI Network Error: ' + netErr.toString());
+    throw new Error('OpenAI Network/Timeout Error (' + timeoutSeconds + 's limit): ' + netErr.toString());
   }
 
   if (statusCode < 200 || statusCode >= 300) {
@@ -461,7 +514,8 @@ function resolveValidOpenAiApiKey_(context) {
       },
       {
         serviceLabel: 'OpenAI',
-        throwOnMissing: true
+        throwOnMissing: true,
+        spreadsheet: context && context.spreadsheet ? context.spreadsheet : undefined
       }
     );
     return resolved.key || '';

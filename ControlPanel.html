@@ -353,7 +353,7 @@
           <label for="aiProviderSelect">AI Provider</label>
           <select id="aiProviderSelect" onchange="onProviderChanged()">
             <option value="GEMINI" selected>Google Gemini (Search Grounding & Fast)</option>
-            <option value="OPENAI">OpenAI (GPT-4o / 4.1)</option>
+            <option value="OPENAI">OpenAI (GPT-4o / 4.1 / Reasoning)</option>
           </select>
         </div>
         <div class="field">
@@ -952,7 +952,7 @@
 
         if (hintEl) {
           if (prov === 'OPENAI') {
-            hintEl.textContent = 'Showing OpenAI models only. Requires OPENAI_API_KEY (or CLIENT_{NAME}_OPENAI_API_KEY for external clients).';
+            hintEl.textContent = 'Showing OpenAI models only. Requires OPENAI_API_KEY (or CLIENT_{NAME}_OPENAI_API_KEY for external clients). gpt-4o, gpt-4.1 & o4-mini support Web Search; o1-mini runs without Web Search.';
           } else {
             hintEl.textContent = 'Showing Gemini 4 & 3.x models with live Search Grounding. Transient overload cascades automatically across gemini-4-hydrogen / gemini-3.8-flash / gemini-3.6-flash / gemini-3.5-flash-lite.';
           }
@@ -2042,12 +2042,34 @@
           return;
         }
 
+        const selectedVerifierProvider = document.getElementById('emailVerifierSelect').value;
+        const verifierEndpointVal = document.getElementById('emailEndpoint').value.trim();
+        if (selectedVerifierProvider === 'Custom HTTPS' && !/^https:\/\//i.test(verifierEndpointVal)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ Custom HTTPS Email Verifier requires a valid https:// endpoint URL in Section 5.', 'error');
+          document.getElementById('emailEndpoint').focus();
+          return;
+        }
+
         const selectedSenderProvider = document.getElementById('senderProviderSelect').value;
+        const senderEndpointVal = document.getElementById('senderEndpointInput').value.trim();
         const senderEmailVal = document.getElementById('senderEmail').value.trim();
         if (selectedSenderProvider.indexOf('Microsoft 365') >= 0 && (!senderEmailVal || senderEmailVal.indexOf('@') < 1)) {
           ensureSectionExpanded_('secEmail', 'iconEmail');
           showStatus('⚠️ Microsoft 365 requires a valid Sender Email / Mailbox (e.g. sales@clientdomain.com) in Section 5 before saving.', 'error');
           document.getElementById('senderEmail').focus();
+          return;
+        }
+        if ((selectedSenderProvider === 'Smartlead' || selectedSenderProvider === 'Instantly') && !senderEndpointVal) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ ' + selectedSenderProvider + ' requires a Campaign ID in Section 5 before saving.', 'error');
+          document.getElementById('senderEndpointInput').focus();
+          return;
+        }
+        if (selectedSenderProvider === 'Custom Webhook' && !/^https:\/\//i.test(senderEndpointVal)) {
+          ensureSectionExpanded_('secEmail', 'iconEmail');
+          showStatus('⚠️ Custom Webhook requires a valid https:// URL in Section 5 before saving.', 'error');
+          document.getElementById('senderEndpointInput').focus();
           return;
         }
 
@@ -2101,10 +2123,10 @@
           b2bDbProvider: selectedB2bProvider,
           b2bDbEndpoint: b2bEndpointVal,
 
-          emailVerifier: document.getElementById('emailVerifierSelect').value,
-          emailEndpoint: document.getElementById('emailEndpoint').value.trim(),
+          emailVerifier: selectedVerifierProvider,
+          emailEndpoint: verifierEndpointVal,
           emailSenderProvider: selectedSenderProvider,
-          emailSenderEndpoint: document.getElementById('senderEndpointInput').value.trim(),
+          emailSenderEndpoint: senderEndpointVal,
 
           senderName: document.getElementById('senderName').value.trim(),
           senderTitle: document.getElementById('senderTitle').value.trim(),
@@ -2151,7 +2173,11 @@
             setPipelineBusy_(false);
             refreshBudgetSnapshot_();
             if (res && res.success) {
-              showStatus('✅ ' + res.message, 'success');
+              if (res.hasWarnings || (Array.isArray(res.warnings) && res.warnings.length > 0)) {
+                showStatus('⚠️ ' + res.message, 'warn');
+              } else {
+                showStatus('✅ ' + res.message, 'success');
+              }
             } else {
               showStatus('⚠️ ' + (res ? res.message : 'Discovery finished with no companies.'), 'error');
             }
@@ -2292,10 +2318,14 @@
           .withSuccessHandler(function(res) {
             setPipelineBusy_(false);
             refreshDeliverabilitySnapshot_();
-            if (res && res.success && !res.hasWarnings) {
-              showStatus('✅ ' + (res.message || 'Deliverability events synced!'), 'success');
+            if (res && res.success) {
+              if (res.hasWarnings) {
+                showStatus('⚠️ ' + (res.message || 'Deliverability sync completed with warnings.'), 'warn', res.authUrl || '');
+              } else {
+                showStatus('✅ ' + (res.message || 'Deliverability events synced!'), 'success');
+              }
             } else {
-              const msg = (res && res.message) ? res.message : 'Sync completed with warnings.';
+              const msg = (res && res.message) ? res.message : 'Sync completed with errors.';
               showStatus('⚠️ ' + msg, 'error', res ? res.authUrl : '');
             }
           })

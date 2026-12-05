@@ -7,6 +7,9 @@
  * ============================================================================
  */
 
+const PERSONA_BATCH_MAX_RUNTIME_MS_ = 250000; // ~4.1 min batch cutoff before 6-min Apps Script limit
+const PERSONA_BATCH_AI_BUFFER_MS_ = 15000; // Safety buffer for post-AI B2B/Verifier/sheet writes
+
 const PERSONA_MAPPER_HEADERS_ = {
   companies: ['Campaign ID','Campaign Name','Company ID','Company Name','Country','Industry','Company Size','ESG Frameworks','Reporting Obligations','ESG Reporting Maturity','Supply Chain Profile','Scope 3 Exposure','Sustainability Data Needs','Digital Transformation Signals','ESG Governance','Business Triggers','eValuater Solution Fit','Company Opportunity Score','Company Opportunity','Evidence URLs','Evidence Checked Date','Verification Status','Human Review Status','Last Enriched At','Company Score Rationale'],
   personas: ['Campaign ID','Campaign Name','Company ID','Company Name','Industry','Persona ID','Name','Title','Persona Type','LinkedIn URL','Signal','Signal Date','Evidence URL','Buying Signal','Verification Status','Confidence','Persona Fit Score','Personalized Hook','Review Status','Last Verified At','Business Email','Email Domain','Email Source URL','Email Discovery Method','Email Verification Status','Email Verification Date','Email Verification Provider','Email Identity Confidence','Email Verification Notes'],
@@ -553,12 +556,18 @@ function verifySelectedProspectEmails() {
   const rolePrefixes = ['info@', 'support@', 'sales@', 'admin@', 'billing@', 'contact@', 'help@', 'office@', 'jobs@', 'careers@'];
   const todayIso = new Date().toISOString().split('T')[0];
 
-  let validCount = 0, softWarnCount = 0, invalidCount = 0, rescuedCount = 0, errorCount = 0;
-  let budgetAbortMsg = '';
+  let validCount = 0, softWarnCount = 0, invalidCount = 0, rescuedCount = 0, errorCount = 0, verifiedCount = 0;
+  let budgetAbortMsg = '', pausedForTimeBudget = false;
+  const verifStartMs = Date.now();
   const invalidEmailsToSuppress = [], staleDraftWarnings = [], personaSyncUpdates = [], checkedCampaignClients = {};
   const runtimeState = { spreadsheet: ss, verifierExhausted: false, warnings: [], warnedServices: {} };
 
   for (let tIdx = 0; tIdx < targetRows.length; tIdx++) {
+    if (tIdx > 0 && (Date.now() - verifStartMs) > PERSONA_BATCH_MAX_RUNTIME_MS_) {
+      pausedForTimeBudget = true;
+      break;
+    }
+
     const rowNum = targetRows[tIdx];
     const row = allRows[rowNum - 2] || [];
     const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid;
@@ -627,6 +636,7 @@ function verifySelectedProspectEmails() {
       }
     }
 
+    verifiedCount++;
     if (domainCol >= 0 && domain) qSheet.getRange(rowNum, domainCol + 1).setValue(domain);
     qSheet.getRange(rowNum, verifStatusCol + 1).setValue(normStatus);
     if (verifDateCol >= 0) qSheet.getRange(rowNum, verifDateCol + 1).setValue(todayIso);
@@ -754,8 +764,11 @@ function verifySelectedProspectEmails() {
     return;
   }
 
-  let summary = 'Verified ' + targetRows.length + ' selected prospect email(s) via ' + primaryProvider + ':\n\n' +
+  let summary = 'Verified ' + verifiedCount + ' of ' + targetRows.length + ' selected prospect email(s) via ' + primaryProvider + ':\n\n' +
     '• Valid: ' + validCount + '\n• Soft Warning (catch-all / risky): ' + softWarnCount + '\n• Invalid / Blocked: ' + invalidCount + '\n';
+  if (pausedForTimeBudget) {
+    summary += '• Paused safely near Apps Script runtime cap — select remaining rows and run again to finish.\n';
+  }
   if (rescuedCount > 0) summary += '• Rescued / Unblocked for Review: ' + rescuedCount + ' (Compliance = Passed, Review Status = Needs Review)\n';
   if (errorCount > 0) summary += '• Request Errors / Out of Credits (Unverified): ' + errorCount + '\n';
   if (runtimeState.warnings.length > 0) summary += '\n' + runtimeState.warnings.join('\n') + '\n';
@@ -984,15 +997,22 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   const newlyInvalidEmails = [];
   const validationCache = {};
 
-  let processed = 0, mappedPersonaCount = 0, skippedDuplicatePersonas = 0;
+  let processed = 0, attemptedCount = 0, mappedPersonaCount = 0, skippedDuplicatePersonas = 0;
   let rejectedPlaceholderCount = 0, strippedLinkedInCount = 0, autoSuppressedInvalidCount = 0;
   let patternRescueCount = 0, searchCompaniesEnriched = 0, searchLinkedInCandidatesFound = 0;
   let b2bVerifiedMatchesCount = 0, b2bDiscoveredCount = 0;
+  let pausedForTimeBudget = false;
+  const batchDeadlineMs = Date.now() + PERSONA_BATCH_MAX_RUNTIME_MS_;
 
   const minCompanyScore = Number(settings['Minimum Company Opportunity Score']) || 0;
   const minConfidenceRank = resolveMinPersonaConfidenceRank_(settings['Minimum Persona Confidence']);
 
   for (let index = 0; index < batchCompanies.length; index++) {
+    if (index > 0 && Date.now() > (batchDeadlineMs - 25000)) {
+      pausedForTimeBudget = true;
+      break;
+    }
+
     const company = batchCompanies[index];
     const companyId = String(company['Company ID'] || '').trim();
     const companyName = String(company['Company name'] || company['Company Name'] || '').trim();
@@ -1002,6 +1022,8 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
         (normCompName && mappedTracker.companyNames[normCompName])) {
       continue;
     }
+
+    attemptedCount++;
 
     const companyDomain = extractPersonaDomainFromUrl_(company['Domain'] || company['Website'] || '');
     const domainStats = companyDomain && domainPatternMemory[companyDomain] ? domainPatternMemory[companyDomain] : null;
@@ -1023,16 +1045,29 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
     const hasB2bCandidates = Boolean(b2bDiscovery && b2bDiscovery.candidates && b2bDiscovery.candidates.length > 0);
     const useAiWebSearch = !(hasSearchCandidates || hasB2bCandidates);
 
-    const aiResponse = executeAiCall_({
-      campaignId: activeId,
-      clientName: clientName,
-      provider: providerChoice,
-      model: modelChoice,
-      prompt: buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchContext, domainStats, b2bDiscovery, useAiWebSearch),
-      enableWebSearch: useAiWebSearch,
-      json: true,
-      operation: 'PersonaMapping'
-    });
+    let aiResponse;
+    try {
+      aiResponse = executeAiCall_({
+        campaignId: activeId,
+        clientName: clientName,
+        provider: providerChoice,
+        model: modelChoice,
+        prompt: buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchContext, domainStats, b2bDiscovery, useAiWebSearch),
+        enableWebSearch: useAiWebSearch,
+        json: true,
+        operation: 'PersonaMapping',
+        deadlineMs: batchDeadlineMs - PERSONA_BATCH_AI_BUFFER_MS_,
+        spreadsheet: spreadsheet
+      });
+    } catch (aiErr) {
+      const aiErrMsg = String(aiErr && aiErr.message ? aiErr.message : aiErr);
+      if (processed > 0 && aiErrMsg.toLowerCase().indexOf('remaining batch time budget') >= 0) {
+        attemptedCount = Math.max(0, attemptedCount - 1);
+        pausedForTimeBudget = true;
+        break;
+      }
+      throw aiErr;
+    }
 
     if (useAiWebSearch && providerChoice === 'GEMINI' && aiResponse && aiResponse.usedSearchGrounding === false) {
       const groundingEnabled = (typeof isGeminiSearchGroundingEnabled_ === 'function')
@@ -1059,6 +1094,19 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
     const grounding = (typeof extractGroundingMetadata_ === 'function' && aiResponse)
       ? extractGroundingMetadata_(aiResponse.raw || aiResponse)
       : { citationsByUrl: {}, searchQueries: [] };
+
+    // Include OpenAI / universal AI citations in grounding.citationsByUrl so Research Evidence scores 'High' accurately
+    if (Array.isArray(citations) && citations.length > 0) {
+      if (!grounding.citationsByUrl) grounding.citationsByUrl = {};
+      citations.forEach(function(citUrl) {
+        const cleanCit = sanitizeHttpUrl_(citUrl);
+        if (!cleanCit) return;
+        const normCit = typeof normalizeSourceUrl_ === 'function' ? normalizeSourceUrl_(cleanCit) : cleanCit.replace(/\/+$/, '').toLowerCase();
+        if (normCit && !grounding.citationsByUrl[normCit]) {
+          grounding.citationsByUrl[normCit] = true;
+        }
+      });
+    }
 
     const personasList = Array.isArray(result.personas)
       ? result.personas
@@ -1135,7 +1183,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
 
   if (newlyInvalidEmails.length > 0) {
     if (typeof appendSuppressedEmailsToLists_ === 'function') {
-      appendSuppressedEmailsToLists_(spreadsheet, newlyInvalidEmails, 'Suppression - Email', 'invalid verified email(s)');
+      appendSuppressedEmailsToLists_(spreadsheet, invalidEmailsToSuppressSafe_(newlyInvalidEmails), 'Suppression - Email', 'invalid verified email(s)');
     } else {
       suppressInvalidVerifiedEmails_(spreadsheet, newlyInvalidEmails);
     }
@@ -1150,8 +1198,13 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   }
 
   properties.deleteProperty(cursorKey);
-  const remainingUnmapped = Math.max(0, unmappedCompanies.length - batchCompanies.length);
+  const completedInBatch = pausedForTimeBudget ? attemptedCount : batchCompanies.length;
+  const remainingUnmapped = Math.max(0, unmappedCompanies.length - completedInBatch);
   const notes = [];
+  if (pausedForTimeBudget) {
+    notes.push('paused safely near runtime cap');
+    runtimeState.warnings.push('⚠️ Batch paused near Apps Script runtime limit after ' + processed + ' company record(s); click Step 2 again for remaining accounts.');
+  }
   if (searchCompaniesEnriched > 0 && searchLinkedInCandidatesFound > 0) notes.push(searchProv.split(' ')[0] + ' found ' + searchLinkedInCandidatesFound + ' LinkedIn candidate(s)');
   if (b2bDiscoveredCount > 0) notes.push(b2bDiscoveredCount + ' B2B DB candidate(s) discovered');
   if (b2bVerifiedMatchesCount > 0) notes.push(b2bVerifiedMatchesCount + ' matched via B2B DB');
@@ -1177,6 +1230,10 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
     warnings: runtimeState.warnings,
     message: baseMessage + warningSuffix
   };
+}
+
+function invalidEmailsToSuppressSafe_(arr) {
+  return Array.isArray(arr) ? arr.filter(Boolean) : [];
 }
 
 /**
@@ -2298,7 +2355,21 @@ function sanitizeHttpUrl_(rawUrl) {
 }
 
 function extractGroundedLinkedInSignal_(aiResponse, grounding) {
-  const info = { usedGrounding: Boolean(aiResponse && aiResponse.usedSearchGrounding), hasLinkedInChunk: false, literalLinkedInUrls: {} };
+  const raw = aiResponse && aiResponse.raw ? aiResponse.raw : null;
+  const hasOpenAiWebSearch = Boolean(
+    raw && Array.isArray(raw.output) && raw.output.some(function(item) {
+      return item && item.type === 'web_search_call';
+    })
+  );
+  const info = {
+    usedGrounding: Boolean(
+      (aiResponse && aiResponse.usedSearchGrounding) ||
+      hasOpenAiWebSearch ||
+      (aiResponse && Array.isArray(aiResponse.citations) && aiResponse.citations.length > 0)
+    ),
+    hasLinkedInChunk: false,
+    literalLinkedInUrls: {}
+  };
   ((aiResponse && aiResponse.citations) || []).forEach(function(u) {
     const low = String(u || '').toLowerCase();
     if (low.indexOf('linkedin.com') >= 0) { info.hasLinkedInChunk = true; if (low.indexOf('linkedin.com/in/') >= 0) info.literalLinkedInUrls[normalizeLinkedInUrl_(u)] = true; }
@@ -2309,7 +2380,6 @@ function extractGroundedLinkedInSignal_(aiResponse, grounding) {
       if (low.indexOf('linkedin.com') >= 0) { info.hasLinkedInChunk = true; if (low.indexOf('linkedin.com/in/') >= 0) info.literalLinkedInUrls[normalizeLinkedInUrl_(u)] = true; }
     });
   }
-  const raw = aiResponse && aiResponse.raw ? aiResponse.raw : null;
   const chunks = (raw && raw.candidates && raw.candidates[0] && raw.candidates[0].groundingMetadata && raw.candidates[0].groundingMetadata.groundingChunks) || [];
   chunks.forEach(function(chunk) {
     if (!chunk || !chunk.web) return;
@@ -2598,13 +2668,32 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
   return merged;
 }
 
+function parsePersonaStandaloneJson_(rawText) {
+  let clean = String(rawText || '').trim();
+  if (!clean) return null;
+  const fence = clean.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence && fence[1]) clean = fence[1].trim();
+  try {
+    return JSON.parse(clean);
+  } catch (e) {
+    const firstBrace = clean.indexOf('{');
+    const lastBrace = clean.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(clean.slice(firstBrace, lastBrace + 1));
+      } catch (nestedErr) {}
+    }
+    return null;
+  }
+}
+
 function executeAiCall_(options) {
   if (typeof callAI === 'function') return callAI(options);
   const provider = String(options.provider || 'GEMINI').toUpperCase();
   if (provider === 'OPENAI' && typeof requestOpenAIChatCompletion_ === 'function') {
     const rawOpenAi = requestOpenAIChatCompletion_(options);
     const text = (rawOpenAi && rawOpenAi.choices && rawOpenAi.choices[0] && rawOpenAi.choices[0].message) ? rawOpenAi.choices[0].message.content : '{}';
-    return { text: text, json: JSON.parse(text), citations: [], raw: rawOpenAi };
+    return { text: text, json: parsePersonaStandaloneJson_(text), citations: [], raw: rawOpenAi };
   }
   if (provider === 'GEMINI' && typeof callGemini_ === 'function') return callGemini_(options);
   throw new Error('AI router not available for ' + provider);

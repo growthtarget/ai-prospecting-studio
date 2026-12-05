@@ -6,9 +6,10 @@
  * File: AIProvider.gs / AIProvider.js
  *
  * Routes requests dynamically to Gemini (with Google Search Grounding)
- * or OpenAI (GPT-4o / 4.1) with structured JSON extraction, citation parsing,
- * fail-closed campaign/client ownership verification, strict Script Properties
- * key routing, and ApiTracker budget guardrails.
+ * or OpenAI (/v1/responses & guarded Chat Completions) with structured JSON
+ * extraction, citation parsing, fail-closed campaign/client ownership
+ * verification, strict Script Properties key routing, fail-fast timeout/rate-limit
+ * handling, and ApiTracker budget guardrails.
  * ============================================================================
  */
 
@@ -30,6 +31,45 @@ function isValidAiRouterSecret_(val) {
 }
 
 /**
+ * Identifies OpenAI reasoning/no-temperature models (o-series & gpt-5 family
+ * excluding gpt-5-chat*) so fallback Chat Completions omits temperature.
+ */
+function isAiRouterReasoningOrNoTempModel_(model) {
+  if (typeof isOpenAiReasoningOrNoTempModel_ === 'function') {
+    return isOpenAiReasoningOrNoTempModel_(model);
+  }
+  const m = String(model || '').trim();
+  if (!m) return false;
+  return /^(o\d|gpt-5)/i.test(m) && !/^gpt-5-chat/i.test(m);
+}
+
+/**
+ * Computes bounded UrlFetchApp timeoutSeconds for the standalone fallback path.
+ */
+function resolveAiRouterTimeoutSeconds_(options, model) {
+  const opts = options || {};
+  const reqTimeout = Number(opts.timeoutSeconds);
+  let baseSec = isAiRouterReasoningOrNoTempModel_(model) ? 60 : 45;
+
+  if (isFinite(reqTimeout) && reqTimeout > 0) {
+    baseSec = Math.max(15, Math.min(90, Math.floor(reqTimeout)));
+  }
+
+  if (opts.deadlineMs !== undefined && opts.deadlineMs !== null && isFinite(Number(opts.deadlineMs))) {
+    const remainingMs = Number(opts.deadlineMs) - Date.now();
+    if (remainingMs <= 8000) {
+      throw new Error(
+        'OpenAI request skipped: remaining batch time budget (' +
+        Math.max(0, Math.ceil(remainingMs / 1000)) + 's) is too low.'
+      );
+    }
+    baseSec = Math.min(baseSec, Math.max(8, Math.floor(remainingMs / 1000) - 2));
+  }
+
+  return Math.max(8, Math.floor(baseSec));
+}
+
+/**
  * Universal AI Caller
  * Verifies campaign/client ownership strictly (fail-closed) and dispatches
  * requests to Gemini or OpenAI.
@@ -46,7 +86,7 @@ function callAI(options) {
     routedOptions.clientName = resolveCampaignClientName_(
       routedOptions.campaignId || '',
       routedOptions.clientName || '',
-      null,
+      routedOptions.spreadsheet || null,
       {
         throwOnUnresolved: true,
         throwOnMismatch: true
@@ -106,17 +146,36 @@ function executeOpenAiRouting_(options) {
         input: options.prompt,
         tools: options.enableWebSearch !== false ? [{ type: 'web_search' }] : []
       };
+      if (options.instructions) {
+        openAiPayload.instructions = options.instructions;
+      } else if (options.json && !/json/i.test(String(options.prompt || ''))) {
+        openAiPayload.instructions = 'Return your response as a valid JSON object.';
+      }
       if (options.json) {
         openAiPayload.text = { format: { type: 'json_object' } };
       }
       if (Number(options.maxOutputTokens) > 0) {
         openAiPayload.maxOutputTokens = Number(options.maxOutputTokens);
       }
+      if (Number(options.timeoutSeconds) > 0) {
+        openAiPayload.timeoutSeconds = Number(options.timeoutSeconds);
+      }
+      if (options.deadlineMs !== undefined && options.deadlineMs !== null) {
+        openAiPayload.deadlineMs = options.deadlineMs;
+      }
+      if (options.spreadsheet) {
+        openAiPayload.spreadsheet = options.spreadsheet;
+      }
       rawOpenAi = requestOpenAIResponse_(openAiPayload);
     } catch (e) {
       const errMsg = String(e && e.message ? e.message : e);
-      // Never swallow budget cap aborts, ownership failures, missing client credentials, or auth errors
+      const errLow = errMsg.toLowerCase();
+      // Never swallow budget cap aborts, ownership failures, missing client credentials,
+      // auth/quota/rate-limit errors, or request timeouts into a second paid API call.
       if (errMsg.indexOf('RUNAWAY LOOP ABORTED') >= 0 ||
+          errLow.indexOf('daily_spend_cap') >= 0 ||
+          errLow.indexOf('insufficient_quota') >= 0 ||
+          errLow.indexOf('remaining batch time budget') >= 0 ||
           errMsg.indexOf('Ownership mismatch') >= 0 ||
           errMsg.indexOf('Fail-closed') >= 0 ||
           errMsg.indexOf('Cannot resolve') >= 0 ||
@@ -125,8 +184,14 @@ function executeOpenAiRouting_(options) {
           errMsg.indexOf('Missing client credential') >= 0 ||
           errMsg.indexOf('Missing local agency credential') >= 0 ||
           errMsg.indexOf('Strict client isolation') >= 0 ||
-          errMsg.indexOf('not configured') >= 0 ||
-          errMsg.indexOf('HTTP 401') >= 0) {
+          errLow.indexOf('not configured') >= 0 ||
+          errLow.indexOf('not found in project settings') >= 0 ||
+          errMsg.indexOf('HTTP 401') >= 0 ||
+          errMsg.indexOf('HTTP 403') >= 0 ||
+          errMsg.indexOf('HTTP 429') >= 0 ||
+          errLow.indexOf('network/timeout error') >= 0 ||
+          errLow.indexOf('network error') >= 0 ||
+          errLow.indexOf('timeout') >= 0) {
         throw e;
       }
       Logger.log('requestOpenAIResponse_ error, falling back to guarded Chat Completions: ' + errMsg);
@@ -136,16 +201,28 @@ function executeOpenAiRouting_(options) {
   // Mode 2: Guarded fallback to Chat Completions via OpenAIProvider.js
   if (!rawOpenAi) {
     if (typeof requestOpenAIChatCompletion_ === 'function') {
-      rawOpenAi = requestOpenAIChatCompletion_({
+      const chatPayload = {
         campaignId: options.campaignId,
         clientName: options.clientName,
         operation: options.operation || 'OpenAIChatCompletion',
         model: model,
-        prompt: options.prompt,
+        prompt: (options.json && !/json/i.test(String(options.prompt || '')))
+          ? ('Return a valid JSON object.\n\n' + options.prompt)
+          : options.prompt,
         json: options.json,
         temperature: options.temperature,
         maxOutputTokens: options.maxOutputTokens
-      });
+      };
+      if (Number(options.timeoutSeconds) > 0) {
+        chatPayload.timeoutSeconds = Number(options.timeoutSeconds);
+      }
+      if (options.deadlineMs !== undefined && options.deadlineMs !== null) {
+        chatPayload.deadlineMs = options.deadlineMs;
+      }
+      if (options.spreadsheet) {
+        chatPayload.spreadsheet = options.spreadsheet;
+      }
+      rawOpenAi = requestOpenAIChatCompletion_(chatPayload);
     } else {
       // Standalone defensive fallback if OpenAIProvider.js helper is unavailable
       if (typeof checkApiBudgetGuardrails_ === 'function') {
@@ -161,11 +238,15 @@ function executeOpenAiRouting_(options) {
       const maxCompletionTokens = (typeof resolveOpenAiMaxOutputTokens_ === 'function')
         ? resolveOpenAiMaxOutputTokens_(rawMaxOut)
         : ((isFinite(rawMaxOut) && rawMaxOut > 0) ? Math.max(256, Math.min(32768, Math.floor(rawMaxOut))) : 16384);
-      const isReasoningModel = /^o\d/i.test(String(model || '').trim());
+      const isReasoningModel = isAiRouterReasoningOrNoTempModel_(model);
+      const timeoutSeconds = resolveAiRouterTimeoutSeconds_(options, model);
+      const fallbackPrompt = (options.json && !/json/i.test(String(options.prompt || '')))
+        ? ('Return a valid JSON object.\n\n' + options.prompt)
+        : options.prompt;
 
       const payload = {
         model: model,
-        messages: [{ role: 'user', content: options.prompt }],
+        messages: [{ role: 'user', content: fallbackPrompt }],
         max_completion_tokens: maxCompletionTokens
       };
       if (!isReasoningModel) {
@@ -177,9 +258,9 @@ function executeOpenAiRouting_(options) {
 
       let reserveUsd = 0.30;
       if (typeof estimateOpenAiRequestReserveUsd_ === 'function') {
-        reserveUsd = estimateOpenAiRequestReserveUsd_(model, options.prompt, '', maxCompletionTokens, false);
+        reserveUsd = estimateOpenAiRequestReserveUsd_(model, fallbackPrompt, '', maxCompletionTokens, false);
       } else if (typeof calculateApiCost_ === 'function') {
-        const estIn = Math.ceil(String(options.prompt || '').length / 2) + 250;
+        const estIn = Math.ceil(String(fallbackPrompt || '').length / 2) + 250;
         const computed = Number(calculateApiCost_(model, estIn, maxCompletionTokens, 'OPENAI')) || 0;
         if (computed > 0) reserveUsd = Number(Math.max(0.02, computed).toFixed(4));
       }
@@ -206,7 +287,8 @@ function executeOpenAiRouting_(options) {
           contentType: 'application/json',
           headers: { 'Authorization': 'Bearer ' + apiKey },
           payload: serializedPayload,
-          muteHttpExceptions: true
+          muteHttpExceptions: true,
+          timeoutSeconds: timeoutSeconds
         });
         statusCode = res.getResponseCode();
         rawText = res.getContentText() || '{}';
@@ -221,14 +303,14 @@ function executeOpenAiRouting_(options) {
             inputUnits: 0,
             outputUnits: 0,
             status: 'ERROR',
-            details: netErr.toString(),
+            details: 'Timeout/Network (' + timeoutSeconds + 's limit): ' + netErr.toString(),
             modelName: model,
             reservationId: reservationId
           });
         } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
           releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
         }
-        throw new Error('OpenAI Network Error: ' + netErr.toString());
+        throw new Error('OpenAI Network/Timeout Error (' + timeoutSeconds + 's limit): ' + netErr.toString());
       }
 
       if (statusCode < 200 || statusCode >= 300) {
@@ -320,7 +402,11 @@ function resolveAiProviderOpenAiKey_(options) {
     const resolved = resolveClientScopedSecret_(
       ['OPENAI_API_KEY'],
       options || {},
-      { serviceLabel: 'OpenAI', throwOnMissing: true }
+      {
+        serviceLabel: 'OpenAI',
+        throwOnMissing: true,
+        spreadsheet: options && options.spreadsheet ? options.spreadsheet : undefined
+      }
     );
     return resolved.key || '';
   }
@@ -382,6 +468,15 @@ function parsePersonaMapperResponse_(raw) {
         Logger.log('Could not parse extracted JSON object: ' + nestedErr.message);
       }
     }
+    const firstBracket = text.indexOf('[');
+    const lastBracket = text.lastIndexOf(']');
+    if (firstBracket >= 0 && lastBracket > firstBracket) {
+      try {
+        return JSON.parse(text.slice(firstBracket, lastBracket + 1));
+      } catch (arrErr) {
+        Logger.log('Could not parse extracted JSON array: ' + arrErr.message);
+      }
+    }
     Logger.log('OpenAI response was not valid JSON: ' + text.slice(0, 200));
     return null;
   }
@@ -403,7 +498,7 @@ function collectPersonaMapperUrls_(raw) {
     });
   }
 
-  // 2. OpenAI Responses API output[].content[].annotations[] (url_citation)
+  // 2. OpenAI Responses API output[].content[].annotations[] (url_citation) & web_search_call sources
   if (Array.isArray(raw.output)) {
     raw.output.forEach(function(out) {
       if (!out) return;
@@ -411,6 +506,17 @@ function collectPersonaMapperUrls_(raw) {
         out.citations.forEach(function(c) {
           if (c && c.url) urls.push(c.url);
         });
+      }
+      if (out.type === 'web_search_call' && out.action) {
+        if (typeof out.action.url === 'string' && /^https?:\/\//i.test(out.action.url)) {
+          urls.push(out.action.url);
+        }
+        if (Array.isArray(out.action.sources)) {
+          out.action.sources.forEach(function(src) {
+            if (typeof src === 'string' && /^https?:\/\//i.test(src)) urls.push(src);
+            else if (src && typeof src.url === 'string' && /^https?:\/\//i.test(src.url)) urls.push(src.url);
+          });
+        }
       }
       if (Array.isArray(out.content)) {
         out.content.forEach(function(contentItem) {
@@ -468,8 +574,13 @@ function extractRawTextFromOpenAi_(raw) {
       }
       if (item.type === 'message' && Array.isArray(item.content)) {
         item.content.forEach(function(contentItem) {
-          if (contentItem && (contentItem.type === 'output_text' || contentItem.type === 'text') && typeof contentItem.text === 'string') {
-            textParts.push(contentItem.text.trim());
+          if (!contentItem) return;
+          if ((contentItem.type === 'output_text' || contentItem.type === 'text')) {
+            if (typeof contentItem.text === 'string' && contentItem.text.trim()) {
+              textParts.push(contentItem.text.trim());
+            } else if (contentItem.text && typeof contentItem.text.value === 'string' && contentItem.text.value.trim()) {
+              textParts.push(contentItem.text.value.trim());
+            }
           }
         });
       }

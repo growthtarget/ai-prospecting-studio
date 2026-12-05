@@ -14,10 +14,10 @@
  *    local keys, UserProperties, sheet cells, or personal Gmail).
  * 3. Active Campaign Scope Guard: Requires a valid Active Campaign and processes
  *    ONLY that campaign so approved leads from other clients are never dispatched.
- * 4. Outreach Batch Lease + Short ScriptLock Checkpoints:
- *    Prevents overlapping outreach runs via OUTREACH_BATCH_LEASE without holding
- *    ScriptLock across pacing sleeps or external provider calls, so concurrent
- *    enrichment (ApiTracker) and deliverability commits do not stall or fail.
+ * 4. Outreach Batch Lease + Short ScriptLock Checkpoints + Bounded HTTP Timeouts:
+ *    Prevents overlapping outreach runs via OUTREACH_BATCH_LEASE (90s TTL) without
+ *    holding ScriptLock across pacing sleeps or external provider calls, and bounds
+ *    every external REST call inside a 75s per-row budget (< 90s lease TTL).
  * 5. In-Flight Row Reservation, Ambiguous-Error Auto-Retry Block & Post-Dispatch
  *    Write Safety: Blocks blind retries after ambiguous network/timeout errors,
  *    prevents post-send sheet errors from marking sent rows "Draft Failed", and
@@ -36,7 +36,11 @@ const OUTREACH_BATCH_LEASE_PROP_KEY_ = 'OUTREACH_BATCH_LEASE';
 const OUTREACH_BATCH_LEASE_TTL_MS_ = 90000; // 90s TTL (renewed per row; auto-expires after hard kill)
 const OUTREACH_INFLIGHT_PROP_KEY_ = 'OUTREACH_INFLIGHT_RESERVATION';
 const OUTREACH_PERSISTED_GUARDS_PROP_KEY_ = 'OUTREACH_PERSISTED_DISPATCH_GUARDS';
-const OUTREACH_MAX_BATCH_RUNTIME_MS_ = 270000; // 4.5 min graceful cutoff before 6-min Apps Script limit
+const OUTREACH_MAX_BATCH_RUNTIME_MS_ = 260000; // ~4.3 min graceful cutoff leaving safe headroom before 6-min Apps Script limit
+const OUTREACH_HTTP_TIMEOUT_SECONDS_ = 45; // Single external dispatch call cap (Client Relay / Sequencer / Webhook)
+const OUTREACH_MS_OAUTH_TIMEOUT_SECONDS_ = 25; // Entra ID OAuth2 token fetch cap
+const OUTREACH_MS_GRAPH_TIMEOUT_SECONDS_ = 35; // Single Microsoft Graph draft/send call cap
+const OUTREACH_ROW_DISPATCH_BUDGET_MS_ = 75000; // Strictly < 90s OUTREACH_BATCH_LEASE_TTL_MS_
 
 /**
  * Universal sender: Dispatches outreach for the Active Campaign based on its configured provider.
@@ -76,6 +80,33 @@ function createOutreachDispatchError_(message, isAmbiguous) {
   const err = new Error(String(message || 'Outreach dispatch failed.'));
   err.isAmbiguousDispatch = Boolean(isAmbiguous);
   return err;
+}
+
+/**
+ * Computes a bounded UrlFetchApp timeoutSeconds clamped to the current row's
+ * 75s dispatch budget so external stalls never outlive the 90s OUTREACH_BATCH_LEASE.
+ * When preSendStageLabel is supplied (no dispatch request sent yet), aborts cleanly
+ * as a definite non-ambiguous pre-send error if < 8s remain.
+ */
+function resolveOutreachFetchTimeoutSeconds_(preferredSec, rowDeadlineMs, minFloorSec, preSendStageLabel) {
+  const pref = Math.max(8, Math.floor(Number(preferredSec) || OUTREACH_HTTP_TIMEOUT_SECONDS_));
+  if (!rowDeadlineMs || !isFinite(Number(rowDeadlineMs))) {
+    return pref;
+  }
+
+  const remainingSec = Math.floor((Number(rowDeadlineMs) - Date.now()) / 1000);
+  if (preSendStageLabel) {
+    if (remainingSec < 8) {
+      throw createOutreachDispatchError_(
+        preSendStageLabel + ' skipped before send: per-row dispatch time budget exhausted.',
+        false
+      );
+    }
+    return Math.max(8, Math.min(pref, remainingSec));
+  }
+
+  const floor = Math.max(8, Math.floor(Number(minFloorSec) || 10));
+  return Math.max(floor, Math.min(pref, Math.max(floor, remainingSec)));
 }
 
 /**
@@ -144,15 +175,28 @@ function isAmbiguousDispatchError_(err) {
 }
 
 /**
- * Executes an HTTP POST and preserves transport/5xx/408 ambiguity classification.
+ * Executes an HTTP POST with bounded timeoutSeconds and preserves transport/5xx/408 ambiguity classification.
  */
-function executeOutreachHttpPost_(url, fetchOptions, providerLabel) {
+function executeOutreachHttpPost_(url, fetchOptions, providerLabel, rowDeadlineMs) {
+  const opts = Object.assign({}, fetchOptions || {});
+  if (!opts.timeoutSeconds) {
+    opts.timeoutSeconds = resolveOutreachFetchTimeoutSeconds_(
+      OUTREACH_HTTP_TIMEOUT_SECONDS_,
+      rowDeadlineMs,
+      10,
+      ''
+    );
+  }
+
   let res;
   try {
-    res = UrlFetchApp.fetch(url, fetchOptions);
+    res = UrlFetchApp.fetch(url, opts);
   } catch (fetchErr) {
     const errMsg = String(fetchErr && fetchErr.message ? fetchErr.message : fetchErr);
-    throw createOutreachDispatchError_(providerLabel + ' transport/timeout error: ' + errMsg, true);
+    throw createOutreachDispatchError_(
+      providerLabel + ' transport/timeout error (' + opts.timeoutSeconds + 's limit): ' + errMsg,
+      true
+    );
   }
   const code = res.getResponseCode();
   const text = res.getContentText() || '';
@@ -1548,9 +1592,7 @@ function processOutreachQueue_(forceDrafts) {
       }
     }
 
-    if (!leaseHeld) {
-      // Nothing left to run (or early abort) after releasing Step A lock
-    } else {
+    if (leaseHeld) {
       ranBatchLoop = true;
       const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone)
         ? spreadsheet.getSpreadsheetTimeZone()
@@ -1575,7 +1617,7 @@ function processOutreachQueue_(forceDrafts) {
             'OUTREACH_TIME_BUDGET_PAUSE',
             effectiveMode,
             'WARN',
-            '[' + primaryClient + '] Paused gracefully after ~4.5 minutes to prevent timeout; ' +
+            '[' + primaryClient + '] Paused gracefully after ~4.3 minutes to prevent timeout; ' +
               stoppedByTimeBudgetCount + ' row(s) remain Queued for the next run.'
           );
           break;
@@ -1936,7 +1978,7 @@ function processOutreachQueue_(forceDrafts) {
                 preSendLeaseLost = true;
               }
             } else {
-              // Sheet still holds IN_FLIGHT_RESERVED if cell couldn't be updated; leave safe guard if needed
+              // Sheet still holds IN_FLIGHT_RESERVED if cell couldn't be updated
               clearOutreachInflightReservation_(batchRunId);
             }
           } finally {
@@ -1986,6 +2028,7 @@ function processOutreachQueue_(forceDrafts) {
         const nowDate = new Date();
 
         let postSuccessLeaseLost = false;
+        let shouldRecordInlineSentEvent = false;
         const postLockOk = LockService.getScriptLock();
         const gotSuccessLock = postLockOk.tryLock(20000);
         try {
@@ -2110,32 +2153,17 @@ function processOutreachQueue_(forceDrafts) {
               SpreadsheetApp.flush();
             } catch (rowFlushErr) {}
 
-            // Renew lease before calling recordEmailEvent_ (which may release ScriptLock internally)
+            // Renew lease cleanly before releasing ScriptLock
             const renewSuccess = acquireOrRenewOutreachBatchLease_(batchRunId, clientName, cId, rawProvider);
             if (!renewSuccess.ok) {
               postSuccessLeaseLost = true;
             }
 
-            // Record Sent events inline to EmailEvents immediately (also protects against duplicate retry)
-            if (finalStatus === 'Sent' &&
-                (dispatchResult.provider === 'Gmail' || dispatchResult.provider === 'Microsoft 365') &&
-                typeof recordEmailEvent_ === 'function') {
-              try {
-                recordEmailEvent_({
-                  client_id: clientName,
-                  campaign_id: item.campaignId,
-                  provider: dispatchResult.provider,
-                  provider_message_id: dispatchResult.providerMessageId || trackedId,
-                  event_type: 'Sent',
-                  event_date: nowDate,
-                  recipient: item.email,
-                  smtp_code: '250 2.0.0',
-                  reason: 'Dispatched via ' + rawProvider
-                }, spreadsheet);
-              } catch (evtErr) {
-                Logger.log('EmailEvents Sent logging notice: ' + evtErr.message);
-              }
-            }
+            shouldRecordInlineSentEvent = (
+              finalStatus === 'Sent' &&
+              (dispatchResult.provider === 'Gmail' || dispatchResult.provider === 'Microsoft 365') &&
+              typeof recordEmailEvent_ === 'function'
+            );
           } else {
             postWriteWarnCount++;
             saveOutreachPersistedGuard_(item.dedupKey, {
@@ -2151,6 +2179,26 @@ function processOutreachQueue_(forceDrafts) {
         } finally {
           if (gotSuccessLock && postLockOk.hasLock()) {
             try { postLockOk.releaseLock(); } catch (ePostUnlock3) {}
+          }
+        }
+
+        // Record Sent event to EmailEvents cleanly after postLockOk releases so recordEmailEvent_
+        // manages its own short ScriptLock without nested-lock interactions.
+        if (shouldRecordInlineSentEvent) {
+          try {
+            recordEmailEvent_({
+              client_id: clientName,
+              campaign_id: item.campaignId,
+              provider: dispatchResult.provider,
+              provider_message_id: dispatchResult.providerMessageId || trackedId,
+              event_type: 'Sent',
+              event_date: nowDate,
+              recipient: item.email,
+              smtp_code: '250 2.0.0',
+              reason: 'Dispatched via ' + rawProvider
+            }, spreadsheet);
+          } catch (evtErr) {
+            Logger.log('EmailEvents Sent logging notice: ' + evtErr.message);
           }
         }
 
@@ -2293,6 +2341,7 @@ function isMicrosoft365Provider_(providerLower) {
 /**
  * Universal Dispatcher: Routes to Microsoft 365 (Graph API), Google Workspace (local or client relay),
  * Smartlead, Instantly, or Custom Webhook. Fail-closed if clientName is unresolved.
+ * Bounds all external REST requests inside a 75s per-row budget (< 90s lease TTL).
  */
 function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
   const p = String(provider || '').toLowerCase();
@@ -2309,10 +2358,11 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
     );
   }
   const isLocal = isSenderLocalAgencyClient_(clientName);
+  const rowDeadlineMs = Date.now() + OUTREACH_ROW_DISPATCH_BUDGET_MS_;
 
   // 1. Microsoft 365 / Exchange Online (Check BEFORE Workspace 'draft'/'direct' match)
   if (isMicrosoft365Provider_(p)) {
-    return dispatchMicrosoft365Outreach_(item, p, cfg, spreadsheet, msTokenCache);
+    return dispatchMicrosoft365Outreach_(item, p, cfg, spreadsheet, msTokenCache, rowDeadlineMs);
   }
 
   // 2. Google Workspace Drafts & Direct Send
@@ -2436,17 +2486,28 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       clientName: clientName
     };
 
+    const relayTimeoutSec = resolveOutreachFetchTimeoutSeconds_(
+      OUTREACH_HTTP_TIMEOUT_SECONDS_,
+      rowDeadlineMs,
+      10,
+      ''
+    );
+
     let relayRes;
     try {
       relayRes = UrlFetchApp.fetch(relayUrl, {
         method: 'post',
         contentType: 'application/json',
         payload: JSON.stringify(relayPayload),
-        muteHttpExceptions: true
+        muteHttpExceptions: true,
+        timeoutSeconds: relayTimeoutSec
       });
     } catch (fetchErr) {
       const fetchMsg = String(fetchErr && fetchErr.message ? fetchErr.message : fetchErr);
-      throw createOutreachDispatchError_('Client Gmail Relay transport/timeout error: ' + fetchMsg, true);
+      throw createOutreachDispatchError_(
+        'Client Gmail Relay transport/timeout error (' + relayTimeoutSec + 's limit): ' + fetchMsg,
+        true
+      );
     }
 
     const relayCode = relayRes.getResponseCode();
@@ -2547,7 +2608,7 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       contentType: 'application/json',
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
-    }, 'Smartlead');
+    }, 'Smartlead', rowDeadlineMs);
     return { status: 'pushed_smartlead' };
   }
 
@@ -2585,7 +2646,7 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       contentType: 'application/json',
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
-    }, 'Instantly');
+    }, 'Instantly', rowDeadlineMs);
     return { status: 'pushed_instantly' };
   }
 
@@ -2639,7 +2700,7 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       headers: headers,
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
-    }, 'Webhook');
+    }, 'Webhook', rowDeadlineMs);
     return { status: 'pushed_webhook' };
   }
 
@@ -2649,14 +2710,19 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
 /**
  * Microsoft 365 / Exchange Online Dispatcher (Microsoft Graph API v1.0).
  * Strictly isolated per verified Client / Owner using MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET.
- * Uses ImmutableId + Draft-then-Send on Direct Send to capture internetMessageId & conversationId.
+ * Uses ImmutableId + Draft-then-Send on Direct Send to capture internetMessageId & conversationId,
+ * with all sequential Graph HTTP calls clamped inside rowDeadlineMs (< 90s lease TTL).
  */
-function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet, msTokenCache) {
+function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet, msTokenCache, rowDeadlineMs) {
   const cfg = config || {};
   const clientName = String(cfg.clientName || '').trim();
   if (!clientName) {
     throw createOutreachDispatchError_('Cannot dispatch Microsoft 365 outreach: Client / Owner is unresolved.', false);
   }
+
+  const deadlineMs = (rowDeadlineMs && isFinite(Number(rowDeadlineMs)))
+    ? Number(rowDeadlineMs)
+    : (Date.now() + OUTREACH_ROW_DISPATCH_BUDGET_MS_);
 
   const isLocal = isSenderLocalAgencyClient_(clientName);
   const prefix = (!isLocal && typeof normalizeClientPropertyPrefix_ === 'function')
@@ -2700,7 +2766,7 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
   const replyToEmail = String(cfg.replyToEmail || senderEmail).trim();
   const isDraftMode = String(providerLower || '').toLowerCase().indexOf('draft') >= 0;
 
-  const accessToken = getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache);
+  const accessToken = getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache, deadlineMs);
 
   const toRecipient = {
     emailAddress: {
@@ -2729,6 +2795,12 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
   // Create draft first (works for Drafts Only AND captures internetMessageId for Direct Send)
   const createDraftPayload = Object.assign({}, messageObj, { isDraft: true });
   const draftUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(senderEmail) + '/messages';
+  const draftTimeoutSec = resolveOutreachFetchTimeoutSeconds_(
+    OUTREACH_MS_GRAPH_TIMEOUT_SECONDS_,
+    deadlineMs,
+    8,
+    'Microsoft Graph draft creation'
+  );
 
   let draftRes;
   try {
@@ -2740,12 +2812,13 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
         Prefer: 'IdType="ImmutableId"'
       },
       payload: JSON.stringify(createDraftPayload),
-      muteHttpExceptions: true
+      muteHttpExceptions: true,
+      timeoutSeconds: draftTimeoutSec
     });
   } catch (draftFetchErr) {
     const draftFetchMsg = String(draftFetchErr && draftFetchErr.message ? draftFetchErr.message : draftFetchErr);
     throw createOutreachDispatchError_(
-      'Microsoft Graph transport/timeout while creating draft: ' + draftFetchMsg,
+      'Microsoft Graph transport/timeout while creating draft (' + draftTimeoutSec + 's limit): ' + draftFetchMsg,
       isDraftMode
     );
   }
@@ -2783,6 +2856,13 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
 
     const sendDraftUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(senderEmail) +
       '/messages/' + encodeURIComponent(draftId) + '/send';
+    const sendTimeoutSec = resolveOutreachFetchTimeoutSeconds_(
+      OUTREACH_MS_GRAPH_TIMEOUT_SECONDS_,
+      deadlineMs,
+      12,
+      ''
+    );
+
     let sendDraftRes;
     try {
       sendDraftRes = UrlFetchApp.fetch(sendDraftUrl, {
@@ -2791,12 +2871,13 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
           Authorization: 'Bearer ' + accessToken
         },
         payload: '',
-        muteHttpExceptions: true
+        muteHttpExceptions: true,
+        timeoutSeconds: sendTimeoutSec
       });
     } catch (sendDraftFetchErr) {
       const sendDraftFetchMsg = String(sendDraftFetchErr && sendDraftFetchErr.message ? sendDraftFetchErr.message : sendDraftFetchErr);
       throw createOutreachDispatchError_(
-        'Microsoft Graph transport/timeout while sending draft ' + draftId + ': ' + sendDraftFetchMsg,
+        'Microsoft Graph transport/timeout while sending draft ' + draftId + ' (' + sendTimeoutSec + 's limit): ' + sendDraftFetchMsg,
         true
       );
     }
@@ -2830,6 +2911,13 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
 
   if (draftCode === 403) {
     const sendUrl = 'https://graph.microsoft.com/v1.0/users/' + encodeURIComponent(senderEmail) + '/sendMail';
+    const sendMailTimeoutSec = resolveOutreachFetchTimeoutSeconds_(
+      OUTREACH_MS_GRAPH_TIMEOUT_SECONDS_,
+      deadlineMs,
+      12,
+      'Microsoft Graph sendMail'
+    );
+
     let sendRes;
     try {
       sendRes = UrlFetchApp.fetch(sendUrl, {
@@ -2842,12 +2930,13 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
           message: messageObj,
           saveToSentItems: true
         }),
-        muteHttpExceptions: true
+        muteHttpExceptions: true,
+        timeoutSeconds: sendMailTimeoutSec
       });
     } catch (sendMailFetchErr) {
       const sendMailFetchMsg = String(sendMailFetchErr && sendMailFetchErr.message ? sendMailFetchErr.message : sendMailFetchErr);
       throw createOutreachDispatchError_(
-        'Microsoft Graph transport/timeout during sendMail: ' + sendMailFetchMsg,
+        'Microsoft Graph transport/timeout during sendMail (' + sendMailTimeoutSec + 's limit): ' + sendMailFetchMsg,
         true
       );
     }
@@ -2878,9 +2967,9 @@ function dispatchMicrosoft365Outreach_(item, providerLower, config, spreadsheet,
 
 /**
  * Retrieves and caches an App-Only Microsoft Graph OAuth2 token via client_credentials flow.
- * Always pre-send (never dispatches messages or creates drafts).
+ * Always pre-send (never dispatches messages or creates drafts) and uses bounded timeoutSeconds.
  */
-function getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache) {
+function getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache, rowDeadlineMs) {
   const cache = msTokenCache || {};
   const cacheKey = tenantId + '::' + clientId;
   const cached = cache[cacheKey];
@@ -2888,6 +2977,13 @@ function getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientN
   if (cached && cached.token && cached.expiresAt > Date.now() + 60000) {
     return cached.token;
   }
+
+  const oauthTimeoutSec = resolveOutreachFetchTimeoutSeconds_(
+    OUTREACH_MS_OAUTH_TIMEOUT_SECONDS_,
+    rowDeadlineMs,
+    8,
+    'Microsoft 365 OAuth authentication'
+  );
 
   const tokenUrl = 'https://login.microsoftonline.com/' + encodeURIComponent(tenantId) + '/oauth2/v2.0/token';
   let res;
@@ -2900,11 +2996,12 @@ function getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientN
         scope: 'https://graph.microsoft.com/.default',
         grant_type: 'client_credentials'
       },
-      muteHttpExceptions: true
+      muteHttpExceptions: true,
+      timeoutSeconds: oauthTimeoutSec
     });
   } catch (oauthFetchErr) {
     throw createOutreachDispatchError_(
-      'Microsoft 365 OAuth authentication failed for "' + clientName + '": ' +
+      'Microsoft 365 OAuth authentication failed for "' + clientName + '" (' + oauthTimeoutSec + 's limit): ' +
       String(oauthFetchErr && oauthFetchErr.message ? oauthFetchErr.message : oauthFetchErr),
       false
     );

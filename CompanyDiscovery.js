@@ -19,6 +19,7 @@
  *    - Stage 3 (Primary AI): Evaluates, scores (0-100), synthesizes triggers &
  *      fills gaps in one call—disabling redundant AI web_search/grounding when
  *      Search API already supplied live web results, and enabling it when needed.
+ *    - Bounded 30s REST timeouts across all B2B & Search APIs + 220s AI batch deadline.
  * 2. Out-of-Credits Auto-Bypass: Circuit-breaks exhausted optional Search/B2B
  *    services, logs OUT_OF_CREDITS_BYPASS / SERVICE_BYPASSED to canonical 6-col
  *    Execution Logs, sends 6h cooldown email alerts, and never halts.
@@ -27,6 +28,9 @@
  *    & Grounded Citations ("Research Evidence"), strictly honoring dropdown rules.
  * ============================================================================
  */
+
+const DISCOVERY_REST_TIMEOUT_SECONDS_ = 30;
+const DISCOVERY_AI_BATCH_BUDGET_MS_ = 220000;
 
 /**
  * Helper: Identifies whether clientName explicitly names the local agency ("Growth Target").
@@ -414,7 +418,7 @@ function resolveDiscoveryB2bPlan_(ss, config, runtimeState) {
 }
 
 /**
- * Runs $0.00 pre-flight account/credit checks on Search API and B2B DB providers before spending.
+ * Runs $0.00 read-only account/credit checks on Search API and B2B DB providers before spending.
  */
 function runDiscoveryServiceCreditChecks_(ss, config, runtimeState, b2bPlan) {
   const campaignId = config.id;
@@ -617,6 +621,7 @@ function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
       contentType: 'application/json',
       headers: { 'x-api-key': apiKey, Accept: 'application/json' },
       payload: JSON.stringify(payload),
+      timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_,
       muteHttpExceptions: true
     });
     const code = res.getResponseCode();
@@ -644,8 +649,8 @@ function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
       }
     }
   } catch (netErr) {
-    logDiscoveryB2bUsage_(campaignId, clientName, 'Apollo Company Search', 'ApolloCompanySearch', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), '');
-    handleDiscoveryServiceBypass_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloCompanySearch network error: ' + netErr.message, false);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Apollo Company Search', 'ApolloCompanySearch', 500, 0, 0, 'ERROR', 'Network/Timeout error: ' + netErr.message.slice(0, 150), '');
+    handleDiscoveryServiceBypass_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloCompanySearch network/timeout error: ' + netErr.message, false);
     return [];
   }
 
@@ -716,13 +721,14 @@ function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState) {
         query: nlQuery,
         limit: Math.min(100, Math.max(10, targetCount))
       }),
+      timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_,
       muteHttpExceptions: true
     });
     code = res.getResponseCode();
     text = res.getContentText() || '';
   } catch (netErr) {
-    logDiscoveryB2bUsage_(campaignId, clientName, 'Hunter Discover', 'HunterDiscover', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), '');
-    handleDiscoveryServiceBypass_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDiscover network error: ' + netErr.message, false);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Hunter Discover', 'HunterDiscover', 500, 0, 0, 'ERROR', 'Network/Timeout error: ' + netErr.message.slice(0, 150), '');
+    handleDiscoveryServiceBypass_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDiscover network/timeout error: ' + netErr.message, false);
     return [];
   }
 
@@ -846,13 +852,14 @@ function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
       contentType: 'application/json',
       headers: { 'X-Api-Key': apiKey, Accept: 'application/json' },
       payload: JSON.stringify(body),
+      timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_,
       muteHttpExceptions: true
     });
     code = res.getResponseCode();
     text = res.getContentText() || '';
   } catch (netErr) {
-    logDiscoveryB2bUsage_(campaignId, clientName, 'PDL Company', 'PdlCompanySearch', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), reservationId);
-    handleDiscoveryServiceBypass_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlCompanySearch network error: ' + netErr.message, false);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'PDL Company', 'PdlCompanySearch', 500, 0, 0, 'ERROR', 'Network/Timeout error: ' + netErr.message.slice(0, 150), reservationId);
+    handleDiscoveryServiceBypass_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlCompanySearch network/timeout error: ' + netErr.message, false);
     return [];
   }
 
@@ -926,13 +933,14 @@ function callCustomB2bCompanySearch_(apiKey, endpointUrl, config, targetCount, e
         limit: Math.min(25, Math.max(1, targetCount)),
         excludedDomains: excludedDomains || []
       }),
+      timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_,
       muteHttpExceptions: true
     });
     code = res.getResponseCode();
     text = res.getContentText() || '';
   } catch (netErr) {
-    logDiscoveryB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bCompanySearch', 500, 0, 0, 'ERROR', 'Network error: ' + netErr.message.slice(0, 150), reservationId);
-    handleDiscoveryServiceBypass_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bCompanySearch network error: ' + netErr.message, false);
+    logDiscoveryB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bCompanySearch', 500, 0, 0, 'ERROR', 'Network/Timeout error: ' + netErr.message.slice(0, 150), reservationId);
+    handleDiscoveryServiceBypass_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bCompanySearch network/timeout error: ' + netErr.message, false);
     return [];
   }
 
@@ -1078,12 +1086,12 @@ function callDiscoverySearchApi_(searchProviderName, apiKey, searchEndpoint, que
     serviceLogName = 'SearchAPI.io';
     const base = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.searchApiIoUrl) ? APP_CONFIG.searchApiIoUrl : 'https://www.searchapi.io/api/v1/search';
     url = base + '?engine=google&q=' + encodeURIComponent(queryText) + '&num=10&hl=en' + (glCode ? ('&gl=' + encodeURIComponent(glCode)) : '');
-    fetchOpts = { method: 'get', headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }, muteHttpExceptions: true };
+    fetchOpts = { method: 'get', headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }, timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_, muteHttpExceptions: true };
   } else if (pLow.indexOf('serpapi') >= 0) {
     serviceLogName = 'SerpApi';
     const base = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serpApiSearchUrl) ? APP_CONFIG.serpApiSearchUrl : 'https://serpapi.com/search.json';
     url = base + '?engine=google&q=' + encodeURIComponent(queryText) + '&num=10&hl=en&api_key=' + encodeURIComponent(apiKey) + (glCode ? ('&gl=' + encodeURIComponent(glCode)) : '');
-    fetchOpts = { method: 'get', muteHttpExceptions: true };
+    fetchOpts = { method: 'get', timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_, muteHttpExceptions: true };
   } else if (pLow.indexOf('custom') >= 0) {
     serviceLogName = 'Custom Search';
     url = searchEndpoint;
@@ -1092,6 +1100,7 @@ function callDiscoverySearchApi_(searchProviderName, apiKey, searchEndpoint, que
       contentType: 'application/json',
       headers: { Authorization: 'Bearer ' + apiKey },
       payload: JSON.stringify({ query: queryText, gl: glCode || '' }),
+      timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_,
       muteHttpExceptions: true
     };
   } else {
@@ -1099,7 +1108,7 @@ function callDiscoverySearchApi_(searchProviderName, apiKey, searchEndpoint, que
     url = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.serperSearchUrl) ? APP_CONFIG.serperSearchUrl : 'https://google.serper.dev/search';
     const payload = { q: queryText, num: 10, hl: 'en' };
     if (glCode) payload.gl = glCode;
-    fetchOpts = { method: 'post', contentType: 'application/json', headers: { 'X-API-KEY': apiKey }, payload: JSON.stringify(payload), muteHttpExceptions: true };
+    fetchOpts = { method: 'post', contentType: 'application/json', headers: { 'X-API-KEY': apiKey }, payload: JSON.stringify(payload), timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_, muteHttpExceptions: true };
   }
 
   const reserveUsd = (typeof calculateApiCost_ === 'function')
@@ -1120,13 +1129,13 @@ function callDiscoverySearchApi_(searchProviderName, apiKey, searchEndpoint, que
       logApiUsage_({
         campaignId: campaignId, clientName: clientName, serviceName: serviceLogName,
         operation: opLabel || 'DiscoveryGoogleSearch', httpStatus: 500, inputUnits: 0, outputUnits: 0,
-        status: 'ERROR', details: 'Network error: ' + netErr.toString().slice(0, 150), modelName: serviceLogName,
+        status: 'ERROR', details: 'Network/Timeout error: ' + netErr.toString().slice(0, 150), modelName: serviceLogName,
         reservationId: reservationId
       });
     } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
       releaseApiBudgetReservation_(campaignId, clientName, reservationId);
     }
-    handleDiscoveryServiceBypass_(runtimeState, serviceLogName, clientName, campaignId, (opLabel || 'Search') + ' bypassed (Network error: ' + netErr.message.slice(0, 120) + ')', false);
+    handleDiscoveryServiceBypass_(runtimeState, serviceLogName, clientName, campaignId, (opLabel || 'Search') + ' bypassed (Network/Timeout error: ' + netErr.message.slice(0, 120) + ')', false);
     return [];
   }
 
@@ -1257,6 +1266,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
   let resolvedClientName = '';
 
   try {
+    const batchDeadlineMs = Date.now() + DISCOVERY_AI_BATCH_BUDGET_MS_;
     const activeCampaignId = resolvedCampaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
     if (!activeCampaignId) {
       return { success: false, message: 'No Campaign ID provided and no Active Campaign is selected. Save or select a campaign first.' };
@@ -1350,7 +1360,9 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       prompt: prompt,
       enableWebSearch: useAiWebSearch,
       json: true,
-      operation: 'CompanyDiscovery'
+      operation: 'CompanyDiscovery',
+      deadlineMs: batchDeadlineMs,
+      spreadsheet: spreadsheet
     });
 
     const groundingWarn = checkAndLogDiscoveryGroundingBypass_(spreadsheet, config, provider, aiResponse, useAiWebSearch, runtimeState);
@@ -1456,6 +1468,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
   let resolvedClientName = '';
 
   try {
+    const batchDeadlineMs = Date.now() + DISCOVERY_AI_BATCH_BUDGET_MS_;
     const activeCampaignId = getActiveCampaignId_(spreadsheet, ui) || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
     if (!activeCampaignId) {
       const noCampMsg = 'No Active Campaign is selected. Save or select a campaign in the Control Panel first.';
@@ -1556,7 +1569,9 @@ function runCompanyDiscoveryForSelectedCampaign() {
       prompt: prompt,
       enableWebSearch: useAiWebSearch,
       json: true,
-      operation: 'CompanyDiscovery'
+      operation: 'CompanyDiscovery',
+      deadlineMs: batchDeadlineMs,
+      spreadsheet: spreadsheet
     });
 
     const groundingWarn = checkAndLogDiscoveryGroundingBypass_(spreadsheet, config, provider, aiResponse, useAiWebSearch, runtimeState);
@@ -1764,6 +1779,28 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
 }
 
 /**
+ * Safely extracts JSON from standalone OpenAI Chat Completions text if AIProvider.js is absent.
+ */
+function parseDiscoveryJsonSafely_(rawText) {
+  let clean = String(rawText || '').trim();
+  if (!clean) return null;
+  const fence = clean.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence && fence[1]) clean = fence[1].trim();
+  try {
+    return JSON.parse(clean);
+  } catch (e) {
+    const firstBrace = clean.indexOf('{');
+    const lastBrace = clean.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(clean.slice(firstBrace, lastBrace + 1));
+      } catch (nestedErr) {}
+    }
+    return null;
+  }
+}
+
+/**
  * Resilient AI Router honoring ApiTracker budget guardrails and strict client key routing
  */
 function executeAiDiscoveryCall_(options) {
@@ -1779,7 +1816,7 @@ function executeAiDiscoveryCall_(options) {
       const text = rawOpenAi && rawOpenAi.choices && rawOpenAi.choices[0] && rawOpenAi.choices[0].message
         ? rawOpenAi.choices[0].message.content
         : '{}';
-      return { text: text, json: JSON.parse(text), citations: [], raw: rawOpenAi };
+      return { text: text, json: parseDiscoveryJsonSafely_(text), citations: [], raw: rawOpenAi };
     }
     throw new Error('OpenAIProvider / AIProvider not loaded.');
   }
