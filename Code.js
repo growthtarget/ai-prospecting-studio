@@ -1290,26 +1290,6 @@ function findPersonaMapperSettingsSheet(ss) {
 }
 
 /**
- * Client-scoped API Key resolver.
- * Delegates to resolveClientScopedSecret_ (Script Properties only, fail-closed on unresolved ownership).
- */
-function getStudioApiKey(provider, context) {
-  const norm = String(provider || '').toUpperCase();
-  const baseKey = (norm.indexOf('OPENAI') >= 0 || norm.indexOf('GPT') >= 0)
-    ? 'OPENAI_API_KEY'
-    : 'GEMINI_API_KEY';
-
-  const res = resolveClientScopedSecret_([baseKey], context || {}, {
-    throwOnMissing: false
-  });
-  return res.key || '';
-}
-
-function getApiKey(provider, context) {
-  return getStudioApiKey(provider, context);
-}
-
-/**
  * Opens the Campaign Control Panel sidebar and pre-loads campaigns, clients, and configuration.
  */
 function showPersonaMapperControlPanel() {
