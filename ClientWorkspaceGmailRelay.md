@@ -1,14 +1,270 @@
-How to Apply (For Any External Google Workspace Client Using Gmail Relay)
+\# Client Google Workspace Gmail Relay — Setup \& Upgrade Guide (v2.4)
 
-1. Open the client's standalone Relay project at https://script.google.com inside the client's Google Workspace account (and store the updated template in your repo as ClientGmailRelay.gs).
 
-2\. Replace all code in Code.gs with the complete script above and click Save.
 
-3\. Run authorizeRelayPermissions once from the top toolbar if Apps Script asks to verify scopes.
+> \\\*\\\*Who uses which part?\\\*\\\*
 
-4\. Click Deploy → Manage deployments → Edit (pencil icon) → Version: New version → Deploy (keeps the exact same /exec URL in your master Script Properties).
+> \\\* \\\*\\\*Part A (Client Instructions):\\\*\\\* Send this section to your client (or walk through it together on a 10-minute screen share). Your client keeps full ownership of their mailbox and never shares their Google password.
 
-5\. (Security Reminder) Keep RELAY\_SECRET strictly in Script Properties (never in Google Sheets cells), and restrict Editor access on your master Google Sheet strictly to trusted agency admins.
+> \\\* \\\*\\\*Parts B \\\& C (Agency Internal Checklist):\\\*\\\* For you only inside \\\*\\\*AI Prospecting Studio\\\*\\\*. Never share your master Google Sheet or master Apps Script access with external clients.
+
+
+
+\---
+
+
+
+\## PART A — FOR THE CLIENT: Connect Your Google Workspace Mailbox (10 Minutes)
+
+
+
+\### Why this is safe
+
+This small script lives inside \*\*your own\*\* Google account. It only lets the prospecting system create drafts, send approved campaign emails from your mailbox, and check for bounces or replies from campaign contacts—protected by a private passphrase (`RELAY\\\_SECRET`) that you control. It never exposes your Google password or unrelated inbox threads.
+
+
+
+\### Step 1: Sign in to the Right Google Account
+
+1\. Open a \*\*dedicated Chrome profile\*\* or \*\*Incognito window\*\* (this prevents Google from mixing up personal and work Gmail accounts).
+
+2\. Sign in with the exact Google Workspace email address that will send outreach (for example: `email@clientdomain.com`).
+
+
+
+\### Step 2: Open or Create the Apps Script Project
+
+1\. Go to \*\*\[https://script.google.com](https://script.google.com)\*\*.
+
+2\. \*\*If setting up for the first time:\*\* Click \*\*New project\*\* (top-left), click the title (`Untitled project`), and rename it to:
+
+&#x20;  `<ClientName> Gmail Relay`
+
+3\. \*\*If upgrading an existing relay:\*\* Open your existing `<ClientName> Gmail Relay` project.
+
+
+
+\### Step 3: Paste the Relay Code (`v2.4`)
+
+1\. Delete all existing code inside `Code.gs`.
+
+2\. Paste the complete \*\*`ClientGmailRelay.gs` (v2.4)\*\* code provided by your agency (make sure no plain-text instructions are pasted above the opening `/\\\*\\\*` comment block).
+
+3\. Click \*\*Save\*\* (`Ctrl + S` on Windows / `Cmd + S` on Mac).
+
+
+
+\### Step 4: Set Your Private Passphrase (`RELAY\\\_SECRET`)
+
+1\. On the left sidebar, click \*\*Project Settings\*\* (the gear icon ⚙️).
+
+2\. Scroll down to \*\*Script Properties\*\* and click \*\*Add script property\*\* \*(if upgrading, verify your existing `RELAY\\\_SECRET` is still there)\*:
+
+&#x20;  \* \*\*Property:\*\* `RELAY\\\_SECRET`
+
+&#x20;  \* \*\*Value:\*\* Create a strong random passphrase — \*\*minimum 16 characters\*\* (`32+` recommended), for example:
+
+&#x20;    `clientname-relay-9f8e7d6c5b4a3210-secure`
+
+&#x20;  \* \*(Important: Do not use placeholder text like `PASTE\\\_...`, `Protected`, or `Configured in Script Properties` — the relay will reject placeholders.)\*
+
+3\. Click \*\*Save script properties\*\* and copy this passphrase temporarily for Step 7.
+
+
+
+\### Step 5: Authorize Gmail Permissions
+
+1\. Return to the \*\*Editor\*\* (`< >` icon on the left sidebar).
+
+2\. In the top toolbar dropdown (next to \*\*Debug\*\*), select \*\*`authorizeRelayPermissions`\*\* and click \*\*Run\*\*.
+
+3\. When Google asks for permission:
+
+&#x20;  \* Select your Workspace account (`email@clientdomain.com`).
+
+&#x20;  \* If you see an \*"App isn't verified"\* screen (normal for your own private script), click \*\*Advanced\*\* → \*\*Go to `<ClientName> Gmail Relay` (unsafe)\*\* → \*\*Allow\*\*.
+
+4\. Confirm the \*\*Execution log\*\* at the bottom says:
+
+&#x20;  `Gmail Draft, Alias, Send \\\& Deliverability Read permissions authorized for: email@clientdomain.com`
+
+
+
+\### Step 6: Deploy (or Publish New Version) as a Web App
+
+\* \*\*If this is a first-time setup:\*\*
+
+&#x20; 1. Click \*\*Deploy\*\* → \*\*New deployment\*\* (top-right).
+
+&#x20; 2. Next to \*\*Select type\*\*, click the gear icon ⚙️ and choose \*\*Web app\*\*.
+
+&#x20; 3. Fill in:
+
+&#x20;    \* \*\*Description:\*\* `v2.4 Relay`
+
+&#x20;    \* \*\*Execute as:\*\* \*\*Me (`email@clientdomain.com`)\*\* \*(so drafts, sends, and bounce/reply checks run inside your mailbox)\*
+
+&#x20;    \* \*\*Who has access:\*\* \*\*Anyone\*\* \*(required so the prospecting server can connect over HTTPS using your `RELAY\\\_SECRET`)\*
+
+&#x20; 4. Click \*\*Deploy\*\* and copy the \*\*Web app URL\*\* (starts with `https://script.google.com/macros/s/.../exec`).
+
+
+
+\* \*\*If upgrading an existing deployment (keeps the exact same `/exec` URL):\*\*
+
+&#x20; 1. Click \*\*Deploy\*\* → \*\*Manage deployments\*\*.
+
+&#x20; 2. Click the \*\*Edit\*\* (pencil icon ✏️) on your active Web app deployment.
+
+&#x20; 3. Change \*\*Version\*\* to \*\*New version\*\* and set \*\*Description\*\* to `v2.4 Relay`.
+
+&#x20; 4. Click \*\*Deploy\*\*. \*(Important: simply clicking Save in the Editor does NOT update the live Web app until you publish a \*\*New version\*\* here!)\*
+
+
+
+\*(Optional quick check: Opening the `/exec` URL in your browser should show `"ok": true, "service": "Client Gmail Relay (v2.4)"`.)\*
+
+
+
+\### Step 7: Send These 2 Items Securely to Your Agency
+
+Share only these two items securely (ideally via a password manager or encrypted message—avoid sending secrets over unencrypted email if possible):
+
+1\. \*\*The Web app `/exec` URL\*\* (from Step 6)
+
+2\. \*\*The `RELAY\\\_SECRET` passphrase\*\* (from Step 4)
+
+
+
+\*(Note: If you want to send from an alternate alias on your Workspace account rather than your main inbox, make sure that alias is already verified under \*\*Gmail Settings → Accounts → Send mail as\*\*.)\*
+
+
+
+\---
+
+
+
+\## PART B — AGENCY INTERNAL: Connect the Relay in AI Prospecting Studio
+
+
+
+\### 1. Ensure the Client Exists \& Is Active
+
+1\. Open your master Google Sheet (\*\*AI Prospecting Studio\*\*) in a dedicated agency Chrome profile.
+
+2\. Open \*\*🎯 AI Prospecting Studio → 🚀 Open Campaign Control Panel\*\*.
+
+3\. Under \*\*Client / Owner\*\*, select the client (or add them via \*\*`\\\[ + Add New Client... ]`\*\*). Confirm their status in \*\*`Lists \\\& Settings`\*\* is \*\*`Active`\*\*.
+
+
+
+\### 2. Add Client-Isolated Keys in Master Script Properties
+
+1\. In your master Google Sheet, open \*\*Extensions → Apps Script\*\*.
+
+2\. Click \*\*Project Settings (⚙️) → Script Properties → Edit script properties\*\*.
+
+3\. Replace `<CLIENTNAME>` with the uppercase underscore version of the client's name from `Lists \\\& Settings` (for example, `Pilot Acme` → `CLIENT\\\_PILOT\\\_ACME\\\_`):
+
+
+
+| Property | Value |
+
+| :--- | :--- |
+
+| `CLIENT\\\_<CLIENTNAME>\\\_GMAIL\\\_RELAY\\\_URL` | The client's Web app `/exec` URL (`https://script.google.com/macros/s/.../exec`) |
+
+| `CLIENT\\\_<CLIENTNAME>\\\_GMAIL\\\_RELAY\\\_SECRET` | The exact same `RELAY\\\_SECRET` passphrase set in Part A |
+
+| `CLIENT\\\_<CLIENTNAME>\\\_CASL\\\_MAILING\\\_ADDRESS` \*(Optional)\* | Client's physical business mailing address for the CASL opt-out footer (if different from agency default) |
+
+
+
+4\. Click \*\*Save script properties\*\*.
+
+
+
+> \\\*\\\*Security Reminder:\\\*\\\* Keep all `RELAY\\\_SECRET`, `CLIENT\\\_\\\*`, and API keys strictly inside \\\*\\\*Script Properties\\\*\\\* (never plain text in Google Sheets cells), and restrict \\\*\\\*Editor\\\*\\\* access on your master Google Sheet strictly to trusted agency administrators (because Sheet Editors can open Apps Script and view Script Properties).
+
+
+
+\### 3. Configure the Client's Campaign \& Run `$0.00` Audit
+
+1\. Return to the spreadsheet and open \*\*🎯 AI Prospecting Studio → 🚀 Open Campaign Control Panel\*\*.
+
+2\. Select the client under \*\*Client / Owner\*\*, then select (or create) their campaign.
+
+&#x20;  \* Check the \*\*`Agent Settings`\*\* tab: `CLIENT\\\_<CLIENTNAME>\\\_GMAIL\\\_RELAY\\\_URL` should show \*\*`Configured in Script Properties (Protected)`\*\* \*(if only one of `\\\_URL` or `\\\_SECRET` is set, it shows incomplete/missing)\*.
+
+3\. In \*\*Section 5 (Search, B2B DB, Verifier \& Sender)\*\*:
+
+&#x20;  \* \*\*Email Dispatch Channel:\*\* Choose \*\*`Workspace Gmail (Drafts Only)`\*\* \*(recommended first)\* or \*\*`Google Workspace (Drafts Only)`\*\* — or the \*\*`(Direct Send)`\*\* equivalent when ready for live sending.
+
+&#x20;  \* \*\*Sender Email \& Reply-To Email:\*\* Enter `email@clientdomain.com` \*(if using a different alias, confirm it is verified in the client's Gmail Settings; otherwise v2.4 safely falls back to the primary mailbox during draft creation)\*.
+
+4\. Click \*\*💾 Save Campaign Settings\*\*.
+
+5\. Click \*\*🩺 Test Connections \& Budget ($0.00 Dry-Run)\*\* and confirm the Relay \& Sender checks pass before running outreach.
+
+
+
+\---
+
+
+
+\## PART C — AGENCY INTERNAL: Test \& Verify Drafts, Direct Send \& Deliverability
+
+
+
+\### 1. Test Safe Review Drafts First
+
+1\. In \*\*`Prospect Review Queue`\*\*, mark 1–2 test prospect rows as \*\*`Approved`\*\* (using \*\*✅ Approve Selected Prospect\*\*).
+
+2\. Click \*\*🎯 AI Prospecting Studio → 📝 Create Outreach Drafts (Safe Review)\*\* and confirm.
+
+3\. Verify in \*\*`Prospect Review Queue`\*\*:
+
+&#x20;  \* \*\*Send Status:\*\* `Draft Created in Gmail` / `Draft Created`
+
+&#x20;  \* \*\*Dispatch Mode (Col AT):\*\* `Workspace Gmail (Drafts Only)` \*(or `Google Workspace (Drafts Only)`)\*
+
+&#x20;  \* \*\*Thread / Message ID (Col AU):\*\* Populated with the client Relay's `draftId`
+
+&#x20;  \* \*\*Draft Created At (Col AV):\*\* Timestamp recorded
+
+&#x20;  \* \*\*Send Error:\*\* Blank/cleared
+
+4\. Have the client check `email@clientdomain.com` → \*\*Gmail → Drafts\*\* to verify the subject, body, Sender Name, Reply-To, and CASL opt-out footer look right.
+
+
+
+\### 2. Verify Direct Send \& Duplicate-Send Protection
+
+\* When ready for live sending (`Direct Send` mode via \*\*✉️ Send Approved Outreach Emails\*\*):
+
+&#x20; \* Normal sends log \*\*`Sent`\*\* inline in \*\*`EmailEvents`\*\* with the captured `Message-ID` / `draftId`.
+
+&#x20; \* \*\*Built-in v2.4 Safety:\*\* `ClientGmailRelay.gs` strictly separates draft creation from `.send()`. Alias fallback only runs before sending begins; once `.send()` is called, any unexpected error returns an explicit `ambiguous` error without internally retrying—preventing duplicate emails from ever being sent silently.
+
+
+
+\### 3. Verify Deliverability Sync \& Opt-Out Reply Guard (v2.4)
+
+1\. Confirm \*\*🎯 AI Prospecting Studio → ⏱️ Enable Hourly Deliverability Sync\*\* is active \*(or run \*\*🔄 Sync Email Deliverability Events\*\* / \*\*⚡ Sync Events\*\* in Control Panel Section 6 on demand)\*.
+
+2\. Confirm \*\*`EmailEvents`\*\* and \*\*`Email Deliverability`\*\* track:
+
+&#x20;  \* \*\*Manual Draft Sends:\*\* Drafts sent manually from the client's Gmail Drafts folder are detected via `GmailApp.getDrafts()`, promoted to `Sent` in `Prospect Review Queue`, and logged in `EmailEvents`.
+
+&#x20;  \* \*\*Delivery \& Bounces:\*\* Messages with no bounce after 4 hours confirm as \*\*`Delivered`\*\*; verified SMTP bounces log as \*\*`Hard`\*\* or \*\*`Soft`\*\* (and `Hard` bounces auto-suppress into `Lists \\\& Settings` under \*\*`Suppression - Email`\*\*).
+
+&#x20;  \* \*\*Replies \& Opt-Out Guard (v2.4):\*\* Replies from tracked recipients strip quoted threads, mobile signatures, and CASL footers into a clean `bodySnippet` (max 500 chars) + `inReplyTo`, so `"Unsubscribe"` / `"Opt out"` replies auto-suppress into `Lists \\\& Settings` under \*\*`Suppression - Opt-Out Email`\*\* without false positives from your quoted footer.
+
+
+
+
+
+\---
 
 
 
@@ -42,19 +298,23 @@ How to Apply (For Any External Google Workspace Client Using Gmail Relay)
 
 &#x20;\*   Draft-to-Sent promotions via GmailApp.getDrafts() lookup.
 
-&#x20;\* - Direct Send ("sendEmail"): Sends immediately from the client's Workspace
+&#x20;\* - Direct Send ("sendEmail"): Creates the draft first (allowing deterministic
 
-&#x20;\*   mailbox and returns draftId, messageId, threadId, and RFC Message-ID.
+&#x20;\*   pre-send alias fallback ONLY before send() is called), then sends once via
 
-&#x20;\* - Deliverability Event Polling ("pollEvents"): Reports manual draft
+&#x20;\*   draft.send() with zero automatic internal retries on ambiguous send errors.
 
-&#x20;\*   promotions, verified SMTP DSN bounces (Hard/Soft), and replies strictly
+&#x20;\* - Deliverability Event Polling ("pollEvents"): Paginates manual draft
 
-&#x20;\*   from tracked campaign recipients (authenticated via RELAY\_SECRET),
+&#x20;\*   promotions (no 50-draft cap), verified SMTP DSN bounces (Hard/Soft), and
 
-&#x20;\*   including a safe `bodySnippet` (new reply text only, stripped of quoted
+&#x20;\*   replies strictly from tracked campaign recipients within a bounded \~18s
 
-&#x20;\*   threads and CASL footers, max 500 chars) for Opt-Out Reply Guard support.
+&#x20;\*   budget (returning `partial` + `nextCursor` if more pages remain), including
+
+&#x20;\*   a safe `bodySnippet` (new reply text only, stripped of quoted threads and
+
+&#x20;\*   CASL footers, max 500 chars) for Opt-Out Reply Guard support.
 
 &#x20;\*
 
@@ -100,6 +360,18 @@ How to Apply (For Any External Google Workspace Client Using Gmail Relay)
 
 
 
+const RELAY\_POLL\_DEFAULT\_BUDGET\_MS\_ = 18000; // Leaves safe margin under master's 30s HTTP timeout
+
+const RELAY\_POLL\_MIN\_BUDGET\_MS\_ = 5000;
+
+const RELAY\_POLL\_MAX\_BUDGET\_MS\_ = 22000;
+
+const RELAY\_POLL\_PAGE\_SIZE\_ = 25;
+
+const RELAY\_REPLY\_RECIPIENT\_CHUNK\_SIZE\_ = 15;
+
+
+
 function doGet() {
 
 &#x20; return ContentService
@@ -142,13 +414,13 @@ function doPost(e) {
 
 
 
-&#x20;   if (!expectedSecret || expectedSecret.length < 16) {
+&#x20;   if (!isValidRelaySecretValue\_(expectedSecret)) {
 
 &#x20;     return jsonResponse\_({
 
 &#x20;       success: false,
 
-&#x20;       error: 'RELAY\_SECRET is not configured in client Script Properties (minimum 16 characters).'
+&#x20;       error: 'RELAY\_SECRET is not configured properly in client Script Properties (minimum 16 characters, non-placeholder).'
 
 &#x20;     });
 
@@ -220,41 +492,27 @@ function doPost(e) {
 
 &#x20;   const mailOptions = resolved.mailOptions;
 
-&#x20;   let effectiveSenderEmail = resolved.effectiveSenderEmail;
-
-&#x20;   let aliasFallback = resolved.aliasFallback;
-
 
 
 &#x20;   if (action === 'createDraft') {
 
-&#x20;     let draft;
+&#x20;     const staged = createRelayDraftWithSafeAliasFallback\_(
 
-&#x20;     try {
+&#x20;       to,
 
-&#x20;       draft = GmailApp.createDraft(to, subject, body, mailOptions);
+&#x20;       subject,
 
-&#x20;     } catch (aliasErr) {
+&#x20;       body,
 
-&#x20;       // Fallback without 'from' if senderEmail is an unverified alias on this Workspace account
+&#x20;       mailOptions,
 
-&#x20;       if (mailOptions.from) {
+&#x20;       primaryMailbox,
 
-&#x20;         delete mailOptions.from;
+&#x20;       resolved.effectiveSenderEmail,
 
-&#x20;         effectiveSenderEmail = primaryMailbox;
+&#x20;       resolved.aliasFallback
 
-&#x20;         aliasFallback = true;
-
-&#x20;         draft = GmailApp.createDraft(to, subject, body, mailOptions);
-
-&#x20;       } else {
-
-&#x20;         throw aliasErr;
-
-&#x20;       }
-
-&#x20;     }
+&#x20;     );
 
 
 
@@ -264,17 +522,17 @@ function doPost(e) {
 
 &#x20;       action: 'createDraft',
 
-&#x20;       draftId: draft.getId(),
+&#x20;       draftId: staged.draft.getId(),
 
 &#x20;       mailbox: primaryMailbox,
 
-&#x20;       senderEmail: effectiveSenderEmail,
+&#x20;       senderEmail: staged.effectiveSenderEmail,
 
 &#x20;       replyTo: mailOptions.replyTo || primaryMailbox,
 
 &#x20;       senderName: senderName || 'Default',
 
-&#x20;       aliasFallback: aliasFallback
+&#x20;       aliasFallback: staged.aliasFallback
 
 &#x20;     });
 
@@ -284,51 +542,81 @@ function doPost(e) {
 
 &#x20;   if (action === 'sendEmail') {
 
-&#x20;     let draftToSend = null;
+&#x20;     // Step 1: Stage draft first. Alias fallback is ONLY permitted on deterministic
+
+&#x20;     // pre-send draft creation failures BEFORE .send() is ever invoked.
+
+&#x20;     const staged = createRelayDraftWithSafeAliasFallback\_(
+
+&#x20;       to,
+
+&#x20;       subject,
+
+&#x20;       body,
+
+&#x20;       mailOptions,
+
+&#x20;       primaryMailbox,
+
+&#x20;       resolved.effectiveSenderEmail,
+
+&#x20;       resolved.aliasFallback
+
+&#x20;     );
+
+
+
+&#x20;     const draftToSend = staged.draft;
+
+&#x20;     const effectiveSenderEmail = staged.effectiveSenderEmail;
+
+&#x20;     const aliasFallback = staged.aliasFallback;
+
+&#x20;     const draftId = draftToSend ? draftToSend.getId() : '';
+
+
+
+&#x20;     // Step 2: Send once. Any exception thrown during/after .send() is ambiguous
+
+&#x20;     // because Gmail may have already dispatched the message — never retry automatically.
 
 &#x20;     let sentMsg = null;
 
-
-
 &#x20;     try {
-
-&#x20;       draftToSend = GmailApp.createDraft(to, subject, body, mailOptions);
 
 &#x20;       sentMsg = draftToSend.send();
 
-&#x20;     } catch (sendAliasErr) {
+&#x20;     } catch (sendErr) {
 
-&#x20;       if (mailOptions.from) {
+&#x20;       return jsonResponse\_({
 
-&#x20;         // Clean up any unsent draft before retrying with the primary mailbox
+&#x20;         success: false,
 
-&#x20;         if (draftToSend) {
+&#x20;         ambiguous: true,
 
-&#x20;           try { draftToSend.deleteDraft(); } catch (delErr) {}
+&#x20;         action: 'sendEmail',
 
-&#x20;         }
+&#x20;         draftId: draftId,
 
-&#x20;         delete mailOptions.from;
+&#x20;         mailbox: primaryMailbox,
 
-&#x20;         effectiveSenderEmail = primaryMailbox;
+&#x20;         senderEmail: effectiveSenderEmail,
 
-&#x20;         aliasFallback = true;
+&#x20;         replyTo: mailOptions.replyTo || primaryMailbox,
 
-&#x20;         draftToSend = GmailApp.createDraft(to, subject, body, mailOptions);
+&#x20;         senderName: senderName || 'Default',
 
-&#x20;         sentMsg = draftToSend.send();
+&#x20;         aliasFallback: aliasFallback,
 
-&#x20;       } else {
+&#x20;         error: 'Ambiguous send result after calling draft.send() (no automatic retry performed): ' +
 
-&#x20;         throw sendAliasErr;
+&#x20;           (sendErr \&\& sendErr.message ? sendErr.message : String(sendErr))
 
-&#x20;       }
+&#x20;       });
 
 &#x20;     }
 
 
-
-&#x20;     const draftId = draftToSend ? draftToSend.getId() : '';
 
 &#x20;     let messageId = '';
 
@@ -409,6 +697,100 @@ function doPost(e) {
 &#x20;   return jsonResponse\_({ success: false, error: err \&\& err.message ? err.message : String(err) });
 
 &#x20; }
+
+}
+
+
+
+function isValidRelaySecretValue\_(val) {
+
+&#x20; const s = String(val || '').trim();
+
+&#x20; if (!s || s.length < 16) return false;
+
+&#x20; const upper = s.toUpperCase();
+
+&#x20; if (upper.indexOf('PASTE\_') >= 0 || upper.indexOf('PASTE ') >= 0) return false;
+
+&#x20; if (upper.indexOf('CONFIGURED IN SCRIPT PROPERTIES') >= 0) return false;
+
+&#x20; if (upper.indexOf('(PROTECTED)') >= 0 || (upper.indexOf('PROTECTED') >= 0 \&\& s.length < 35)) return false;
+
+&#x20; if (upper === 'PLACEHOLDER') return false;
+
+&#x20; return true;
+
+}
+
+
+
+function isRelayPreSendAliasError\_(err, fromEmail) {
+
+&#x20; const msg = String((err \&\& err.message) ? err.message : err || '').toLowerCase();
+
+&#x20; if (!msg) return false;
+
+&#x20; if (/(quota|rate\\s\*limit|too many|service invoked too many|timed?\\s\*out|timeout|invalid.\*recipient|recipient.\*invalid)/i.test(msg)) {
+
+&#x20;   return false;
+
+&#x20; }
+
+&#x20; const fromLow = String(fromEmail || '').trim().toLowerCase();
+
+&#x20; if (fromLow \&\& msg.indexOf(fromLow) >= 0) return true;
+
+&#x20; return /(invalid argument|\\bfrom\\b|\\balias\\b|send\[- ]?as|not authorized to send|permission)/i.test(msg);
+
+}
+
+
+
+function createRelayDraftWithSafeAliasFallback\_(to, subject, body, mailOptions, primaryMailbox, initialSenderEmail, initialAliasFallback) {
+
+&#x20; let draft = null;
+
+&#x20; let effectiveSenderEmail = initialSenderEmail;
+
+&#x20; let aliasFallback = Boolean(initialAliasFallback);
+
+
+
+&#x20; try {
+
+&#x20;   draft = GmailApp.createDraft(to, subject, body, mailOptions);
+
+&#x20; } catch (draftErr) {
+
+&#x20;   if (mailOptions.from \&\& isRelayPreSendAliasError\_(draftErr, mailOptions.from)) {
+
+&#x20;     delete mailOptions.from;
+
+&#x20;     effectiveSenderEmail = primaryMailbox;
+
+&#x20;     aliasFallback = true;
+
+&#x20;     draft = GmailApp.createDraft(to, subject, body, mailOptions);
+
+&#x20;   } else {
+
+&#x20;     throw draftErr;
+
+&#x20;   }
+
+&#x20; }
+
+
+
+&#x20; return {
+
+&#x20;   draft: draft,
+
+&#x20;   effectiveSenderEmail: effectiveSenderEmail,
+
+&#x20;   aliasFallback: aliasFallback
+
+&#x20; };
 
 }
 
@@ -560,17 +942,51 @@ function resolveRelayMailOptions\_(senderName, senderEmail, replyTo, primaryMail
 
 
 
+function normalizeRelayPollCursor\_(rawCursor) {
+
+&#x20; const cur = (rawCursor \&\& typeof rawCursor === 'object') ? rawCursor : {};
+
+&#x20; const validStages = { drafts: true, bounces: true, replies: true };
+
+&#x20; const stage = validStages\[cur.stage] ? cur.stage : 'drafts';
+
+&#x20; return {
+
+&#x20;   stage: stage,
+
+&#x20;   draftIndex: Math.max(0, parseInt(cur.draftIndex, 10) || 0),
+
+&#x20;   bounceStart: Math.max(0, parseInt(cur.bounceStart, 10) || 0),
+
+&#x20;   recipChunkIndex: Math.max(0, parseInt(cur.recipChunkIndex, 10) || 0),
+
+&#x20;   replyStart: Math.max(0, parseInt(cur.replyStart, 10) || 0)
+
+&#x20; };
+
+}
+
+
+
 /\*\*
 
 &#x20;\* Polls the client's Gmail mailbox strictly for:
 
-&#x20;\* 1. Tracked draftIds that have been manually sent by the user (using GmailApp.getDrafts() lookup).
+&#x20;\* 1. All tracked draftIds manually sent by the user (checking every tracked draft via
 
-&#x20;\* 2. Verified DSN/NDR bounce notices (skipping outbound messages in the same thread).
+&#x20;\*    GmailApp.getDrafts() lookup, without slicing to 50).
 
-&#x20;\* 3. Replies strictly from tracked campaign recipient addresses, returning a privacy-safe
+&#x20;\* 2. Verified DSN/NDR bounce notices (paginated across all matching threads).
 
-&#x20;\*    `bodySnippet` (new reply text only, stripped of quoted threads and CASL footers).
+&#x20;\* 3. Replies strictly from tracked campaign recipient addresses (paginated per chunk),
+
+&#x20;\*    returning a privacy-safe `bodySnippet` (new reply text only, stripped of quoted
+
+&#x20;\*    threads and CASL footers).
+
+&#x20;\* Enforces an internal runtime cutoff (\~18s default) and returns `partial` + `nextCursor`
+
+&#x20;\* when more pages remain so master never hits its 30s HTTP timeout empty-handed.
 
 &#x20;\*/
 
@@ -578,9 +994,25 @@ function handleRelayPollEvents\_(payload, primaryMailbox, ownInfo) {
 
 &#x20; const lookbackDays = Math.min(Math.max(parseInt(payload.lookbackDays, 10) || 7, 1), 30);
 
-&#x20; const trackedDrafts = Array.isArray(payload.trackedDrafts) ? payload.trackedDrafts.slice(0, 50) : \[];
+&#x20; const trackedDrafts = Array.isArray(payload.trackedDrafts) ? payload.trackedDrafts : \[];
 
 &#x20; const trackedRecipients = Array.isArray(payload.trackedRecipients) ? payload.trackedRecipients : \[];
+
+
+
+&#x20; const rawBudget = parseInt(payload.maxDurationMs, 10);
+
+&#x20; const pollBudgetMs = isFinite(rawBudget) \&\& rawBudget > 0
+
+&#x20;   ? Math.min(RELAY\_POLL\_MAX\_BUDGET\_MS\_, Math.max(RELAY\_POLL\_MIN\_BUDGET\_MS\_, rawBudget))
+
+&#x20;   : RELAY\_POLL\_DEFAULT\_BUDGET\_MS\_;
+
+&#x20; const pollDeadlineMs = Date.now() + pollBudgetMs;
+
+
+
+&#x20; const cursor = normalizeRelayPollCursor\_(payload.cursor);
 
 
 
@@ -610,117 +1042,167 @@ function handleRelayPollEvents\_(payload, primaryMailbox, ownInfo) {
 
 
 
-&#x20; // 1. Check tracked drafts for manual sends using GmailApp.getDrafts() lookup
+&#x20; let searchesPerformed = 0;
 
-&#x20; //    (GmailApp.getDraft(id) throws once a draft is sent, which previously prevented promotion)
+&#x20; let partial = false;
 
-&#x20; if (trackedDrafts.length > 0) {
-
-&#x20;   const activeDraftIdMap = {};
-
-&#x20;   let draftLookupOk = false;
+&#x20; let nextCursor = null;
 
 
 
-&#x20;   try {
+&#x20; // 1. Check ALL tracked drafts for manual sends using GmailApp.getDrafts() lookup
 
-&#x20;     const allDrafts = GmailApp.getDrafts() || \[];
+&#x20; if (cursor.stage === 'drafts') {
 
-&#x20;     for (let d = 0; d < allDrafts.length; d++) {
+&#x20;   if (trackedDrafts.length > 0 \&\& cursor.draftIndex < trackedDrafts.length) {
 
-&#x20;       const id = allDrafts\[d].getId();
+&#x20;     const activeDraftIdMap = {};
 
-&#x20;       if (id) activeDraftIdMap\[id] = true;
+&#x20;     let draftLookupOk = false;
+
+
+
+&#x20;     try {
+
+&#x20;       const allDrafts = GmailApp.getDrafts() || \[];
+
+&#x20;       for (let d = 0; d < allDrafts.length; d++) {
+
+&#x20;         const id = allDrafts\[d].getId();
+
+&#x20;         if (id) activeDraftIdMap\[id] = true;
+
+&#x20;       }
+
+&#x20;       draftLookupOk = true;
+
+&#x20;     } catch (draftListErr) {
+
+&#x20;       draftLookupOk = false;
 
 &#x20;     }
 
-&#x20;     draftLookupOk = true;
 
-&#x20;   } catch (draftListErr) {
 
-&#x20;     draftLookupOk = false;
+&#x20;     if (draftLookupOk) {
+
+&#x20;       for (let i = cursor.draftIndex; i < trackedDrafts.length; i++) {
+
+&#x20;         const draftItem = trackedDrafts\[i];
+
+&#x20;         const draftId = String((draftItem \&\& draftItem.draftId) || '').trim();
+
+&#x20;         const recip = sanitizeRelaySearchEmail\_(draftItem \&\& draftItem.email);
+
+&#x20;         const campId = String((draftItem \&\& draftItem.campaignId) || '').trim();
+
+&#x20;         if (!draftId || !recip || activeDraftIdMap\[draftId]) continue;
+
+
+
+&#x20;         if (searchesPerformed > 0 \&\& Date.now() >= pollDeadlineMs) {
+
+&#x20;           partial = true;
+
+&#x20;           nextCursor = {
+
+&#x20;             stage: 'drafts',
+
+&#x20;             draftIndex: i,
+
+&#x20;             bounceStart: 0,
+
+&#x20;             recipChunkIndex: 0,
+
+&#x20;             replyStart: 0
+
+&#x20;           };
+
+&#x20;           break;
+
+&#x20;         }
+
+
+
+&#x20;         let minSentMs = 0;
+
+&#x20;         const createdRaw = draftItem \&\& (draftItem.createdAt || draftItem.draftCreatedAt);
+
+&#x20;         if (createdRaw) {
+
+&#x20;           const parsedCreated = new Date(createdRaw).getTime();
+
+&#x20;           if (!isNaN(parsedCreated)) {
+
+&#x20;             minSentMs = parsedCreated - 300000; // 5-minute clock skew allowance
+
+&#x20;           }
+
+&#x20;         }
+
+
+
+&#x20;         try {
+
+&#x20;           searchesPerformed++;
+
+&#x20;           const sentThreads = GmailApp.search('in:sent to:' + recip + ' newer\_than:' + lookbackDays + 'd', 0, 5);
+
+&#x20;           const sentMsg = findMatchingSentOutboundMessage\_(sentThreads, recip, ownInfo.ownMap, minSentMs);
+
+&#x20;           if (sentMsg) {
+
+&#x20;             let rfcId = '';
+
+&#x20;             let msgId = '';
+
+&#x20;             let sentDate = new Date();
+
+
+
+&#x20;             msgId = sentMsg.getId() || '';
+
+&#x20;             sentDate = sentMsg.getDate() || new Date();
+
+&#x20;             try { rfcId = sentMsg.getHeader('Message-ID') || ''; } catch (e) {}
+
+
+
+&#x20;             promotedDrafts.push({
+
+&#x20;               draftId: draftId,
+
+&#x20;               campaignId: campId,
+
+&#x20;               recipient: recip,
+
+&#x20;               messageId: rfcId || msgId || draftId,
+
+&#x20;               eventDate: sentDate.toISOString()
+
+&#x20;             });
+
+&#x20;             recipientSet\[recip] = true;
+
+&#x20;           }
+
+&#x20;         } catch (sentSearchErr) {}
+
+&#x20;       }
+
+&#x20;     }
 
 &#x20;   }
 
 
 
-&#x20;   if (draftLookupOk) {
+&#x20;   if (!partial) {
 
-&#x20;     trackedDrafts.forEach(function(draftItem) {
+&#x20;     cursor.stage = 'bounces';
 
-&#x20;       const draftId = String((draftItem \&\& draftItem.draftId) || '').trim();
+&#x20;     cursor.draftIndex = trackedDrafts.length;
 
-&#x20;       const recip = sanitizeRelaySearchEmail\_(draftItem \&\& draftItem.email);
-
-&#x20;       const campId = String((draftItem \&\& draftItem.campaignId) || '').trim();
-
-&#x20;       if (!draftId || !recip || activeDraftIdMap\[draftId]) return;
-
-
-
-&#x20;       let minSentMs = 0;
-
-&#x20;       const createdRaw = draftItem \&\& (draftItem.createdAt || draftItem.draftCreatedAt);
-
-&#x20;       if (createdRaw) {
-
-&#x20;         const parsedCreated = new Date(createdRaw).getTime();
-
-&#x20;         if (!isNaN(parsedCreated)) {
-
-&#x20;           minSentMs = parsedCreated - 300000; // 5-minute clock skew allowance
-
-&#x20;         }
-
-&#x20;       }
-
-
-
-&#x20;       try {
-
-&#x20;         const sentThreads = GmailApp.search('in:sent to:' + recip + ' newer\_than:' + lookbackDays + 'd', 0, 5);
-
-&#x20;         const sentMsg = findMatchingSentOutboundMessage\_(sentThreads, recip, ownInfo.ownMap, minSentMs);
-
-&#x20;         if (sentMsg) {
-
-&#x20;           let rfcId = '';
-
-&#x20;           let msgId = '';
-
-&#x20;           let sentDate = new Date();
-
-
-
-&#x20;           msgId = sentMsg.getId() || '';
-
-&#x20;           sentDate = sentMsg.getDate() || new Date();
-
-&#x20;           try { rfcId = sentMsg.getHeader('Message-ID') || ''; } catch (e) {}
-
-
-
-&#x20;           promotedDrafts.push({
-
-&#x20;             draftId: draftId,
-
-&#x20;             campaignId: campId,
-
-&#x20;             recipient: recip,
-
-&#x20;             messageId: rfcId || msgId || draftId,
-
-&#x20;             eventDate: sentDate.toISOString()
-
-&#x20;           });
-
-&#x20;           recipientSet\[recip] = true;
-
-&#x20;         }
-
-&#x20;       } catch (sentSearchErr) {}
-
-&#x20;     });
+&#x20;     cursor.bounceStart = 0;
 
 &#x20;   }
 
@@ -728,173 +1210,291 @@ function handleRelayPollEvents\_(payload, primaryMailbox, ownInfo) {
 
 
 
-&#x20; // 2. Scan verified DSN/NDR bounce notices (filtering out outbound emails in the same thread)
+&#x20; // 2. Paginate verified DSN/NDR bounce notices (filtering out outbound emails in the same thread)
 
-&#x20; const bounceThreads = GmailApp.search('from:(mailer-daemon OR postmaster) newer\_than:' + lookbackDays + 'd', 0, 50);
+&#x20; if (!partial \&\& cursor.stage === 'bounces') {
 
-&#x20; bounceThreads.forEach(function(thread) {
+&#x20;   const bounceQuery = 'from:(mailer-daemon OR postmaster) newer\_than:' + lookbackDays + 'd';
 
-&#x20;   const msgs = thread.getMessages();
+&#x20;   let bounceStart = cursor.bounceStart;
 
-&#x20;   msgs.forEach(function(msg) {
 
-&#x20;     try {
 
-&#x20;       if (msg.isDraft()) return;
+&#x20;   while (true) {
 
-&#x20;     } catch (e) {}
+&#x20;     if (searchesPerformed > 0 \&\& Date.now() >= pollDeadlineMs) {
 
+&#x20;       partial = true;
 
+&#x20;       nextCursor = {
 
-&#x20;     const msgFrom = extractRelayEmailAddress\_(msg.getFrom());
+&#x20;         stage: 'bounces',
 
-&#x20;     if (msgFrom \&\& ownInfo.ownMap\[msgFrom]) return; // Never parse our own outbound message as a bounce
+&#x20;         draftIndex: trackedDrafts.length,
 
+&#x20;         bounceStart: bounceStart,
 
+&#x20;         recipChunkIndex: 0,
 
-&#x20;     const subject = String(msg.getSubject() || '');
+&#x20;         replyStart: 0
 
-&#x20;     const plainBody = String(msg.getPlainBody() || '');
+&#x20;       };
 
-&#x20;     let raw = '';
+&#x20;       break;
 
-&#x20;     try { raw = msg.getRawContent() || ''; } catch (e) { raw = plainBody; }
+&#x20;     }
 
 
 
-&#x20;     if (!isRelayDsnBounceMessage\_(msgFrom, subject, plainBody, raw)) return;
+&#x20;     searchesPerformed++;
 
+&#x20;     const bounceThreads = GmailApp.search(bounceQuery, bounceStart, RELAY\_POLL\_PAGE\_SIZE\_) || \[];
 
 
-&#x20;     const parsed = parseRelaySmtpBounceDetails\_(subject, plainBody, raw, ownInfo.ownMap);
 
-&#x20;     if (!parsed.recipient) return;
+&#x20;     bounceThreads.forEach(function(thread) {
 
+&#x20;       const msgs = thread.getMessages();
 
+&#x20;       msgs.forEach(function(msg) {
 
-&#x20;     const hasDiagnosticSignal = parsed.smtpCode !== 'UNKNOWN' ||
+&#x20;         try {
 
-&#x20;       /Final-Recipient:|X-Failed-Recipients:|Diagnostic-Code:|report-type=delivery-status/i.test(raw);
+&#x20;           if (msg.isDraft()) return;
 
-&#x20;     if (!hasDiagnosticSignal) return;
+&#x20;         } catch (e) {}
 
 
 
-&#x20;     const msgId = msg.getId() || '';
+&#x20;         const msgFrom = extractRelayEmailAddress\_(msg.getFrom());
 
-&#x20;     const dedupeKey = (msgId || parsed.originalMessageId || '') + '|' + parsed.recipient + '|' + parsed.smtpCode;
+&#x20;         if (msgFrom \&\& ownInfo.ownMap\[msgFrom]) return; // Never parse our own outbound message as a bounce
 
-&#x20;     if (seenBounceKeys\[dedupeKey]) return;
 
-&#x20;     seenBounceKeys\[dedupeKey] = true;
 
+&#x20;         const subject = String(msg.getSubject() || '');
 
+&#x20;         const plainBody = String(msg.getPlainBody() || '');
 
-&#x20;     bounces.push({
+&#x20;         let raw = '';
 
-&#x20;       messageId: msgId,
+&#x20;         try { raw = msg.getRawContent() || ''; } catch (e) { raw = plainBody; }
 
-&#x20;       originalMessageId: parsed.originalMessageId,
 
-&#x20;       recipient: parsed.recipient,
 
-&#x20;       smtpCode: parsed.smtpCode,
+&#x20;         if (!isRelayDsnBounceMessage\_(msgFrom, subject, plainBody, raw)) return;
 
-&#x20;       bounceType: parsed.bounceType,
 
-&#x20;       reason: parsed.reason,
 
-&#x20;       eventDate: (msg.getDate() || new Date()).toISOString()
+&#x20;         const parsed = parseRelaySmtpBounceDetails\_(subject, plainBody, raw, ownInfo.ownMap);
 
-&#x20;     });
+&#x20;         if (!parsed.recipient) return;
 
-&#x20;   });
 
-&#x20; });
 
+&#x20;         const hasDiagnosticSignal = parsed.smtpCode !== 'UNKNOWN' ||
 
+&#x20;           /Final-Recipient:|X-Failed-Recipients:|Diagnostic-Code:|report-type=delivery-status/i.test(raw);
 
-&#x20; // 3. Scan replies strictly matching tracked campaign recipients
+&#x20;         if (!hasDiagnosticSignal) return;
 
-&#x20; const recipList = Object.keys(recipientSet);
 
-&#x20; for (let idx = 0; idx < recipList.length; idx += 15) {
 
-&#x20;   const chunk = recipList.slice(idx, idx + 15);
+&#x20;         const msgId = msg.getId() || '';
 
-&#x20;   const query = 'in:anywhere newer\_than:' + lookbackDays + 'd -from:mailer-daemon -from:postmaster (' +
+&#x20;         const dedupeKey = (msgId || parsed.originalMessageId || '') + '|' + parsed.recipient + '|' + parsed.smtpCode;
 
-&#x20;     chunk.map(function(addr) { return 'from:' + addr; }).join(' OR ') + ')';
+&#x20;         if (seenBounceKeys\[dedupeKey]) return;
 
-&#x20;   const replyThreads = GmailApp.search(query, 0, 50);
+&#x20;         seenBounceKeys\[dedupeKey] = true;
 
 
 
-&#x20;   replyThreads.forEach(function(thread) {
+&#x20;         bounces.push({
 
-&#x20;     const msgs = thread.getMessages();
+&#x20;           messageId: msgId,
 
-&#x20;     msgs.forEach(function(msg) {
+&#x20;           originalMessageId: parsed.originalMessageId,
 
-&#x20;       try {
+&#x20;           recipient: parsed.recipient,
 
-&#x20;         if (msg.isDraft()) return;
+&#x20;           smtpCode: parsed.smtpCode,
 
-&#x20;       } catch (e) {}
+&#x20;           bounceType: parsed.bounceType,
 
+&#x20;           reason: parsed.reason,
 
+&#x20;           eventDate: (msg.getDate() || new Date()).toISOString()
 
-&#x20;       const sender = extractRelayEmailAddress\_(msg.getFrom());
-
-&#x20;       if (!sender || ownInfo.ownMap\[sender] || !recipientSet\[sender]) return;
-
-
-
-&#x20;       const subj = String(msg.getSubject() || '');
-
-&#x20;       const plainBody = String(msg.getPlainBody() || '');
-
-&#x20;       if (isRelayDsnBounceMessage\_(sender, subj, plainBody, '')) return;
-
-
-
-&#x20;       let rfcId = '';
-
-&#x20;       let inReplyTo = '';
-
-&#x20;       try { rfcId = msg.getHeader('Message-ID') || ''; } catch (e) {}
-
-&#x20;       try { inReplyTo = msg.getHeader('In-Reply-To') || ''; } catch (e) {}
-
-
-
-&#x20;       const cleanSubj = subj.slice(0, 120);
-
-&#x20;       const bodySnippet = extractRelayNewReplySnippet\_(msg, plainBody);
-
-
-
-&#x20;       replies.push({
-
-&#x20;         messageId: rfcId || msg.getId() || '',
-
-&#x20;         inReplyTo: inReplyTo,
-
-&#x20;         recipient: sender,
-
-&#x20;         subject: cleanSubj,
-
-&#x20;         bodySnippet: bodySnippet,
-
-&#x20;         reason: 'Reply received: ' + cleanSubj,
-
-&#x20;         eventDate: (msg.getDate() || new Date()).toISOString()
+&#x20;         });
 
 &#x20;       });
 
 &#x20;     });
 
-&#x20;   });
+
+
+&#x20;     if (bounceThreads.length < RELAY\_POLL\_PAGE\_SIZE\_) {
+
+&#x20;       cursor.stage = 'replies';
+
+&#x20;       cursor.recipChunkIndex = 0;
+
+&#x20;       cursor.replyStart = 0;
+
+&#x20;       break;
+
+&#x20;     }
+
+&#x20;     bounceStart += bounceThreads.length;
+
+&#x20;   }
+
+&#x20; }
+
+
+
+&#x20; // 3. Paginate replies strictly matching tracked campaign recipients (sorted for deterministic chunking)
+
+&#x20; if (!partial \&\& cursor.stage === 'replies') {
+
+&#x20;   const recipList = Object.keys(recipientSet).sort();
+
+&#x20;   let idx = cursor.recipChunkIndex;
+
+&#x20;   let replyStart = cursor.replyStart;
+
+
+
+&#x20;   while (idx < recipList.length) {
+
+&#x20;     const chunk = recipList.slice(idx, idx + RELAY\_REPLY\_RECIPIENT\_CHUNK\_SIZE\_);
+
+&#x20;     const query = 'in:anywhere newer\_than:' + lookbackDays + 'd -from:mailer-daemon -from:postmaster (' +
+
+&#x20;       chunk.map(function(addr) { return 'from:' + addr; }).join(' OR ') + ')';
+
+
+
+&#x20;     while (true) {
+
+&#x20;       if (searchesPerformed > 0 \&\& Date.now() >= pollDeadlineMs) {
+
+&#x20;         partial = true;
+
+&#x20;         nextCursor = {
+
+&#x20;           stage: 'replies',
+
+&#x20;           draftIndex: trackedDrafts.length,
+
+&#x20;           bounceStart: 0,
+
+&#x20;           recipChunkIndex: idx,
+
+&#x20;           replyStart: replyStart
+
+&#x20;         };
+
+&#x20;         break;
+
+&#x20;       }
+
+
+
+&#x20;       searchesPerformed++;
+
+&#x20;       const replyThreads = GmailApp.search(query, replyStart, RELAY\_POLL\_PAGE\_SIZE\_) || \[];
+
+
+
+&#x20;       replyThreads.forEach(function(thread) {
+
+&#x20;         const msgs = thread.getMessages();
+
+&#x20;         msgs.forEach(function(msg) {
+
+&#x20;           try {
+
+&#x20;             if (msg.isDraft()) return;
+
+&#x20;           } catch (e) {}
+
+
+
+&#x20;           const sender = extractRelayEmailAddress\_(msg.getFrom());
+
+&#x20;           if (!sender || ownInfo.ownMap\[sender] || !recipientSet\[sender]) return;
+
+
+
+&#x20;           const subj = String(msg.getSubject() || '');
+
+&#x20;           const plainBody = String(msg.getPlainBody() || '');
+
+&#x20;           if (isRelayDsnBounceMessage\_(sender, subj, plainBody, '')) return;
+
+
+
+&#x20;           let rfcId = '';
+
+&#x20;           let inReplyTo = '';
+
+&#x20;           try { rfcId = msg.getHeader('Message-ID') || ''; } catch (e) {}
+
+&#x20;           try { inReplyTo = msg.getHeader('In-Reply-To') || ''; } catch (e) {}
+
+
+
+&#x20;           const cleanSubj = subj.slice(0, 120);
+
+&#x20;           const bodySnippet = extractRelayNewReplySnippet\_(msg, plainBody);
+
+
+
+&#x20;           replies.push({
+
+&#x20;             messageId: rfcId || msg.getId() || '',
+
+&#x20;             inReplyTo: inReplyTo,
+
+&#x20;             recipient: sender,
+
+&#x20;             subject: cleanSubj,
+
+&#x20;             bodySnippet: bodySnippet,
+
+&#x20;             reason: 'Reply received: ' + cleanSubj,
+
+&#x20;             eventDate: (msg.getDate() || new Date()).toISOString()
+
+&#x20;           });
+
+&#x20;         });
+
+&#x20;       });
+
+
+
+&#x20;       if (replyThreads.length < RELAY\_POLL\_PAGE\_SIZE\_) {
+
+&#x20;         idx += RELAY\_REPLY\_RECIPIENT\_CHUNK\_SIZE\_;
+
+&#x20;         replyStart = 0;
+
+&#x20;         break;
+
+&#x20;       }
+
+&#x20;       replyStart += replyThreads.length;
+
+&#x20;     }
+
+
+
+&#x20;     if (partial) break;
+
+&#x20;   }
 
 &#x20; }
 
@@ -907,6 +1507,10 @@ function handleRelayPollEvents\_(payload, primaryMailbox, ownInfo) {
 &#x20;   action: 'pollEvents',
 
 &#x20;   mailbox: primaryMailbox,
+
+&#x20;   partial: partial,
+
+&#x20;   nextCursor: nextCursor,
 
 &#x20;   promotedDrafts: promotedDrafts,
 
@@ -1533,4 +2137,6 @@ function jsonResponse\_(obj) {
 &#x20;   .setMimeType(ContentService.MimeType.JSON);
 
 }
+
+
 

@@ -23,8 +23,8 @@
  * 2. Out-of-Credits Auto-Bypass: Circuit-breaks exhausted optional Search/B2B
  *    services, logs OUT_OF_CREDITS_BYPASS / SERVICE_BYPASSED to canonical 6-col
  *    Execution Logs, sends 6h cooldown email alerts, and never halts.
- * 3. Total Campaign Cap Enforcement, Placeholder-Name/Domain Filtering &
- *    Scenario B Deduplication (Enhanced).
+ * 3. Strict Score (0-100) & Grounded Evidence Qualification Gates, Placeholder
+ *    Filtering, Total Campaign Cap Enforcement & Scenario B Deduplication.
  * 4. Dual-Tab Population ("Company Database" + 25-col "Company Intelligence")
  *    & Grounded Citations ("Research Evidence"), strictly honoring dropdown rules.
  * ============================================================================
@@ -176,10 +176,10 @@ function isDiscoveryCreditExhaustedResponse_(httpCode, responseText, parsedError
   return /(out of credits|no credits|0 credits|credits remaining[:\s]*0|no remaining credits|insufficient credits|credit limit|credits exhausted|quota exceeded|out of searches|plan limit|monthly limit|monthly quota|daily limit|limit reached|exceeded your|balance is 0|not enough credits|payment required|insufficient balance|upgrade your plan)/i.test(msg);
 }
 
-function handleDiscoveryServiceBypass_(runtimeState, serviceLabel, clientName, campaignId, reasonDetail, isExhaustedCredits) {
+function handleDiscoveryServiceBypass_(runtimeState, serviceLabel, clientName, campaignId, reasonDetail, isExhaustedCredits, customAction) {
   if (!runtimeState) return;
   if (!runtimeState.warnedServices) runtimeState.warnedServices = {};
-  const actionType = isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED';
+  const actionType = customAction || (isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED');
   const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + actionType;
   if (runtimeState.warnedServices[dedupKey]) return;
   runtimeState.warnedServices[dedupKey] = true;
@@ -188,6 +188,8 @@ function handleDiscoveryServiceBypass_(runtimeState, serviceLabel, clientName, c
   if (isExhaustedCredits && typeof notifyServiceCreditsExhausted_ === 'function') {
     const res = notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail);
     warningText = (res && res.warning) ? res.warning : ('⚠️ ' + serviceLabel + ' out of credits — bypassed cleanly.');
+  } else if (actionType === 'COMPANY_NEEDS_REVIEW') {
+    warningText = '⚠️ ' + reasonDetail;
   } else {
     warningText = (isExhaustedCredits ? '⚠️ OUT OF CREDITS [' : '⚠️ ') + serviceLabel +
       (isExhaustedCredits ? (' / ' + clientName + ']: ') : (' bypassed for "' + clientName + '": ')) + reasonDetail;
@@ -1473,7 +1475,8 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       remainingNeeded,
       suppressedDomains,
       b2bResult.candidates,
-      searchContext
+      searchContext,
+      runtimeState
     );
     updateCampaignDiscoveryCounts_(spreadsheet, config.id);
 
@@ -1678,7 +1681,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
       remainingNeeded,
       suppressedDomains,
       b2bResult.candidates,
-      searchContext
+      searchContext,
+      runtimeState
     );
     updateCampaignDiscoveryCounts_(spreadsheet, config.id);
 
@@ -1926,17 +1930,125 @@ function normalizeDiscoverySolutionFit_(rawVal, status, score) {
     return 'Disqualified - Direct Competitor';
   }
   if (status === 'Disqualified') return 'Low';
+  if (score === null || score === undefined || !Number.isFinite(score)) return 'Low';
   if (lower === 'high' || score >= 85) return 'High';
   if (lower === 'medium' || score >= 70) return 'Medium';
   return 'Low';
 }
 
 /**
- * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence".
- * Merges verified B2B firmographics when matched, blocks placeholder names/domains, suppressed domains,
- * & Scenario B duplicates, enforces strict dropdown validation values, and honors maxToAdd cap.
+ * Parses Company Opportunity Score strictly within 0-100.
+ * Preserves valid 0 scores (never turns 0 or missing values into 85).
  */
-function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, config, providerLabel, aiResponse, maxToAdd, suppressedDomains, b2bCandidates, searchContext) {
+function parseDiscoveryOpportunityScore_(item) {
+  if (!item || typeof item !== 'object') return { valid: false, score: null };
+  const candidates = [
+    item.companyOpportunityScore,
+    item.fitScore,
+    item.score,
+    item.initialScore
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = candidates[i];
+    if (raw === undefined || raw === null || typeof raw === 'boolean') continue;
+    const str = String(raw).trim();
+    if (str === '') continue;
+    const num = Number(str);
+    if (Number.isFinite(num) && num >= 0 && num <= 100) {
+      return { valid: true, score: Math.round(num) };
+    }
+    return { valid: false, score: null };
+  }
+  return { valid: false, score: null };
+}
+
+/**
+ * Indexes all verified evidence URLs, domains, and grounding snippets across
+ * Stage 1 B2B DB, Stage 2 Search API, Gemini Search Grounding, and OpenAI web_search.
+ */
+function buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, searchContext) {
+  const exactUrls = {};
+  const domains = {};
+  const chunkTexts = [];
+
+  function addUrl(rawUrl) {
+    const clean = String(rawUrl || '').trim();
+    if (!clean || !/^https?:\/\//i.test(clean)) return;
+    const norm = (typeof normalizeSourceUrl_ === 'function')
+      ? normalizeSourceUrl_(clean)
+      : clean.replace(/\/+$/, '').toLowerCase();
+    if (norm) exactUrls[norm] = true;
+    const dom = extractDiscoveryDomainFromUrl_(clean);
+    if (dom && dom.indexOf('vertexaisearch.cloud.google.com') < 0) {
+      domains[dom] = true;
+    }
+  }
+
+  if (searchContext && searchContext.verifiedUrls) {
+    Object.keys(searchContext.verifiedUrls).forEach(function(u) {
+      exactUrls[u] = true;
+      const dom = extractDiscoveryDomainFromUrl_(u);
+      if (dom) domains[dom] = true;
+    });
+  }
+  if (searchContext && Array.isArray(searchContext.results)) {
+    searchContext.results.forEach(function(r) {
+      if (!r) return;
+      if (r.link) addUrl(r.link);
+      const combo = (String(r.title || '') + ' ' + String(r.snippet || '')).toLowerCase();
+      if (combo.trim()) chunkTexts.push(combo);
+    });
+  }
+
+  if (grounding && grounding.citationsByUrl) {
+    Object.keys(grounding.citationsByUrl).forEach(function(u) {
+      exactUrls[u] = true;
+      const dom = extractDiscoveryDomainFromUrl_(u);
+      if (dom && dom.indexOf('vertexaisearch.cloud.google.com') < 0) {
+        domains[dom] = true;
+      }
+    });
+  }
+  if (aiResponse && Array.isArray(aiResponse.citations)) {
+    aiResponse.citations.forEach(function(u) { addUrl(u); });
+  }
+
+  const raw = aiResponse && aiResponse.raw ? aiResponse.raw : null;
+  const chunks = (raw && raw.candidates && raw.candidates[0] && raw.candidates[0].groundingMetadata &&
+    Array.isArray(raw.candidates[0].groundingMetadata.groundingChunks))
+    ? raw.candidates[0].groundingMetadata.groundingChunks
+    : [];
+  chunks.forEach(function(chunk) {
+    if (!chunk || !chunk.web) return;
+    if (chunk.web.uri) addUrl(chunk.web.uri);
+    const titleLow = String(chunk.web.title || '').trim().toLowerCase();
+    if (titleLow) chunkTexts.push(titleLow);
+  });
+
+  (b2bCandidates || []).forEach(function(c) {
+    if (!c) return;
+    if (c.website) addUrl(c.website);
+    if (c.linkedinUrl) addUrl(c.linkedinUrl);
+    if (c.domain) {
+      const b2bDom = extractDiscoveryDomainFromUrl_(c.domain);
+      if (b2bDom) domains[b2bDom] = true;
+    }
+  });
+
+  return {
+    exactUrls: exactUrls,
+    domains: domains,
+    chunkTexts: chunkTexts
+  };
+}
+
+/**
+ * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence".
+ * Merges verified B2B firmographics when matched, enforces finite 0-100 scoring & grounded evidence
+ * before auto-qualifying, blocks placeholder names/domains, suppressed domains, & Scenario B duplicates,
+ * enforces strict dropdown validation values, and honors maxToAdd cap.
+ */
+function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, config, providerLabel, aiResponse, maxToAdd, suppressedDomains, b2bCandidates, searchContext, runtimeState) {
   let dbSheet = spreadsheet.getSheetByName('Company Database');
   let intelSheet = spreadsheet.getSheetByName('Company Intelligence');
   const evidenceSheet = spreadsheet.getSheetByName('Research Evidence');
@@ -2001,25 +2113,17 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   // Index Stage 1 B2B candidates so verified root domains/headcount/HQ are preserved cleanly
   const b2bByDomain = {};
   const b2bByName = {};
-  const b2bEvidenceUrls = {};
   (b2bCandidates || []).forEach(function(c) {
     if (!c) return;
     if (c.domain) b2bByDomain[c.domain] = c;
     const normN = normalizeCompanyNameForDedup_(c.companyName);
     if (normN) b2bByName[normN] = c;
-    if (c.website) {
-      const nw = (typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(c.website) : c.website.replace(/\/+$/, '').toLowerCase();
-      b2bEvidenceUrls[nw] = c.provider;
-    }
-    if (c.linkedinUrl) {
-      const nl = (typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(c.linkedinUrl) : c.linkedinUrl.replace(/\/+$/, '').toLowerCase();
-      b2bEvidenceUrls[nl] = c.provider;
-    }
   });
 
   const grounding = (typeof extractGroundingMetadata_ === 'function' && aiResponse)
     ? extractGroundingMetadata_(aiResponse.raw || aiResponse)
     : { citationsByUrl: {}, searchQueries: [] };
+  const evidenceIndex = buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, searchContext);
 
   const searchQueries = grounding.searchQueries || [];
   const searchApiQueries = (searchContext && Array.isArray(searchContext.queries)) ? searchContext.queries : [];
@@ -2029,6 +2133,12 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       ? searchApiQueries.join('; ')
       : (config.department + ' Target Discovery: ' + (config.industry || '') + ' ' + (config.country || '')));
 
+  const rawMinScore = Number(config.minCompanyScore);
+  const minCompanyScore = (Number.isFinite(rawMinScore) && config.minCompanyScore !== '' &&
+    config.minCompanyScore !== null && config.minCompanyScore !== undefined)
+    ? Math.max(0, Math.min(100, rawMinScore))
+    : 80;
+
   const addCap = (maxToAdd !== undefined && maxToAdd !== null && Number(maxToAdd) > 0)
     ? Number(maxToAdd)
     : 0;
@@ -2036,7 +2146,9 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   let addedCount = 0;
   let suppressedSkippedCount = 0;
   let placeholderSkippedCount = 0;
+  let needsReviewCount = 0;
   const placeholderSamples = [];
+  const needsReviewSamples = [];
   const now = new Date();
   const dateStr = now.toISOString().split('T')[0];
 
@@ -2090,13 +2202,64 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     }
 
     const companyId = 'CMP-' + Utilities.getUuid().slice(0, 6).toUpperCase();
-    const score = Math.round(Number(item.companyOpportunityScore || item.fitScore || item.score || item.initialScore || 85));
-    const status = score >= (config.minCompanyScore || 80) ? 'Qualified' : 'Disqualified';
+    const scoreInfo = parseDiscoveryOpportunityScore_(item);
+    const score = scoreInfo.score;
 
     const hq = String(item.headquarters || item.country || item.location || (matchedB2b && matchedB2b.headquarters) || config.country || '').trim();
     const ind = String(item.industry || item.sector || (matchedB2b && matchedB2b.industry) || config.industry || '').trim();
     const empSize = String((matchedB2b && matchedB2b.employeeSize) || item.companySize || item.employeeSize || item.company_size || item.size || config.size || '').trim();
     const sourceUrl = String(item.sourceUrl || item.evidenceUrl || item.source_url || (matchedB2b && (matchedB2b.website || matchedB2b.linkedinUrl)) || website).trim();
+
+    const normSourceUrl = sourceUrl
+      ? ((typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(sourceUrl) : sourceUrl.replace(/\/+$/, '').toLowerCase())
+      : '';
+    const sourceDom = extractDiscoveryDomainFromUrl_(sourceUrl);
+    const normCompStem = normalizeCompanyNameForDedup_(companyName);
+
+    const isExactUrlGrounded = Boolean(normSourceUrl && evidenceIndex.exactUrls[normSourceUrl]);
+    const isDomainGrounded = Boolean(
+      matchedB2b ||
+      (domain && evidenceIndex.domains[domain]) ||
+      (sourceDom && evidenceIndex.domains[sourceDom]) ||
+      evidenceIndex.chunkTexts.some(function(txt) {
+        return Boolean((domain && txt.indexOf(domain) >= 0) || (normCompStem.length >= 5 && txt.indexOf(normCompStem) >= 0));
+      })
+    );
+    const hasMatchingEvidence = Boolean(isExactUrlGrounded || isDomainGrounded);
+
+    // Strict qualification & review gating (respecting SheetSetup.js dropdowns & PersonaMapper.js filter):
+    // - Company Intelligence Col V ("Verification Status") allows: ['Verified', 'Unverified', 'Disqualified', 'Needs review']
+    // - Company Intelligence Col W ("Human Review Status") allows: ['Accepted', 'Pending', 'Rejected']
+    let dbStatus = 'Needs Review';
+    let intelVerificationStatus = 'Needs review';
+    let intelHumanReviewStatus = 'Pending';
+    let rationaleFallback = '';
+
+    if (!scoreInfo.valid) {
+      dbStatus = 'Needs Review';
+      intelVerificationStatus = 'Needs review';
+      intelHumanReviewStatus = 'Pending';
+      rationaleFallback = 'Held in Needs Review: missing or invalid Company Opportunity Score (must be 0-100).';
+      needsReviewCount++;
+      if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (missing/invalid score)');
+    } else if (score < minCompanyScore) {
+      dbStatus = 'Disqualified';
+      intelVerificationStatus = 'Disqualified';
+      intelHumanReviewStatus = 'Rejected';
+      rationaleFallback = 'Score ' + score + '/100 below minimum threshold (' + minCompanyScore + ').';
+    } else if (!hasMatchingEvidence) {
+      dbStatus = 'Needs Review';
+      intelVerificationStatus = 'Needs review';
+      intelHumanReviewStatus = 'Pending';
+      rationaleFallback = 'Held in Needs Review: score ' + score + '/100 met threshold, but no matching B2B, Search, or AI citation evidence was found.';
+      needsReviewCount++;
+      if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (ungrounded evidence)');
+    } else {
+      dbStatus = 'Qualified';
+      intelVerificationStatus = 'Verified';
+      intelHumanReviewStatus = 'Accepted';
+      rationaleFallback = 'Qualified based on ' + config.department + ' criteria via ' + providerLabel + '.';
+    }
 
     const dbRecord = {
       'Company ID': companyId,
@@ -2108,7 +2271,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       'Employee Size': empSize,
       'Discovery Method': providerLabel + ' - ' + config.department,
       'Discovery Date': dateStr,
-      'Status': status
+      'Status': dbStatus
     };
     dbSheet.appendRow(buildDiscoveryRowFromHeaders_(dbHeaders, dbRecord));
 
@@ -2120,8 +2283,12 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       'Domain': domain || website
     });
 
-    const fitLabel = normalizeDiscoverySolutionFit_(item.solutionFit, status, score);
-    const oppLabel = score >= 75 ? 'High' : (score >= 50 ? 'Medium' : 'Low');
+    const fitLabel = normalizeDiscoverySolutionFit_(item.solutionFit, dbStatus, score);
+    const oppLabel = scoreInfo.valid ? (score >= 75 ? 'High' : (score >= 50 ? 'Medium' : 'Low')) : 'Low';
+    const baseRationale = String(item.scoreRationale || '').trim();
+    const finalRationale = (dbStatus === 'Needs Review')
+      ? (rationaleFallback + (baseRationale ? (' (' + baseRationale + ')') : ''))
+      : (baseRationale || rationaleFallback);
 
     if (!isDuplicateCompanyInCampaign_(companyName, domain, existingIntelRecords, campaignId)) {
       const intelRecord = {
@@ -2142,14 +2309,14 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
         'ESG Governance': isEsg ? 'Director of Sustainability' : 'VP of Engineering / Operations',
         'Business Triggers': item.businessTriggers || item.triggers || item.businessSummary || String(config.customBusinessNeeds || '').slice(0, 150),
         'eValuater Solution Fit': fitLabel,
-        'Company Opportunity Score': score,
+        'Company Opportunity Score': scoreInfo.valid ? score : '',
         'Company Opportunity': item.companyOpportunity || oppLabel,
         'Evidence URLs': sourceUrl,
         'Evidence Checked Date': dateStr,
-        'Verification Status': 'Verified',
-        'Human Review Status': 'Accepted',
+        'Verification Status': intelVerificationStatus,
+        'Human Review Status': intelHumanReviewStatus,
         'Last Enriched At': now.toLocaleString(),
-        'Company Score Rationale': item.scoreRationale || ('Qualified based on ' + config.department + ' criteria via ' + providerLabel + '.')
+        'Company Score Rationale': finalRationale
       };
       intelSheet.appendRow(buildDiscoveryRowFromHeaders_(intelHeaders, intelRecord));
 
@@ -2162,12 +2329,9 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     }
 
     if (evidenceSheet && sourceUrl) {
-      const normUrl = typeof normalizeSourceUrl_ === 'function' ? normalizeSourceUrl_(sourceUrl) : sourceUrl.replace(/\/+$/, '').toLowerCase();
-      const isSearchVerified = Boolean(searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normUrl]);
-      const isGrounded = Boolean(isSearchVerified || (grounding.citationsByUrl && grounding.citationsByUrl[normUrl]) || b2bEvidenceUrls[normUrl]);
-      const verificationScore = isGrounded ? 'High' : (score >= 80 ? 'Medium' : 'Unknown');
+      const verificationScore = isExactUrlGrounded ? 'High' : (isDomainGrounded ? 'Medium' : 'Unknown');
       const snippet = String(item.businessTriggers || item.solutionFit || item.businessSummary || (matchedB2b && matchedB2b.summary) || companyName).trim();
-      const queryUsedForUrl = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normUrl]) || defaultSearchQuery;
+      const queryUsedForUrl = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normSourceUrl]) || defaultSearchQuery;
 
       evidenceSheet.appendRow([
         'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
@@ -2206,6 +2370,23 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       '[' + config.department + '] Filtered ' + placeholderSkippedCount +
         ' placeholder/vague company candidate(s): ' + placeholderSamples.join('; ')
     );
+  }
+
+  if (needsReviewCount > 0) {
+    const reviewWarn = needsReviewCount + ' discovered company record(s) held in "Needs Review" (missing score or ungrounded evidence): ' +
+      needsReviewSamples.join('; ') + '. Review in "Company Database" before Step 2.';
+    if (runtimeState) {
+      handleDiscoveryServiceBypass_(runtimeState, 'Company Discovery', config.department, campaignId, reviewWarn, false, 'COMPANY_NEEDS_REVIEW');
+    } else {
+      logDiscoveryExecutionEvent_(
+        spreadsheet,
+        campaignId,
+        'COMPANY_NEEDS_REVIEW',
+        'Company Discovery',
+        'WARN',
+        '[' + config.department + '] ' + reviewWarn
+      );
+    }
   }
 
   return addedCount;
@@ -2432,8 +2613,8 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
         if (c.evidencePeriodMonths) config.evidencePeriodMonths = Number(c.evidencePeriodMonths) || 12;
         if (c.campaignFocus) config.campaignFocus = String(c.campaignFocus).trim();
         if (c.searchKeywords) config.searchKeywords = String(c.searchKeywords).trim();
-        if (c.minCompanyScore) config.minCompanyScore = Number(c.minCompanyScore) || 80;
-        if (c.minPersonaScore) config.minPersonaScore = Number(c.minPersonaScore) || 85;
+        if (c.minCompanyScore !== undefined && c.minCompanyScore !== '') config.minCompanyScore = Number(c.minCompanyScore);
+        if (c.minPersonaScore !== undefined && c.minPersonaScore !== '') config.minPersonaScore = Number(c.minPersonaScore);
         if (c.customBusinessNeeds) config.customBusinessNeeds = String(c.customBusinessNeeds).trim();
         if (c.aiProvider) config.aiProvider = String(c.aiProvider).trim().toUpperCase();
         if (c.aiModel) config.aiModel = String(c.aiModel).trim();
@@ -2475,8 +2656,8 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
       if (campMatch['Evidence Period Months']) config.evidencePeriodMonths = Number(campMatch['Evidence Period Months']) || 12;
       if (campMatch['Campaign Focus']) config.campaignFocus = String(campMatch['Campaign Focus']).trim();
       if (campMatch['Search Keywords']) config.searchKeywords = String(campMatch['Search Keywords']).trim();
-      if (campMatch['Min Company Score']) config.minCompanyScore = Number(campMatch['Min Company Score']) || 80;
-      if (campMatch['Min Persona Score']) config.minPersonaScore = Number(campMatch['Min Persona Score']) || 85;
+      if (campMatch['Min Company Score'] !== undefined && campMatch['Min Company Score'] !== '') config.minCompanyScore = Number(campMatch['Min Company Score']);
+      if (campMatch['Min Persona Score'] !== undefined && campMatch['Min Persona Score'] !== '') config.minPersonaScore = Number(campMatch['Min Persona Score']);
       if (campMatch['Custom Business Needs']) config.customBusinessNeeds = String(campMatch['Custom Business Needs']).trim();
       if (campMatch['AI Provider']) config.aiProvider = String(campMatch['AI Provider']).trim().toUpperCase();
       if (campMatch['AI Model']) config.aiModel = String(campMatch['AI Model']).trim();
@@ -2505,8 +2686,10 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
       if (dict['EVIDENCEPERIODMONTHS']) config.evidencePeriodMonths = Number(dict['EVIDENCEPERIODMONTHS']) || 12;
       if (dict['CAMPAIGNFOCUS']) config.campaignFocus = String(dict['CAMPAIGNFOCUS']).trim();
       if (dict['SEARCHKEYWORDS']) config.searchKeywords = String(dict['SEARCHKEYWORDS']).trim();
-      if (dict['MINCOMPANYSCORE'] || dict['MINCOMPANYFITSCORE']) config.minCompanyScore = Number(dict['MINCOMPANYSCORE'] || dict['MINCOMPANYFITSCORE']) || 80;
-      if (dict['MINPERSONASCORE'] || dict['MINPERSONAFITSCORE']) config.minPersonaScore = Number(dict['MINPERSONASCORE'] || dict['MINPERSONAFITSCORE']) || 85;
+      if (dict['MINCOMPANYSCORE'] !== undefined && dict['MINCOMPANYSCORE'] !== '') config.minCompanyScore = Number(dict['MINCOMPANYSCORE']);
+      else if (dict['MINCOMPANYFITSCORE'] !== undefined && dict['MINCOMPANYFITSCORE'] !== '') config.minCompanyScore = Number(dict['MINCOMPANYFITSCORE']);
+      if (dict['MINPERSONASCORE'] !== undefined && dict['MINPERSONASCORE'] !== '') config.minPersonaScore = Number(dict['MINPERSONASCORE']);
+      else if (dict['MINPERSONAFITSCORE'] !== undefined && dict['MINPERSONAFITSCORE'] !== '') config.minPersonaScore = Number(dict['MINPERSONAFITSCORE']);
       if (dict['CUSTOMBUSINESSNEEDS']) config.customBusinessNeeds = String(dict['CUSTOMBUSINESSNEEDS']).trim();
       if (dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']) config.aiProvider = String(dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']).trim().toUpperCase();
       if (dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']) config.aiModel = String(dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']).trim();

@@ -18,10 +18,12 @@
  *    Prevents overlapping outreach runs via OUTREACH_BATCH_LEASE (90s TTL) without
  *    holding ScriptLock across pacing sleeps or external provider calls, and bounds
  *    every external REST call inside a 75s per-row budget (< 90s lease TTL).
- * 5. In-Flight Row Reservation, Ambiguous-Error Auto-Retry Block & Post-Dispatch
- *    Write Safety: Blocks blind retries after ambiguous network/timeout errors,
- *    prevents post-send sheet errors from marking sent rows "Draft Failed", and
- *    keeps Daily Send Limits accurate.
+ * 5. Confirmed Pre-Send In-Flight Reservation, Ambiguous-Error Auto-Retry Block
+ *    & Post-Dispatch Write Safety: Aborts before dispatch unless at least one
+ *    durable pre-send marker (Script Property or Send Error cell) is confirmed,
+ *    blocks blind retries after ambiguous network/timeout errors, prevents post-send
+ *    sheet errors from marking sent rows "Draft Failed", and keeps Daily Send
+ *    Limits accurate.
  * 6. Runtime Suppression, Duplicate-Send & Daily Send-Limit Guardrails + Pacing.
  * 7. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
  *    sender identification and an opt-out instruction when not already present.
@@ -478,13 +480,14 @@ function loadOutreachPersistedGuards_() {
 
 /**
  * Saves or removes a durable dispatch guard key inside Script Properties (bounded under 9KB).
+ * Returns true on confirmed write/delete, false on failure.
  */
 function saveOutreachPersistedGuard_(dedupKey, info) {
-  if (!dedupKey) return;
+  if (!dedupKey) return false;
   try {
     const guards = loadOutreachPersistedGuards_();
     if (info === null) {
-      if (!Object.prototype.hasOwnProperty.call(guards, dedupKey)) return;
+      if (!Object.prototype.hasOwnProperty.call(guards, dedupKey)) return true;
       delete guards[dedupKey];
     } else {
       guards[dedupKey] = Object.assign({}, info, { recordedAt: Date.now() });
@@ -504,26 +507,34 @@ function saveOutreachPersistedGuard_(dedupKey, info) {
         OUTREACH_PERSISTED_GUARDS_PROP_KEY_,
         JSON.stringify(trimmed)
       );
-      return;
+      return true;
     }
 
     PropertiesService.getScriptProperties().setProperty(
       OUTREACH_PERSISTED_GUARDS_PROP_KEY_,
       JSON.stringify(guards)
     );
+    return true;
   } catch (e) {
     Logger.log('Persist guard write notice: ' + e.message);
+    return false;
   }
 }
 
+/**
+ * Writes the pre-dispatch in-flight reservation in Script Properties.
+ * Returns true on confirmed write, false if PropertiesService fails.
+ */
 function setOutreachInflightReservation_(payload) {
   try {
     PropertiesService.getScriptProperties().setProperty(
       OUTREACH_INFLIGHT_PROP_KEY_,
       JSON.stringify(payload || {})
     );
+    return true;
   } catch (e) {
     Logger.log('In-flight reservation write notice: ' + e.message);
+    return false;
   }
 }
 
@@ -1440,6 +1451,7 @@ function processOutreachQueue_(forceDrafts) {
   let pausedByLimitCount = 0;
   let stoppedByTimeBudgetCount = 0;
   let stoppedByLeaseOrLockCount = 0;
+  let pausedAfterReserveFailCount = 0;
   let postWriteWarnCount = 0;
   let otherCampaignReadyCount = 0;
   let blockedSuppressedCount = 0;
@@ -1735,6 +1747,7 @@ function processOutreachQueue_(forceDrafts) {
         let preSkipItem = false;
         let preLeaseLost = false;
         let preLockBusy = false;
+        let preReservationFailed = false;
 
         const preLock = LockService.getScriptLock();
         if (!preLock.tryLock(15000)) {
@@ -1766,7 +1779,7 @@ function processOutreachQueue_(forceDrafts) {
                     SpreadsheetApp.flush();
                   }
                 } else {
-                  setOutreachInflightReservation_({
+                  const propReserved = setOutreachInflightReservation_({
                     runId: batchRunId,
                     key: item.dedupKey,
                     clientName: clientName,
@@ -1778,6 +1791,7 @@ function processOutreachQueue_(forceDrafts) {
                     isLiveSend: isRowLiveSend,
                     startedAt: Date.now()
                   });
+                  let sheetReserved = false;
                   if (cols.sendErrorCol >= 0) {
                     try {
                       writeSenderCellWithRetry_(
@@ -1787,9 +1801,13 @@ function processOutreachQueue_(forceDrafts) {
                         'IN_FLIGHT_RESERVED: Dispatching via ' + rawProvider + ' (' + todayIso + ')'
                       );
                       SpreadsheetApp.flush();
+                      sheetReserved = true;
                     } catch (reserveSheetErr) {
                       Logger.log('Pre-dispatch sheet reservation notice: ' + reserveSheetErr.message);
                     }
+                  }
+                  if (!propReserved && !sheetReserved) {
+                    preReservationFailed = true;
                   }
                 }
               }
@@ -1825,6 +1843,21 @@ function processOutreachQueue_(forceDrafts) {
             'WARN',
             '[' + clientName + '] Outreach batch lease was superseded; paused cleanly with ' +
               stoppedByLeaseOrLockCount + ' row(s) still Queued.'
+          );
+          break;
+        }
+        if (preReservationFailed) {
+          failCount++;
+          pausedAfterReserveFailCount = queueToProcess.length - idx - 1;
+          logSenderExecutionEvent_(
+            spreadsheet,
+            cId,
+            'OUTREACH_RESERVATION_FAILED',
+            rawProvider,
+            'ERROR',
+            '[' + clientName + '] Aborted before dispatch on row ' + item.rowIndex + ' (' + item.email +
+              '): both pre-send safety markers (Script Properties & Send Error cell) failed to save. ' +
+              'No email was sent; ' + pausedAfterReserveFailCount + ' remaining row(s) paused safely.'
           );
           break;
         }
@@ -2218,7 +2251,11 @@ function processOutreachQueue_(forceDrafts) {
       let completionMsg = 'Outreach Execution Completed (' + activeCampaignId + ')!\n\n' +
         '• Successfully Processed: ' + successCount + '\n';
       if (failCount > 0) {
-        completionMsg += '• Failed (Pre-Send): ' + failCount + ' (Check "Send Error" column for details)\n';
+        completionMsg += '• Failed (Pre-Send): ' + failCount + ' (Check "Send Error" column or Execution Logs for details)\n';
+      }
+      if (pausedAfterReserveFailCount > 0) {
+        completionMsg += '• Paused Safely After Pre-Send Safety Marker Failure: ' + pausedAfterReserveFailCount +
+          ' (No emails sent; retry once Sheets/Properties recover)\n';
       }
       if (ambiguousFailCount > 0) {
         completionMsg += '• Paused on Ambiguous Error (Auto-Retry Blocked): ' + ambiguousFailCount +
@@ -2249,7 +2286,8 @@ function processOutreachQueue_(forceDrafts) {
         completionMsg += '• Excluded from other campaigns: ' + otherCampaignReadyCount + '\n';
       }
       if (failCount === 0 && ambiguousFailCount === 0 && pausedByLimitCount === 0 &&
-          stoppedByTimeBudgetCount === 0 && stoppedByLeaseOrLockCount === 0 && postWriteWarnCount === 0) {
+          stoppedByTimeBudgetCount === 0 && stoppedByLeaseOrLockCount === 0 &&
+          pausedAfterReserveFailCount === 0 && postWriteWarnCount === 0) {
         completionMsg += '• All eligible active-campaign records processed cleanly.';
       }
 
@@ -2272,9 +2310,10 @@ function processOutreachQueue_(forceDrafts) {
             ? 'ERROR'
             : ((failCount > 0 || ambiguousFailCount > 0 || pausedByLimitCount > 0 || blockedSuppressedCount > 0 ||
                 duplicateBlockedCount > 0 || blockedUncertainCount > 0 || stoppedByTimeBudgetCount > 0 ||
-                stoppedByLeaseOrLockCount > 0 || postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
+                stoppedByLeaseOrLockCount > 0 || pausedAfterReserveFailCount > 0 || postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
           const summaryDetails = '[' + primaryClient + '] Processed: ' + successCount +
             ', Failed(PreSend): ' + failCount +
+            (pausedAfterReserveFailCount > 0 ? (', Paused(PreReserveFail): ' + pausedAfterReserveFailCount) : '') +
             (ambiguousFailCount > 0 ? (', Paused(AmbiguousError): ' + ambiguousFailCount) : '') +
             (pausedByLimitCount > 0 ? (', Paused(Limit): ' + pausedByLimitCount) : '') +
             (stoppedByTimeBudgetCount > 0 ? (', Paused(TimeBudget): ' + stoppedByTimeBudgetCount) : '') +

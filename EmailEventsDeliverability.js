@@ -13,9 +13,10 @@
  *    daily-volume tables, and 3 native Google Sheets charts.
  * 3. Non-contending Sync Lease + Short Sheet-Write Lock + Bounded HTTP Timeouts:
  *    Claims a lightweight sync lease under a sub-second ScriptLock, runs all
- *    Gmail, Client Relay, and Microsoft 365 Graph polling OUTSIDE ScriptLock
- *    within bounded timeoutSeconds and a 250s poll runtime budget, and reacquires
- *    ScriptLock only for shared sheet writes + flush before releasing.
+ *    paginated Gmail, Client Relay (multi-page nextCursor), and Microsoft 365
+ *    Graph polling OUTSIDE ScriptLock within bounded timeoutSeconds and a
+ *    250s poll runtime budget (persisting a 2h resume cursor only on partial
+ *    runs), and reacquires ScriptLock only for shared sheet writes + flush.
  * 4. Automatically promotes sent Gmail/M365 drafts to "Sent" safely, filters
  *    DSN bounce messages strictly by sender/subject, auto-suppresses Hard
  *    bounces ("Suppression - Email") and Opt-Out / Unsubscribe replies
@@ -37,6 +38,10 @@ const DELIVERABILITY_RELAY_TIMEOUT_SECONDS = 30;
 const DELIVERABILITY_M365_DRAFT_TIMEOUT_SECONDS = 20;
 const DELIVERABILITY_M365_TRACE_TIMEOUT_SECONDS = 25;
 const DELIVERABILITY_M365_MSG_TIMEOUT_SECONDS = 30;
+const DELIVERABILITY_GMAIL_PAGE_SIZE = 25;
+const DELIVERABILITY_RELAY_MAX_PAGES_PER_SYNC = 10;
+const DELIVERABILITY_POLL_CURSOR_PREFIX = 'DELIVERABILITY_POLL_CURSOR_';
+const DELIVERABILITY_POLL_CURSOR_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 const EMAIL_EVENTS_HEADERS = [
   'event_id',
@@ -109,6 +114,70 @@ function computeDeliverabilityTimeoutSec_(preferredSec, pollDeadlineMs) {
     throw new Error('Deliverability sync poll time budget reached; remaining requests deferred.');
   }
   return Math.max(8, Math.min(pref, remainingSec));
+}
+
+function buildDeliverabilityPollCursorKey_(clientName, provider) {
+  const cleanClient = String(clientName || 'DEFAULT')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'DEFAULT';
+  const provKey = normalizeDeliverabilityProvider_(provider) === 'Microsoft 365' ? 'M365' : 'GMAIL';
+  return DELIVERABILITY_POLL_CURSOR_PREFIX + cleanClient + '_' + provKey;
+}
+
+function buildDeliverabilityScopeKey_(target, scopeOpts) {
+  if (scopeOpts && scopeOpts.filterByCamp) {
+    const camps = target && target.campaignIds ? Object.keys(target.campaignIds).sort().join(',') : '';
+    return 'CAMP:' + camps.toLowerCase();
+  }
+  return 'ALL';
+}
+
+function normalizeDeliverabilityGmailCursor_(rawCursor) {
+  const cur = (rawCursor && typeof rawCursor === 'object') ? rawCursor : {};
+  const validStages = { drafts: true, bounces: true, replies: true };
+  return {
+    stage: validStages[cur.stage] ? cur.stage : 'drafts',
+    draftIndex: Math.max(0, parseInt(cur.draftIndex, 10) || 0),
+    bounceStart: Math.max(0, parseInt(cur.bounceStart, 10) || 0),
+    recipChunkIndex: Math.max(0, parseInt(cur.recipChunkIndex, 10) || 0),
+    replyStart: Math.max(0, parseInt(cur.replyStart, 10) || 0)
+  };
+}
+
+function loadDeliverabilityPollCursor_(cursorKey, scopeKey) {
+  if (!cursorKey) return null;
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(cursorKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.cursor || parsed.scopeKey !== scopeKey) return null;
+    const ageMs = Date.now() - (Number(parsed.savedAt) || 0);
+    if (ageMs < 0 || ageMs > DELIVERABILITY_POLL_CURSOR_TTL_MS) return null;
+    return normalizeDeliverabilityGmailCursor_(parsed.cursor);
+  } catch (e) {
+    return null;
+  }
+}
+
+function commitDeliverabilityPollCursorUpdates_(pendingCursorUpdates) {
+  if (!pendingCursorUpdates || typeof pendingCursorUpdates !== 'object') return;
+  const keys = Object.keys(pendingCursorUpdates);
+  if (!keys.length) return;
+  try {
+    const props = PropertiesService.getScriptProperties();
+    keys.forEach(function(k) {
+      const val = pendingCursorUpdates[k];
+      if (!val) {
+        props.deleteProperty(k);
+      } else {
+        props.setProperty(k, JSON.stringify(val));
+      }
+    });
+  } catch (e) {
+    Logger.log('Deliverability cursor save notice: ' + e.message);
+  }
 }
 
 /**
@@ -1356,8 +1425,9 @@ function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
  * MASTER INGESTION RUNNER
  * Phase 1: Claims short lease under brief ScriptLock (immediately released).
  * Phase 2: Performs all Gmail, Client Relay, and Microsoft 365 polling OUTSIDE ScriptLock
- *          using bounded timeoutSeconds and a 250s runtime budget.
- * Phase 3: Re-acquires ScriptLock ONLY for deduplicated shared sheet writes, flushes, and releases.
+ *          using bounded timeoutSeconds, pagination, and a 250s runtime budget.
+ * Phase 3: Re-acquires ScriptLock ONLY for deduplicated shared sheet writes, cursor updates,
+ *          flush, and release.
  */
 function runEmailDeliverabilitySync_(silentMode, options) {
   let ui = null;
@@ -1509,6 +1579,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
     const mailboxTargets = collectActiveMailboxTargets_(ss, scopedSentEvents, queueInfo, scopeOpts);
     const stagedEvents = [];
     const assumedEventIdsToDelete = {};
+    const pendingCursorUpdates = {};
     const clientNotes = [];
     const msTokenCache = {};
     let detectedAuthUrl = '';
@@ -1609,7 +1680,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
 
     // Poll each isolated client mailbox target outside ScriptLock
     for (let tIdx = 0; tIdx < mailboxTargets.length; tIdx++) {
-      if (Date.now() > pollDeadlineMs - 10000) {
+      if (Date.now() > pollDeadlineMs - 15000) {
         const remainingTargets = mailboxTargets.length - tIdx;
         clientNotes.push(
           'Paused near sync time cap; ' + remainingTargets + ' remaining mailbox target(s) deferred to next sync.'
@@ -1638,7 +1709,9 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             stageNewEvent,
             ss,
             scopeOpts,
-            pollDeadlineMs
+            pollDeadlineMs,
+            pendingCursorUpdates,
+            clientNotes
           );
         }
       } catch (clientErr) {
@@ -1815,6 +1888,9 @@ function runEmailDeliverabilitySync_(silentMode, options) {
 
       refreshDeliverabilityFilterDropdowns_(ss);
       SpreadsheetApp.flush();
+
+      // Persist or clear mailbox resume cursors atomically after sheet commit + flush
+      commitDeliverabilityPollCursorUpdates_(pendingCursorUpdates);
     } finally {
       if (!writeAlreadyHeld) {
         try { writeLock.releaseLock(); } catch (eWriteUnlock) {}
@@ -1831,7 +1907,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       (autoSuppressedBounces > 0 ? ('\nAuto-suppressed ' + autoSuppressedBounces + ' hard-bounced email(s) in Lists & Settings.') : '') +
       (autoSuppressedOptOuts > 0 ? ('\nAuto-suppressed ' + autoSuppressedOptOuts + ' opt-out/unsubscribe email(s) in Lists & Settings.') : '') +
       (totalQueueSuppressedUpdated > 0 ? ('\nMarked ' + totalQueueSuppressedUpdated + ' suppressed row(s) in Prospect Review Queue.') : '') +
-      (clientNotes.length > 0 ? ('\nSkipped: ' + clientNotes.join(' | ')) : '');
+      (clientNotes.length > 0 ? ('\nNotes: ' + clientNotes.join(' | ')) : '');
 
     if (ui) ui.alert('Email Deliverability Sync Complete', summary, ui.ButtonSet.OK);
     else Logger.log(summary);
@@ -2097,14 +2173,23 @@ function buildGmailPermissionError_(rawErrMsg) {
 }
 
 /**
- * Polls Gmail events (Local Agency GmailApp OR External Client GmailRelay.gs v2.2+).
- * Runs completely OUTSIDE ScriptLock; stages draft promotions into queueInfo.pendingPromotions.
+ * Polls Gmail events (Local Agency GmailApp OR External Client GmailRelay.gs v2.4+).
+ * Runs completely OUTSIDE ScriptLock; paginates all search results, enforces pollDeadlineMs,
+ * and stages cursor updates + draft promotions for Phase 3 atomic commit.
  */
-function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, ss, scopeOpts, pollDeadlineMs) {
+function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, ss, scopeOpts, pollDeadlineMs, pendingCursorUpdates, clientNotes) {
   const clientName = String((target && target.clientName) || '').trim();
   if (!clientName) {
     throw new Error('Cannot poll Gmail events: Client / Owner is unresolved.');
   }
+
+  const cursorStore = pendingCursorUpdates || {};
+  const notesList = Array.isArray(clientNotes) ? clientNotes : [];
+  const cursorKey = buildDeliverabilityPollCursorKey_(clientName, 'Gmail');
+  const scopeKey = buildDeliverabilityScopeKey_(target, scopeOpts);
+  const localPollDeadlineMs = pollDeadlineMs
+    ? (pollDeadlineMs - 15000)
+    : (Date.now() + DELIVERABILITY_MAX_POLL_RUNTIME_MS - 15000);
 
   const isLocal = isDeliverabilityLocalClient_(clientName);
   const filterByCamp = Boolean(scopeOpts && scopeOpts.filterByCamp);
@@ -2148,155 +2233,257 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
     }
 
     try {
+      const savedCursor = loadDeliverabilityPollCursor_(cursorKey, scopeKey);
+      const cursor = savedCursor || normalizeDeliverabilityGmailCursor_(null);
+      let searchesPerformed = 0;
+      let partial = false;
+      let nextCursor = null;
+
       // 1. Detect manually sent local Gmail drafts
-      if (clientDrafts.length > 0) {
-        const activeDraftIds = {};
-        GmailApp.getDrafts().forEach(function(d) {
-          activeDraftIds[d.getId()] = true;
-        });
+      if (cursor.stage === 'drafts') {
+        if (clientDrafts.length > 0 && cursor.draftIndex < clientDrafts.length) {
+          const activeDraftIds = {};
+          GmailApp.getDrafts().forEach(function(d) {
+            activeDraftIds[d.getId()] = true;
+          });
 
-        clientDrafts.forEach(function(draftItem) {
-          if (activeDraftIds[draftItem.msgId]) return;
+          for (let i = cursor.draftIndex; i < clientDrafts.length; i++) {
+            const draftItem = clientDrafts[i];
+            if (activeDraftIds[draftItem.msgId]) continue;
 
-          const sentThreads = GmailApp.search('in:sent to:' + draftItem.email + ' newer_than:' + DELIVERABILITY_LOOKBACK_DAYS + 'd', 0, 5);
-          if (sentThreads && sentThreads.length > 0) {
-            const msgs = sentThreads[0].getMessages();
-            let matchedSentMsg = null;
-            for (let m = msgs.length - 1; m >= 0; m--) {
-              const mTo = String(msgs[m].getTo() || '').toLowerCase();
-              const mFrom = extractEmailAddress_(msgs[m].getFrom());
-              if (mTo.indexOf(draftItem.email) >= 0 && mFrom.indexOf('mailer-daemon') < 0 && mFrom.indexOf('postmaster') < 0) {
-                matchedSentMsg = msgs[m];
-                break;
-              }
+            if (searchesPerformed > 0 && Date.now() >= localPollDeadlineMs) {
+              partial = true;
+              nextCursor = {
+                stage: 'drafts',
+                draftIndex: i,
+                bounceStart: 0,
+                recipChunkIndex: 0,
+                replyStart: 0
+              };
+              break;
             }
-            if (!matchedSentMsg) matchedSentMsg = msgs[msgs.length - 1];
 
-            let rfcId = '';
-            try { rfcId = matchedSentMsg ? (matchedSentMsg.getHeader('Message-ID') || '') : ''; } catch (e) {}
-            const sentMsgId = rfcId || (matchedSentMsg ? matchedSentMsg.getId() : draftItem.msgId);
-            const sentAt = matchedSentMsg ? matchedSentMsg.getDate() : new Date();
+            searchesPerformed++;
+            const sentThreads = GmailApp.search('in:sent to:' + draftItem.email + ' newer_than:' + DELIVERABILITY_LOOKBACK_DAYS + 'd', 0, 5);
+            if (sentThreads && sentThreads.length > 0) {
+              const msgs = sentThreads[0].getMessages();
+              let matchedSentMsg = null;
+              for (let m = msgs.length - 1; m >= 0; m--) {
+                const mTo = String(msgs[m].getTo() || '').toLowerCase();
+                const mFrom = extractEmailAddress_(msgs[m].getFrom());
+                if (mTo.indexOf(draftItem.email) >= 0 && mFrom.indexOf('mailer-daemon') < 0 && mFrom.indexOf('postmaster') < 0) {
+                  matchedSentMsg = msgs[m];
+                  break;
+                }
+              }
+              if (!matchedSentMsg) matchedSentMsg = msgs[msgs.length - 1];
 
-            promoteQueueDraftToSent_(queueInfo, draftItem, sentMsgId, sentAt);
-            stageNewEvent({
-              client_id: clientName,
-              campaign_id: draftItem.campaignId,
-              provider: 'Gmail',
-              provider_message_id: sentMsgId,
-              event_type: 'Sent',
-              event_date: sentAt,
-              recipient: draftItem.email,
-              smtp_code: '250 2.0.0',
-              reason: 'Promoted from Gmail Draft to Sent'
-            });
-            trackedRecipients[draftItem.email] = true;
-            const sentObj = {
-              campaign_id: draftItem.campaignId,
-              recipient: draftItem.email,
-              event_date: sentAt,
-              provider_message_id: sentMsgId
-            };
-            indexDeliverabilityMsgId_(sentByMsgId, sentMsgId, sentObj);
-            sentByRecipient[draftItem.email] = sentObj;
+              let rfcId = '';
+              try { rfcId = matchedSentMsg ? (matchedSentMsg.getHeader('Message-ID') || '') : ''; } catch (e) {}
+              const sentMsgId = rfcId || (matchedSentMsg ? matchedSentMsg.getId() : draftItem.msgId);
+              const sentAt = matchedSentMsg ? matchedSentMsg.getDate() : new Date();
+
+              promoteQueueDraftToSent_(queueInfo, draftItem, sentMsgId, sentAt);
+              stageNewEvent({
+                client_id: clientName,
+                campaign_id: draftItem.campaignId,
+                provider: 'Gmail',
+                provider_message_id: sentMsgId,
+                event_type: 'Sent',
+                event_date: sentAt,
+                recipient: draftItem.email,
+                smtp_code: '250 2.0.0',
+                reason: 'Promoted from Gmail Draft to Sent'
+              });
+              trackedRecipients[draftItem.email] = true;
+              const sentObj = {
+                campaign_id: draftItem.campaignId,
+                recipient: draftItem.email,
+                event_date: sentAt,
+                provider_message_id: sentMsgId
+              };
+              indexDeliverabilityMsgId_(sentByMsgId, sentMsgId, sentObj);
+              sentByRecipient[draftItem.email] = sentObj;
+            }
           }
-        });
+        }
+
+        if (!partial) {
+          cursor.stage = 'bounces';
+          cursor.draftIndex = clientDrafts.length;
+          cursor.bounceStart = 0;
+        }
       }
 
-      // 2. Poll Gmail DSN bounce messages
-      const bounceThreads = GmailApp.search('from:(mailer-daemon OR postmaster) newer_than:' + DELIVERABILITY_LOOKBACK_DAYS + 'd', 0, 50);
-      bounceThreads.forEach(function(thread) {
-        const msgs = thread.getMessages();
-        msgs.forEach(function(msg) {
-          const msgFromAddr = extractEmailAddress_(msg.getFrom());
-          const msgSubj = String(msg.getSubject() || '');
-          const msgSubjLow = msgSubj.toLowerCase();
-          const isDsnMsg = (
-            msgFromAddr.indexOf('mailer-daemon') >= 0 ||
-            msgFromAddr.indexOf('postmaster') >= 0 ||
-            msgSubjLow.indexOf('delivery status notification') >= 0 ||
-            msgSubjLow.indexOf('undeliverable') === 0 ||
-            msgSubjLow.indexOf('mail delivery failed') >= 0 ||
-            msgSubjLow.indexOf('returned mail') >= 0
-          );
-          if (!isDsnMsg) return;
+      // 2. Paginate Gmail DSN bounce messages
+      if (!partial && cursor.stage === 'bounces') {
+        const bounceQuery = 'from:(mailer-daemon OR postmaster) newer_than:' + DELIVERABILITY_LOOKBACK_DAYS + 'd';
+        let bounceStart = cursor.bounceStart;
 
-          let raw = '';
-          try { raw = msg.getRawContent(); } catch (e) { raw = msg.getPlainBody() || ''; }
-          const parsedBounce = parseSmtpBounceDetails_(msgSubj, msg.getPlainBody() || '', raw);
-          const recip = parsedBounce.recipient;
-          if (!recip) return;
+        while (true) {
+          if (searchesPerformed > 0 && Date.now() >= localPollDeadlineMs) {
+            partial = true;
+            nextCursor = {
+              stage: 'bounces',
+              draftIndex: clientDrafts.length,
+              bounceStart: bounceStart,
+              recipChunkIndex: 0,
+              replyStart: 0
+            };
+            break;
+          }
 
-          const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
-          const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, parsedBounce.originalMessageId) ||
-            sentByRecipient[recip] ||
-            (qMatch ? { campaign_id: qMatch.campaignId } : null);
-          if (!matchSent) return;
-
-          stageNewEvent({
-            client_id: clientName,
-            campaign_id: matchSent.campaign_id,
-            provider: 'Gmail',
-            provider_message_id: parsedBounce.originalMessageId || matchSent.provider_message_id || msg.getId(),
-            event_type: 'Bounced',
-            event_date: msg.getDate(),
-            recipient: recip,
-            smtp_code: parsedBounce.smtpCode,
-            bounce_type: parsedBounce.bounceType,
-            reason: parsedBounce.reason,
-            fallbackSeed: msg.getId()
-          });
-        });
-      });
-
-      // 3. Poll prospect replies matching tracked recipients + Unsubscribe Reply Guard
-      const recipList = Object.keys(trackedRecipients);
-      if (recipList.length > 0) {
-        const myEmail = (function() {
-          try { return String(Session.getActiveUser().getEmail() || '').toLowerCase(); } catch (e) { return ''; }
-        })();
-
-        for (let idx = 0; idx < recipList.length; idx += 15) {
-          const chunk = recipList.slice(idx, idx + 15);
-          const query = 'in:anywhere newer_than:' + DELIVERABILITY_LOOKBACK_DAYS + 'd -from:mailer-daemon -from:postmaster (' +
-            chunk.map(function(e) { return 'from:' + e; }).join(' OR ') + ')';
-          const replyThreads = GmailApp.search(query, 0, 50);
-          replyThreads.forEach(function(thread) {
-            thread.getMessages().forEach(function(msg) {
+          searchesPerformed++;
+          const bounceThreads = GmailApp.search(bounceQuery, bounceStart, DELIVERABILITY_GMAIL_PAGE_SIZE) || [];
+          bounceThreads.forEach(function(thread) {
+            const msgs = thread.getMessages();
+            msgs.forEach(function(msg) {
               try {
                 if (msg.isDraft()) return;
               } catch (e) {}
 
-              const sender = extractEmailAddress_(msg.getFrom());
-              if (!sender || sender === myEmail || !trackedRecipients[sender]) return;
-              const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, sender, target.campaignIds);
-              const matchSent = sentByRecipient[sender] || (qMatch ? { campaign_id: qMatch.campaignId } : null);
-              if (!matchSent || !matchSent.campaign_id) return;
-
+              const msgFromAddr = extractEmailAddress_(msg.getFrom());
               const msgSubj = String(msg.getSubject() || '');
-              const msgPlain = String(msg.getPlainBody() || '');
-              const optOutCheck = detectOptOutUnsubscribeReply_(msgSubj, msgPlain);
-              const reasonText = optOutCheck.isOptOut
-                ? ('Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ' + msgSubj.slice(0, 120))
-                : ('Reply received: ' + msgSubj.slice(0, 120));
+              const msgSubjLow = msgSubj.toLowerCase();
+              const isDsnMsg = (
+                msgFromAddr.indexOf('mailer-daemon') >= 0 ||
+                msgFromAddr.indexOf('postmaster') >= 0 ||
+                msgSubjLow.indexOf('delivery status notification') >= 0 ||
+                msgSubjLow.indexOf('undeliverable') === 0 ||
+                msgSubjLow.indexOf('mail delivery failed') >= 0 ||
+                msgSubjLow.indexOf('returned mail') >= 0
+              );
+              if (!isDsnMsg) return;
+
+              let raw = '';
+              try { raw = msg.getRawContent(); } catch (e) { raw = msg.getPlainBody() || ''; }
+              const parsedBounce = parseSmtpBounceDetails_(msgSubj, msg.getPlainBody() || '', raw);
+              const recip = parsedBounce.recipient;
+              if (!recip) return;
+
+              const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
+              const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, parsedBounce.originalMessageId) ||
+                sentByRecipient[recip] ||
+                (qMatch ? { campaign_id: qMatch.campaignId } : null);
+              if (!matchSent) return;
 
               stageNewEvent({
                 client_id: clientName,
                 campaign_id: matchSent.campaign_id,
                 provider: 'Gmail',
-                provider_message_id: msg.getId(),
-                event_type: 'Replied',
+                provider_message_id: parsedBounce.originalMessageId || matchSent.provider_message_id || msg.getId(),
+                event_type: 'Bounced',
                 event_date: msg.getDate(),
-                recipient: sender,
-                smtp_code: '',
-                reason: reasonText,
-                isOptOut: optOutCheck.isOptOut,
-                optOutKeyword: optOutCheck.matchedKeyword,
+                recipient: recip,
+                smtp_code: parsedBounce.smtpCode,
+                bounce_type: parsedBounce.bounceType,
+                reason: parsedBounce.reason,
                 fallbackSeed: msg.getId()
               });
             });
           });
+
+          if (bounceThreads.length < DELIVERABILITY_GMAIL_PAGE_SIZE) {
+            cursor.stage = 'replies';
+            cursor.recipChunkIndex = 0;
+            cursor.replyStart = 0;
+            break;
+          }
+          bounceStart += bounceThreads.length;
         }
       }
+
+      // 3. Paginate prospect replies matching tracked recipients + Unsubscribe Reply Guard
+      if (!partial && cursor.stage === 'replies') {
+        const recipList = Object.keys(trackedRecipients).sort();
+        if (recipList.length > 0 && cursor.recipChunkIndex < recipList.length) {
+          const myEmail = (function() {
+            try { return String(Session.getActiveUser().getEmail() || '').toLowerCase(); } catch (e) { return ''; }
+          })();
+
+          let idx = cursor.recipChunkIndex;
+          let replyStart = cursor.replyStart;
+
+          while (idx < recipList.length) {
+            const chunk = recipList.slice(idx, idx + 15);
+            const query = 'in:anywhere newer_than:' + DELIVERABILITY_LOOKBACK_DAYS + 'd -from:mailer-daemon -from:postmaster (' +
+              chunk.map(function(e) { return 'from:' + e; }).join(' OR ') + ')';
+
+            while (true) {
+              if (searchesPerformed > 0 && Date.now() >= localPollDeadlineMs) {
+                partial = true;
+                nextCursor = {
+                  stage: 'replies',
+                  draftIndex: clientDrafts.length,
+                  bounceStart: 0,
+                  recipChunkIndex: idx,
+                  replyStart: replyStart
+                };
+                break;
+              }
+
+              searchesPerformed++;
+              const replyThreads = GmailApp.search(query, replyStart, DELIVERABILITY_GMAIL_PAGE_SIZE) || [];
+              replyThreads.forEach(function(thread) {
+                thread.getMessages().forEach(function(msg) {
+                  try {
+                    if (msg.isDraft()) return;
+                  } catch (e) {}
+
+                  const sender = extractEmailAddress_(msg.getFrom());
+                  if (!sender || sender === myEmail || !trackedRecipients[sender]) return;
+                  const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, sender, target.campaignIds);
+                  const matchSent = sentByRecipient[sender] || (qMatch ? { campaign_id: qMatch.campaignId } : null);
+                  if (!matchSent || !matchSent.campaign_id) return;
+
+                  const msgSubj = String(msg.getSubject() || '');
+                  const msgPlain = String(msg.getPlainBody() || '');
+                  const optOutCheck = detectOptOutUnsubscribeReply_(msgSubj, msgPlain);
+                  const reasonText = optOutCheck.isOptOut
+                    ? ('Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ' + msgSubj.slice(0, 120))
+                    : ('Reply received: ' + msgSubj.slice(0, 120));
+
+                  stageNewEvent({
+                    client_id: clientName,
+                    campaign_id: matchSent.campaign_id,
+                    provider: 'Gmail',
+                    provider_message_id: msg.getId(),
+                    event_type: 'Replied',
+                    event_date: msg.getDate(),
+                    recipient: sender,
+                    smtp_code: '',
+                    reason: reasonText,
+                    isOptOut: optOutCheck.isOptOut,
+                    optOutKeyword: optOutCheck.matchedKeyword,
+                    fallbackSeed: msg.getId()
+                  });
+                });
+              });
+
+              if (replyThreads.length < DELIVERABILITY_GMAIL_PAGE_SIZE) {
+                idx += 15;
+                replyStart = 0;
+                break;
+              }
+              replyStart += replyThreads.length;
+            }
+
+            if (partial) break;
+          }
+        }
+      }
+
+      if (partial && nextCursor) {
+        cursorStore[cursorKey] = {
+          cursor: nextCursor,
+          savedAt: Date.now(),
+          scopeKey: scopeKey
+        };
+        notesList.push(clientName + ' (Gmail): paused near sync budget at ' + nextCursor.stage + '; resume cursor saved for next sync.');
+      } else {
+        cursorStore[cursorKey] = null;
+      }
+
       return;
     } catch (gmailErr) {
       const errMsg = String(gmailErr && gmailErr.message ? gmailErr.message : gmailErr);
@@ -2307,7 +2494,7 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
     }
   }
 
-  // EXTERNAL CLIENT: Strict zero-fallback ClientGmailRelay.gs pollEvents call
+  // EXTERNAL CLIENT: Strict zero-fallback ClientGmailRelay.gs multi-page pollEvents loop
   if (typeof resolveClientScopedSecret_ !== 'function') {
     throw new Error('resolveClientScopedSecret_ helper not found.');
   }
@@ -2318,126 +2505,178 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
     throw new Error('Invalid GMAIL_RELAY_URL for "' + clientName + '".');
   }
 
-  const pollPayload = {
-    secret: secRes.key,
-    action: 'pollEvents',
-    lookbackDays: DELIVERABILITY_LOOKBACK_DAYS,
-    trackedDrafts: clientDrafts.map(function(d) { return { draftId: d.msgId, email: d.email, campaignId: d.campaignId }; }),
-    trackedRecipients: Object.keys(trackedRecipients),
-    clientName: clientName
-  };
+  const allDraftsPayload = clientDrafts.map(function(d) {
+    return { draftId: d.msgId, email: d.email, campaignId: d.campaignId };
+  });
 
-  const relayTimeoutSec = computeDeliverabilityTimeoutSec_(DELIVERABILITY_RELAY_TIMEOUT_SECONDS, pollDeadlineMs);
-  let res;
-  try {
-    res = UrlFetchApp.fetch(urlRes.key, {
-      method: 'post',
-      contentType: 'application/json',
-      payload: JSON.stringify(pollPayload),
-      muteHttpExceptions: true,
-      timeoutSeconds: relayTimeoutSec
-    });
-  } catch (relayFetchErr) {
-    throw new Error(
-      'Relay pollEvents transport/timeout (' + relayTimeoutSec + 's limit): ' +
-      String(relayFetchErr && relayFetchErr.message ? relayFetchErr.message : relayFetchErr)
-    );
-  }
+  let currentCursor = loadDeliverabilityPollCursor_(cursorKey, scopeKey);
+  let relayPagesRun = 0;
+  let relayPartial = false;
+  let nextCursorToSave = null;
 
-  const code = res.getResponseCode();
-  const bodyText = res.getContentText() || '';
-  if (code >= 300) {
-    throw new Error('Relay HTTP ' + code + ': ' + bodyText.slice(0, 180));
-  }
-
-  let parsed = {};
-  try { parsed = JSON.parse(bodyText); } catch (e) {
-    throw new Error('Relay returned non-JSON response during pollEvents.');
-  }
-  if (!parsed || parsed.success !== true) {
-    throw new Error(parsed && parsed.error ? parsed.error : 'Relay pollEvents failed (upgrade ClientGmailRelay.gs to v2.2+).');
-  }
-
-  (parsed.promotedDrafts || []).forEach(function(pd) {
-    const matchDraft = clientDrafts.find(function(d) { return d.msgId === pd.draftId || d.email === String(pd.recipient || '').toLowerCase(); });
-    const campId = (pd.campaignId || (matchDraft ? matchDraft.campaignId : ''));
-    const recip = String(pd.recipient || (matchDraft ? matchDraft.email : '')).toLowerCase();
-    const sentAt = pd.eventDate ? new Date(pd.eventDate) : new Date();
-    const sentMsgId = String(pd.rfcMessageId || pd.messageId || pd.draftId || '');
-
-    if (matchDraft) {
-      promoteQueueDraftToSent_(queueInfo, matchDraft, sentMsgId, sentAt);
+  while (relayPagesRun < DELIVERABILITY_RELAY_MAX_PAGES_PER_SYNC) {
+    if (relayPagesRun > 0 && Date.now() > localPollDeadlineMs) {
+      relayPartial = true;
+      nextCursorToSave = currentCursor;
+      break;
     }
-    if (campId && recip && (!filterByCamp || target.campaignIds[campId])) {
+
+    const relayTimeoutSec = computeDeliverabilityTimeoutSec_(DELIVERABILITY_RELAY_TIMEOUT_SECONDS, pollDeadlineMs);
+    const maxRelayDurationMs = Math.min(20000, Math.max(6000, (relayTimeoutSec - 8) * 1000));
+
+    const pollPayload = {
+      secret: secRes.key,
+      action: 'pollEvents',
+      lookbackDays: DELIVERABILITY_LOOKBACK_DAYS,
+      trackedDrafts: allDraftsPayload,
+      trackedRecipients: Object.keys(trackedRecipients).sort(),
+      maxDurationMs: maxRelayDurationMs,
+      cursor: currentCursor,
+      clientName: clientName
+    };
+
+    let res;
+    try {
+      res = UrlFetchApp.fetch(urlRes.key, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify(pollPayload),
+        muteHttpExceptions: true,
+        timeoutSeconds: relayTimeoutSec
+      });
+    } catch (relayFetchErr) {
+      throw new Error(
+        'Relay pollEvents transport/timeout (' + relayTimeoutSec + 's limit): ' +
+        String(relayFetchErr && relayFetchErr.message ? relayFetchErr.message : relayFetchErr)
+      );
+    }
+
+    const code = res.getResponseCode();
+    const bodyText = res.getContentText() || '';
+    if (code >= 300) {
+      throw new Error('Relay HTTP ' + code + ': ' + bodyText.slice(0, 180));
+    }
+
+    let parsed = {};
+    try { parsed = JSON.parse(bodyText); } catch (e) {
+      throw new Error('Relay returned non-JSON response during pollEvents.');
+    }
+    if (!parsed || parsed.success !== true) {
+      throw new Error(parsed && parsed.error ? parsed.error : 'Relay pollEvents failed (upgrade ClientGmailRelay.gs to v2.4+).');
+    }
+
+    (parsed.promotedDrafts || []).forEach(function(pd) {
+      const matchDraft = clientDrafts.find(function(d) { return d.msgId === pd.draftId || d.email === String(pd.recipient || '').toLowerCase(); });
+      const campId = (pd.campaignId || (matchDraft ? matchDraft.campaignId : ''));
+      const recip = String(pd.recipient || (matchDraft ? matchDraft.email : '')).toLowerCase();
+      const sentAt = pd.eventDate ? new Date(pd.eventDate) : new Date();
+      const sentMsgId = String(pd.rfcMessageId || pd.messageId || pd.draftId || '');
+
+      if (matchDraft) {
+        promoteQueueDraftToSent_(queueInfo, matchDraft, sentMsgId, sentAt);
+      }
+      if (campId && recip && (!filterByCamp || target.campaignIds[campId])) {
+        stageNewEvent({
+          client_id: clientName,
+          campaign_id: campId,
+          provider: 'Gmail',
+          provider_message_id: sentMsgId,
+          event_type: 'Sent',
+          event_date: sentAt,
+          recipient: recip,
+          smtp_code: '250 2.0.0',
+          reason: 'Promoted from Client Gmail Draft to Sent'
+        });
+        trackedRecipients[recip] = true;
+        const sentObj = { campaign_id: campId, recipient: recip, provider_message_id: sentMsgId, event_date: sentAt };
+        indexDeliverabilityMsgId_(sentByMsgId, sentMsgId, sentObj);
+        sentByRecipient[recip] = sentObj;
+      }
+    });
+
+    (parsed.bounces || []).forEach(function(b) {
+      const recip = String(b.recipient || '').toLowerCase();
+      const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
+      const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, b.originalMessageId) || sentByRecipient[recip];
+      if (!matchSent && !qMatch) return;
+      const campId = matchSent ? matchSent.campaign_id : qMatch.campaignId;
+
       stageNewEvent({
         client_id: clientName,
         campaign_id: campId,
         provider: 'Gmail',
-        provider_message_id: sentMsgId,
-        event_type: 'Sent',
-        event_date: sentAt,
+        provider_message_id: b.originalMessageId || (matchSent ? matchSent.provider_message_id : '') || b.messageId || '',
+        event_type: 'Bounced',
+        event_date: b.eventDate ? new Date(b.eventDate) : new Date(),
         recipient: recip,
-        smtp_code: '250 2.0.0',
-        reason: 'Promoted from Client Gmail Draft to Sent'
+        smtp_code: b.smtpCode || 'UNKNOWN',
+        bounce_type: b.bounceType || 'Soft',
+        reason: b.reason || 'Bounce reported by Client Gmail Relay',
+        fallbackSeed: b.messageId || ''
       });
-      trackedRecipients[recip] = true;
-      const sentObj = { campaign_id: campId, recipient: recip, provider_message_id: sentMsgId, event_date: sentAt };
-      indexDeliverabilityMsgId_(sentByMsgId, sentMsgId, sentObj);
-      sentByRecipient[recip] = sentObj;
+    });
+
+    (parsed.replies || []).forEach(function(r) {
+      const recip = String(r.recipient || '').toLowerCase();
+      const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
+      const matchSent = (r.inReplyTo && lookupDeliverabilityByMsgId_(sentByMsgId, r.inReplyTo)) || sentByRecipient[recip];
+      const campId = matchSent ? matchSent.campaign_id : (qMatch ? qMatch.campaignId : '');
+      if (!campId || !recip) return;
+
+      const rSubj = String(r.subject || '');
+      const rBody = String(r.bodySnippet || r.plainBody || r.body || '');
+      const optOutCheck = detectOptOutUnsubscribeReply_(rSubj, rBody);
+      const reasonText = optOutCheck.isOptOut
+        ? ('Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ' + rSubj.slice(0, 120))
+        : (r.reason || ('Reply received: ' + rSubj.slice(0, 120)));
+
+      stageNewEvent({
+        client_id: clientName,
+        campaign_id: campId,
+        provider: 'Gmail',
+        provider_message_id: r.messageId || '',
+        event_type: 'Replied',
+        event_date: r.eventDate ? new Date(r.eventDate) : new Date(),
+        recipient: recip,
+        smtp_code: '',
+        reason: reasonText,
+        isOptOut: optOutCheck.isOptOut,
+        optOutKeyword: optOutCheck.matchedKeyword,
+        fallbackSeed: r.messageId || ''
+      });
+    });
+
+    relayPagesRun++;
+
+    if (!parsed.partial || !parsed.nextCursor) {
+      relayPartial = false;
+      nextCursorToSave = null;
+      break;
     }
-  });
 
-  (parsed.bounces || []).forEach(function(b) {
-    const recip = String(b.recipient || '').toLowerCase();
-    const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
-    const matchSent = lookupDeliverabilityByMsgId_(sentByMsgId, b.originalMessageId) || sentByRecipient[recip];
-    if (!matchSent && !qMatch) return;
-    const campId = matchSent ? matchSent.campaign_id : qMatch.campaignId;
+    const prevStr = JSON.stringify(currentCursor || {});
+    const nextStr = JSON.stringify(parsed.nextCursor || {});
+    if (prevStr === nextStr) {
+      relayPartial = false;
+      nextCursorToSave = null;
+      break;
+    }
 
-    stageNewEvent({
-      client_id: clientName,
-      campaign_id: campId,
-      provider: 'Gmail',
-      provider_message_id: b.originalMessageId || (matchSent ? matchSent.provider_message_id : '') || b.messageId || '',
-      event_type: 'Bounced',
-      event_date: b.eventDate ? new Date(b.eventDate) : new Date(),
-      recipient: recip,
-      smtp_code: b.smtpCode || 'UNKNOWN',
-      bounce_type: b.bounceType || 'Soft',
-      reason: b.reason || 'Bounce reported by Client Gmail Relay',
-      fallbackSeed: b.messageId || ''
-    });
-  });
+    currentCursor = parsed.nextCursor;
+    relayPartial = true;
+    nextCursorToSave = currentCursor;
+  }
 
-  (parsed.replies || []).forEach(function(r) {
-    const recip = String(r.recipient || '').toLowerCase();
-    const qMatch = findQueueItemForRecipientAndCampaigns_(queueInfo, recip, target.campaignIds);
-    const matchSent = (r.inReplyTo && lookupDeliverabilityByMsgId_(sentByMsgId, r.inReplyTo)) || sentByRecipient[recip];
-    const campId = matchSent ? matchSent.campaign_id : (qMatch ? qMatch.campaignId : '');
-    if (!campId || !recip) return;
-
-    const rSubj = String(r.subject || '');
-    const rBody = String(r.bodySnippet || r.plainBody || r.body || '');
-    const optOutCheck = detectOptOutUnsubscribeReply_(rSubj, rBody);
-    const reasonText = optOutCheck.isOptOut
-      ? ('Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ' + rSubj.slice(0, 120))
-      : (r.reason || ('Reply received: ' + rSubj.slice(0, 120)));
-
-    stageNewEvent({
-      client_id: clientName,
-      campaign_id: campId,
-      provider: 'Gmail',
-      provider_message_id: r.messageId || '',
-      event_type: 'Replied',
-      event_date: r.eventDate ? new Date(r.eventDate) : new Date(),
-      recipient: recip,
-      smtp_code: '',
-      reason: reasonText,
-      isOptOut: optOutCheck.isOptOut,
-      optOutKeyword: optOutCheck.matchedKeyword,
-      fallbackSeed: r.messageId || ''
-    });
-  });
+  if (relayPartial && nextCursorToSave) {
+    cursorStore[cursorKey] = {
+      cursor: nextCursorToSave,
+      savedAt: Date.now(),
+      scopeKey: scopeKey
+    };
+    notesList.push(clientName + ' (Relay): partial sync paused at ' + String(nextCursorToSave.stage || 'page') + '; resume cursor saved for next sync.');
+  } else {
+    cursorStore[cursorKey] = null;
+  }
 }
 
 /**
