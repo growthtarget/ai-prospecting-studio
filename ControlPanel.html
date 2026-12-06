@@ -559,12 +559,26 @@
       </div>
     </div>
 
+    <?
+      function safeScriptJson_(val, fallback) {
+        var json = JSON.stringify(val !== undefined ? val : fallback);
+        if (json === undefined) {
+          json = JSON.stringify(fallback);
+        }
+        return json
+          .replace(/</g, '\\u003c')
+          .replace(/>/g, '\\u003e')
+          .replace(/&/g, '\\u0026')
+          .replace(/\u2028/g, '\\u2028')
+          .replace(/\u2029/g, '\\u2029');
+      }
+    ?>
     <script>
-      var serverCampaigns = <?!= (typeof initialCampaigns !== 'undefined' && initialCampaigns) ? JSON.stringify(initialCampaigns) : '[]' ?>;
-      var serverConfigsMap = <?!= (typeof initialConfigsMap !== 'undefined' && initialConfigsMap) ? JSON.stringify(initialConfigsMap) : '{}' ?>;
-      var serverClients = <?!= (typeof initialClients !== 'undefined' && initialClients) ? JSON.stringify(initialClients) : '["Growth Target"]' ?>;
-      var serverInactiveClients = <?!= (typeof initialInactiveClients !== 'undefined' && initialInactiveClients) ? JSON.stringify(initialInactiveClients) : '[]' ?>;
-      var currentActiveId = '<?= (typeof activeCampaignId !== 'undefined' && activeCampaignId) ? activeCampaignId : "" ?>';
+      var serverCampaigns = <?!= safeScriptJson_((typeof initialCampaigns !== 'undefined' && initialCampaigns) ? initialCampaigns : [], []) ?>;
+      var serverConfigsMap = <?!= safeScriptJson_((typeof initialConfigsMap !== 'undefined' && initialConfigsMap) ? initialConfigsMap : {}, {}) ?>;
+      var serverClients = <?!= safeScriptJson_((typeof initialClients !== 'undefined' && initialClients) ? initialClients : ['Growth Target'], ['Growth Target']) ?>;
+      var serverInactiveClients = <?!= safeScriptJson_((typeof initialInactiveClients !== 'undefined' && initialInactiveClients) ? initialInactiveClients : [], []) ?>;
+      var currentActiveId = <?!= safeScriptJson_((typeof activeCampaignId !== 'undefined' && activeCampaignId) ? String(activeCampaignId) : '', '') ?>;
       var lastValidClientOwner = 'Growth Target';
       var isPipelineBusy = false;
 

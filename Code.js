@@ -1568,7 +1568,8 @@ function selectAndActivateCampaign(cid) {
 /**
  * Direct Campaign Pipeline Saver (LOCKED 38 PARAMETERS SCHEMA):
  * Preserves the exact 38 parameter rows in Campaign Configuration without erasing validations.
- * Stores extended settings (searchProvider, searchEndpoint, b2bDbProvider, b2bDbEndpoint,
+ * Rejects silent Client / Owner changes for existing campaigns (fail-closed) and stores
+ * extended settings (searchProvider, searchEndpoint, b2bDbProvider, b2bDbEndpoint,
  * senderEmail, replyToEmail, presetNeed) safely inside Campaigns Col AA JSON.
  */
 function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
@@ -1579,16 +1580,47 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) throw new Error('No active spreadsheet found.');
 
-  const campId = String(payload.id).trim();
+  let campId = String(payload.id).trim();
+  const campIdLower = campId.toLowerCase();
   const campName = payload.name || campId;
   let clientOwner = String(payload.department || '').trim();
 
-  if (!clientOwner) {
+  // Fail-closed ownership guard: never allow save/activation to silently reassign an existing campaign
+  const existingOwnerRec = lookupCampaignOwnershipRecord_(campId, ss);
+  if (existingOwnerRec.foundCampaign && existingOwnerRec.clientName) {
+    if (clientOwner && !clientNamesMatch_(existingOwnerRec.clientName, clientOwner)) {
+      throw new Error(
+        'Cannot change Client / Owner of existing campaign "' + campId + '" from "' +
+        existingOwnerRec.clientName + '" to "' + clientOwner +
+        '". Use a new Campaign ID for "' + clientOwner +
+        '" (or update Department directly in Campaigns if reassigning intentionally).'
+      );
+    }
+    clientOwner = existingOwnerRec.clientName;
+  } else if (!clientOwner) {
     clientOwner = resolveCampaignClientName_(campId, '', ss);
   }
+
   if (!clientOwner) {
     throw new Error('Client / Owner (Department) is required to save or activate campaign "' + campId + '".');
   }
+
+  let status = payload.status || '';
+  const campSheetExisting = ss.getSheetByName('Campaigns');
+  if (campSheetExisting && campSheetExisting.getLastRow() > 1) {
+    const cRows = campSheetExisting.getDataRange().getValues();
+    for (let r = 1; r < cRows.length; r++) {
+      const existingRowId = String(cRows[r][0] || '').trim();
+      if (existingRowId && existingRowId.toLowerCase() === campIdLower) {
+        campId = existingRowId;
+        if (!status && cRows[r][3]) {
+          status = String(cRows[r][3]).trim();
+        }
+        break;
+      }
+    }
+  }
+  if (!status) status = 'Active';
 
   const existingJson = readCampaignExtendedJson_(ss, campId);
   const searchProvider = String(
@@ -1629,18 +1661,6 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   });
   if (!clientExists && !isActivationOnly) {
     addClientAccountToSettings(clientOwner);
-  }
-
-  let status = payload.status || 'Active';
-  const campSheetExisting = ss.getSheetByName('Campaigns');
-  if (campSheetExisting && campSheetExisting.getLastRow() > 1 && !payload.status) {
-    const cRows = campSheetExisting.getDataRange().getValues();
-    for (let r = 1; r < cRows.length; r++) {
-      if (String(cRows[r][0]).trim() === campId && cRows[r][3]) {
-        status = String(cRows[r][3]).trim();
-        break;
-      }
-    }
   }
 
   let configSheet = ss.getSheetByName('Campaign Configuration');
@@ -1719,7 +1739,7 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   if (cLast > 1) {
     const campA = campSheet.getRange(2, 1, cLast - 1, 1).getValues();
     for (let cr = 0; cr < campA.length; cr++) {
-      if (String(campA[cr][0] || '').trim() === campId) {
+      if (String(campA[cr][0] || '').trim().toLowerCase() === campIdLower) {
         cTargetRow = cr + 2;
         cFound = true;
         break;
@@ -1730,6 +1750,7 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
 
   if (!isActivationOnly || !cFound) {
     const normalizedPayload = Object.assign({}, existingJson, payload, {
+      id: campId,
       department: clientOwner,
       searchProvider: searchProvider,
       searchEndpoint: searchEndpoint,
@@ -1795,7 +1816,7 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   if (pLast > 1) {
     const colA = pSheet.getRange(2, 1, pLast - 1, 1).getValues();
     for (let r = 0; r < colA.length; r++) {
-      if (String(colA[r][0] || '').trim() === campId) {
+      if (String(colA[r][0] || '').trim().toLowerCase() === campIdLower) {
         pTargetRow = r + 2;
         pFound = true;
         break;
@@ -1866,6 +1887,7 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   }
 
   const dashboardPayload = Object.assign({}, payload, {
+    id: campId,
     department: clientOwner,
     status: status,
     searchProvider: searchProvider,
