@@ -23,7 +23,8 @@
  * 2. Out-of-Credits Auto-Bypass: Circuit-breaks exhausted optional Search/B2B
  *    services, logs OUT_OF_CREDITS_BYPASS / SERVICE_BYPASSED to canonical 6-col
  *    Execution Logs, sends 6h cooldown email alerts, and never halts.
- * 3. Total Campaign Cap Enforcement & Scenario B Deduplication (Enhanced).
+ * 3. Total Campaign Cap Enforcement, Placeholder-Name/Domain Filtering &
+ *    Scenario B Deduplication (Enhanced).
  * 4. Dual-Tab Population ("Company Database" + 25-col "Company Intelligence")
  *    & Grounded Citations ("Research Evidence"), strictly honoring dropdown rules.
  * ============================================================================
@@ -541,12 +542,81 @@ function logDiscoveryB2bUsage_(campaignId, clientName, serviceName, op, httpStat
   }
 }
 
+/**
+ * Rejects vague, truncated, or AI-placeholder company names (e.g. "hydro One Inc. supply chain division or similar...")
+ * while preserving legitimate operating company names (e.g. "Ballard Power Systems Inc.", "SimilarWeb Ltd.", "Target Corporation").
+ */
+function isPlaceholderCompanyName_(name) {
+  const raw = String(name || '').trim();
+  if (!raw || raw.length < 2) return true;
+
+  // Reject truncated / unfinished descriptions ("...", "..", or Unicode ellipsis "…")
+  if (/\.{2,}|…/.test(raw)) return true;
+
+  // Reject bracketed template placeholders like "[Company Name]" or "<Target Company>"
+  if (/^\[.*\]$|^<.*>$/.test(raw)) return true;
+
+  const lower = raw.toLowerCase().replace(/\s+/g, ' ').trim();
+
+  // Exact placeholder / empty strings
+  if (/^(?:n\/a|na|none|null|undefined|unknown|tbd|tba|to be determined|placeholder|various|multiple|other|etc\.?|company name|exact operating name|target company|prospect company|sample company|test company|example company|example corp\.?|confidential|undisclosed|anonymous|redacted|stealth|stealth startup)$/.test(lower)) {
+    return true;
+  }
+
+  // Vague comparative or list-padding phrases ("or similar", "or equivalent", "such as", "e.g.", "among others")
+  if (/\b(?:or\s+(?:similar|equivalent|comparable|alike|the\s+like)|similar\s+compan(?:y|ies)|such\s+as|for\s+example|e\.g\.|i\.e\.|among\s+others|and\s+(?:others|more|similar))\b/i.test(lower)) {
+    return true;
+  }
+
+  // Trailing ", etc." / "and etc." / "etc."
+  if (/(?:,\s*etc\.?$|\band\s+etc\.?$|\betc\.$)/i.test(lower)) {
+    return true;
+  }
+
+  // Generic unnamed descriptions with no real brand ("A leading energy company", "Various Canadian utilities")
+  if (/^(?:a|an|any|some)\s+(?:[\w-]+\s+){0,3}(?:company|firm|business|organization|enterprise|utility|manufacturer|supplier|vendor|provider)\s*$/i.test(lower)) {
+    return true;
+  }
+  if (/^(?:leading|major|various|multiple|several|other|similar|top|key)\s+(?:[\w&-]+\s+){0,3}(?:companies|firms|businesses|organizations|enterprises|utilities|manufacturers|suppliers|vendors|providers)\s*$/i.test(lower)) {
+    return true;
+  }
+
+  // Leading placeholder prefixes ("Unknown Company", "Unnamed Entity", "Sample Organization")
+  if (/^(?:unknown|unnamed|unspecified|generic|sample|placeholder|example)\s+(?:company|corp|corporation|enterprise|firm|organization|entity|division|subsidiary|business)\b/i.test(lower)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Rejects template/RFC placeholder domains so hallucinated example websites never get saved.
+ */
+function isPlaceholderCompanyDomain_(domain) {
+  const dom = extractDiscoveryDomainFromUrl_(domain);
+  if (!dom) return false;
+  const blocked = {
+    'example.com': true,
+    'example.org': true,
+    'example.net': true,
+    'companydomain.com': true,
+    'companyname.com': true,
+    'domain.com': true,
+    'yourdomain.com': true,
+    'website.com': true,
+    'placeholder.com': true,
+    'localhost': true
+  };
+  return Boolean(blocked[dom]);
+}
+
 function normalizeDiscoveryB2bCandidate_(rawObj, providerName) {
   if (!rawObj || typeof rawObj !== 'object') return null;
   const companyName = String(rawObj.companyName || rawObj.name || rawObj.organization || rawObj.display_name || '').trim();
   const rawSite = String(rawObj.website || rawObj.website_url || rawObj.primary_domain || rawObj.domain || '').trim();
   const domain = extractDiscoveryDomainFromUrl_(rawSite);
   if (!companyName || !domain) return null;
+  if (isPlaceholderCompanyName_(companyName) || isPlaceholderCompanyDomain_(domain)) return null;
 
   const website = /^https?:\/\//i.test(rawSite) ? rawSite : ('https://' + domain);
   const empNum = Number(rawObj.estimated_num_employees || rawObj.employee_count || rawObj.employeeCount || 0);
@@ -1422,7 +1492,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
         count: 0,
         hasWarnings: hasWarnings,
         warnings: runtimeState.warnings,
-        message: discoveryMethodLabel + ' returned only duplicate or suppressed companies for ' + config.id +
+        message: discoveryMethodLabel + ' returned only duplicate, suppressed, or placeholder companies for ' + config.id +
           '. Try running Discovery again or broadening your criteria.' + warningSuffix
       };
     }
@@ -1622,7 +1692,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
       if (addedCount === 0) {
         ui.alert(
           'No Net-New Companies Added',
-          discoveryMethodLabel + ' returned only duplicate or suppressed companies for ' + config.id + '.\nTry running Discovery again or broadening your criteria.' + warningSuffix,
+          discoveryMethodLabel + ' returned only duplicate, suppressed, or placeholder companies for ' + config.id + '.\nTry running Discovery again or broadening your criteria.' + warningSuffix,
           ui.ButtonSet.OK
         );
       } else {
@@ -1656,6 +1726,9 @@ function extractDiscoveredCompaniesList_(aiResponse) {
 
   if (!payload && aiResponse.text && typeof parseGeminiJsonOutput_ === 'function') {
     payload = parseGeminiJsonOutput_(aiResponse.text);
+  }
+  if (!payload && aiResponse.text) {
+    payload = parseDiscoveryJsonSafely_(aiResponse.text);
   }
   if (!payload) return [];
 
@@ -1743,8 +1816,8 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
   }
 
   lines.push('DISCOVERY & QUALIFICATION RULES:');
-  lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, and size. Never invent fictional company names.');
-  lines.push('2. Return official root website URLs (e.g. "https://companyname.com").');
+  lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, and size. Never invent fictional company names, and NEVER output vague, generic, or placeholder descriptions (such as "...or similar", "division or similar...", "TBD", "N/A", "Unknown", "e.g.", or truncated names ending in "..."). Return only exact legal or operating company names.');
+  lines.push('2. Return official root website URLs (e.g. "https://companyname.com"). Never output example/template domains.');
   if (existingList.length > 0 && limit > targetNetNew) {
     lines.push('3. Return ' + limit + ' distinct net-new real companies ranked highest fit first (so at least ' + targetNetNew + ' unique company qualifies without overlapping the exclusion list).');
   } else {
@@ -1860,8 +1933,8 @@ function normalizeDiscoverySolutionFit_(rawVal, status, score) {
 
 /**
  * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence".
- * Merges verified B2B firmographics when matched, blocks suppressed domains & Scenario B duplicates,
- * enforces strict dropdown validation values, and honors maxToAdd cap.
+ * Merges verified B2B firmographics when matched, blocks placeholder names/domains, suppressed domains,
+ * & Scenario B duplicates, enforces strict dropdown validation values, and honors maxToAdd cap.
  */
 function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, config, providerLabel, aiResponse, maxToAdd, suppressedDomains, b2bCandidates, searchContext) {
   let dbSheet = spreadsheet.getSheetByName('Company Database');
@@ -1962,6 +2035,8 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
 
   let addedCount = 0;
   let suppressedSkippedCount = 0;
+  let placeholderSkippedCount = 0;
+  const placeholderSamples = [];
   const now = new Date();
   const dateStr = now.toISOString().split('T')[0];
 
@@ -1981,8 +2056,22 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     const rawName = String(item.companyName || item.name || item.company_name || item.organization || '').trim();
     if (!rawName) return;
 
+    if (isPlaceholderCompanyName_(rawName)) {
+      placeholderSkippedCount++;
+      if (placeholderSamples.length < 3) placeholderSamples.push(rawName.slice(0, 60));
+      Logger.log('Skipped placeholder/vague company name in ' + campaignId + ': ' + rawName);
+      return;
+    }
+
     const rawSite = String(item.website || item.url || item.domain || item.websiteUrl || '').trim();
     const rawDomain = extractDiscoveryDomainFromUrl_(rawSite);
+    if (isPlaceholderCompanyDomain_(rawDomain)) {
+      placeholderSkippedCount++;
+      if (placeholderSamples.length < 3) placeholderSamples.push(rawName.slice(0, 40) + ' (' + rawDomain + ')');
+      Logger.log('Skipped placeholder domain in ' + campaignId + ': ' + rawName + ' (' + rawDomain + ')');
+      return;
+    }
+
     const matchedB2b = (rawDomain && b2bByDomain[rawDomain]) || b2bByName[normalizeCompanyNameForDedup_(rawName)] || null;
 
     const companyName = rawName || (matchedB2b ? matchedB2b.companyName : '');
@@ -2104,6 +2193,18 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       'Lists & Settings',
       'INFO',
       '[' + config.department + '] Excluded ' + suppressedSkippedCount + ' suppressed/competitor domain candidate(s) during Company Discovery.'
+    );
+  }
+
+  if (placeholderSkippedCount > 0) {
+    logDiscoveryExecutionEvent_(
+      spreadsheet,
+      campaignId,
+      'PLACEHOLDER_EXCLUDED',
+      'Company Discovery',
+      'INFO',
+      '[' + config.department + '] Filtered ' + placeholderSkippedCount +
+        ' placeholder/vague company candidate(s): ' + placeholderSamples.join('; ')
     );
   }
 
