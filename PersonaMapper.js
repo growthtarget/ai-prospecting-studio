@@ -2855,7 +2855,7 @@ function makeCompanyIntelligenceRecord_(source, enrichment, score, citations, se
     'Business Triggers': enrichment.businessTriggers || settings['Custom Business Needs'] || '', 'eValuater Solution Fit': normalizeSolutionFit_(enrichment.solutionFit, score),
     'Company Opportunity Score': score.score, 'Company Opportunity': score.label, 'Company Score Rationale': score.rationale,
     'Evidence URLs': Array.from(new Set(urls)).join('\n'), 'Evidence Checked Date': new Date().toISOString().split('T')[0],
-    'Verification Status': urls.length ? 'Verified' : 'Needs review', 'Human Review Status': 'Accepted', 'Last Enriched At': new Date().toLocaleString()
+    'Verification Status': urls.length ? 'Verified' : 'Needs review', 'Human Review Status': 'Pending', 'Last Enriched At': new Date().toLocaleString()
   };
 }
 

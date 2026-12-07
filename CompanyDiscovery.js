@@ -26,7 +26,8 @@
  * 3. Strict Score (0-100) & Grounded Evidence Qualification Gates, Placeholder
  *    Filtering, Total Campaign Cap Enforcement & Scenario B Deduplication.
  * 4. Dual-Tab Population ("Company Database" + 25-col "Company Intelligence")
- *    & Grounded Citations ("Research Evidence"), strictly honoring dropdown rules.
+ *    & Grounded Citations ("Research Evidence"), strictly honoring dropdown rules
+ *    and keeping Human Review Status = "Pending" until an operator acts.
  * ============================================================================
  */
 
@@ -2045,7 +2046,8 @@ function buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, sear
 /**
  * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence".
  * Merges verified B2B firmographics when matched, enforces finite 0-100 scoring & grounded evidence
- * before auto-qualifying, blocks placeholder names/domains, suppressed domains, & Scenario B duplicates,
+ * before auto-qualifying (keeping Human Review Status = "Pending" until an operator acts),
+ * blocks placeholder names/domains, suppressed domains, & Scenario B duplicates,
  * enforces strict dropdown validation values, and honors maxToAdd cap.
  */
 function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, config, providerLabel, aiResponse, maxToAdd, suppressedDomains, b2bCandidates, searchContext, runtimeState) {
@@ -2230,6 +2232,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     // Strict qualification & review gating (respecting SheetSetup.js dropdowns & PersonaMapper.js filter):
     // - Company Intelligence Col V ("Verification Status") allows: ['Verified', 'Unverified', 'Disqualified', 'Needs review']
     // - Company Intelligence Col W ("Human Review Status") allows: ['Accepted', 'Pending', 'Rejected']
+    //   and remains 'Pending' on auto-qualified companies until an operator approves/edits them.
     let dbStatus = 'Needs Review';
     let intelVerificationStatus = 'Needs review';
     let intelHumanReviewStatus = 'Pending';
@@ -2257,7 +2260,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     } else {
       dbStatus = 'Qualified';
       intelVerificationStatus = 'Verified';
-      intelHumanReviewStatus = 'Accepted';
+      intelHumanReviewStatus = 'Pending';
       rationaleFallback = 'Qualified based on ' + config.department + ' criteria via ' + providerLabel + '.';
     }
 
