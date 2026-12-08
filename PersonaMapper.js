@@ -479,7 +479,7 @@ function configuredNumber_(settings, key, fallback) {
 }
 
 function resolveMinPersonaConfidenceRank_(val) {
-  const str = String(val || '').trim(), num = Number(str);
+  const str = String(val || '').trim(), num = Number(val);
   if (isFinite(num) && str !== '') return num >= 90 ? 2 : 1;
   return confidenceRank_(str || 'Medium');
 }
@@ -1401,7 +1401,7 @@ function makeCompanyIntelligenceRecord_(company, resultCompany, companyScore, ci
     'Evidence URLs': urls.length ? Array.from(new Set(urls)).slice(0, 5).join('\n') : (company['Domain'] || ''),
     'Evidence Checked Date': formatPersonaIsoDate_(new Date(), spreadsheet),
     'Verification Status': urls.length ? 'Verified' : 'Needs review',
-    'Human Review Status': 'Accepted',
+    'Human Review Status': 'Pending',
     'Last Enriched At': formatPersonaIsoTimestamp_(new Date(), spreadsheet),
     'Company Score Rationale': companyScore.rationale || 'Qualified B2B opportunity.'
   };
@@ -2227,7 +2227,7 @@ function verifySelectedProspectEmails() {
       }
 
       if (reviewerNotesCol >= 0 && currReviewerNotes && /(blocked:|suppression|invalid)/i.test(currReviewerNotes)) qSheet.getRange(rowNum, reviewerNotesCol + 1).setValue('');
-      if (sendErrorCol >= 0 && currSendError && /(blocked:|suppression|invalid|verification expired)/i.test(currSendError)) qSheet.getRange(rowNum, sendErrorCol + 1).setValue('');
+      if (sendErrorCol >= 0 && currSendError && /(blocked:|suppression|invalid|verification expired|verification required)/i.test(currSendError)) qSheet.getRange(rowNum, sendErrorCol + 1).setValue('');
       if (wasBlocked) rescuedCount++;
 
       personaSyncUpdates.push({
