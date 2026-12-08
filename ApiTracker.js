@@ -8,7 +8,7 @@
  * PURPOSE:
  * 1. Logs every external API call (LLMs, Search APIs, B2B DBs, Verifiers,
  *    and Gemini Search Grounding queries) to "API_Usage_Log" (10 canonical cols)
- *    with unique [LogID: ...] tags.
+ *    with ISO-8601 timestamp formatting, attempted [Model: ...], and [LogID: ...] tags.
  * 2. O(1) Daily Spend Ledger in Script Properties:
  *    - Stores global state in API_LEDGER_META ({ dateIso, sheetLastRow }) and
  *      per-client totals in API_LEDGER_C_{clientKey} ({ dateIso, todaySpend,
@@ -835,8 +835,8 @@ function releaseApiBudgetReservation_(campaignId, explicitClientName, reservatio
 
 /**
  * Drains pending API_LOG_Q_* queue items into API_Usage_Log under ScriptLock,
- * reconciles/updates the O(1) daily spend ledger once per usageId, and deletes
- * temporary queue keys ONLY after rows are flushed and accounted for.
+ * reconciles/updates the O(1) daily spend ledger once per usageId, formats timestamps
+ * in ISO-8601 (yyyy-mm-dd hh:mm:ss), and deletes temporary queue keys ONLY after flush.
  */
 function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
   const propsMap = allProps || PropertiesService.getScriptProperties().getProperties();
@@ -966,6 +966,7 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
 
   if (rowsToAppend.length > 0) {
     const appendStart = sheet.getLastRow() + 1;
+    sheet.getRange(appendStart, 1, rowsToAppend.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
     sheet.getRange(appendStart, 1, rowsToAppend.length, 10).setValues(rowsToAppend);
     SpreadsheetApp.flush();
     const postFlushLastRow = sheet.getLastRow();
@@ -1007,11 +1008,11 @@ function tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey) {
 
 /**
  * Centralized logging function for any external API request.
- * Assigns a unique [LogID: ...], adds Gemini Search Grounding query fees when
- * groundingQueries > 0, reconciles/updates the O(1) daily spend ledger, drains
- * any overflow queue items, flushes inside lock, clears matching in-flight budget
- * reservation, and falls back to an individual API_LOG_Q_{usageId} Script Property
- * if ScriptLock times out.
+ * Assigns a unique [LogID: ...], ensures attempted [Model: ...] is recorded on errors/calls,
+ * formats Col A timestamps in ISO-8601 (yyyy-mm-dd hh:mm:ss), adds Gemini Search Grounding
+ * query fees when groundingQueries > 0, reconciles/updates the O(1) daily spend ledger,
+ * drains overflow queue items, flushes inside lock, clears matching in-flight budget
+ * reservation, and falls back to API_LOG_Q_{usageId} if ScriptLock times out.
  */
 function logApiUsage_(data) {
   const payload = data || {};
@@ -1050,6 +1051,10 @@ function logApiUsage_(data) {
   let details = rawDetails.indexOf('[Client:') >= 0
     ? rawDetails
     : ('[Client: ' + clientName + '] ' + rawDetails).trim();
+  if (modelName && String(modelName) !== String(serviceName) &&
+      details.toLowerCase().indexOf(String(modelName).toLowerCase()) < 0) {
+    details = (details + ' [Model: ' + modelName + ']').trim();
+  }
   if (details.indexOf('[LogID:') < 0) {
     details = (details + ' [LogID: ' + usageId + ']').trim();
   }
@@ -1120,7 +1125,9 @@ function logApiUsage_(data) {
         }
 
         if (sheet && !alreadyWritten) {
-          sheet.appendRow(row);
+          const targetRow = sheet.getLastRow() + 1;
+          sheet.getRange(targetRow, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+          sheet.getRange(targetRow, 1, 1, 10).setValues([row]);
           SpreadsheetApp.flush();
           const postAppendLastRow = sheet.getLastRow();
           applyUsageRecordsToLedger_(ss, tz, todayIso, [{
@@ -2359,7 +2366,7 @@ function runClientConnectionAndBudgetAudit(auditInput) {
     verifier: verifierCheck,
     sender: senderCheck,
     serper: searchCheck, // Backwards-compatible alias for legacy callers
-    checkedAt: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'HH:mm:ss')
+    checkedAt: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss')
   };
 }
 

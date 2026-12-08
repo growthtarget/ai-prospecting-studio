@@ -10,7 +10,7 @@
  */
 
 /**
- * 39 Canonical Header Columns for Persona Mapper Settings (LOCKED SCHEMA)
+ * 39 Core Canonical Header Columns for Persona Mapper Settings (Cols A:AM)
  */
 const PERSONA_MAPPER_39_HEADERS = [
   'Campaign ID',
@@ -55,6 +55,16 @@ const PERSONA_MAPPER_39_HEADERS = [
 ];
 
 /**
+ * Extended 43 Header Columns for Persona Mapper Settings (39 Core + 4 Trailing AN:AQ)
+ */
+const PERSONA_MAPPER_43_HEADERS = PERSONA_MAPPER_39_HEADERS.concat([
+  'Search Provider',
+  'B2B DB Provider',
+  'Sender Email',
+  'Personas Per Company'
+]);
+
+/**
  * Master 28 Canonical Header Columns for Campaigns Tab (LOCKED SCHEMA)
  * Column 4 (Index 3) = Status
  */
@@ -88,6 +98,26 @@ const CAMPAIGNS_MASTER_HEADERS = [
   'Campaign Config JSON',
   'Last Modified'
 ];
+
+/**
+ * Standard ISO-8601 timestamp formatter (yyyy-MM-dd HH:mm:ss)
+ */
+function formatStudioIsoTimestamp_(dateVal) {
+  const d = (dateVal instanceof Date) ? dateVal : new Date();
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const tz = (ss && ss.getSpreadsheetTimeZone) ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+  return Utilities.formatDate(d, tz, 'yyyy-MM-dd HH:mm:ss');
+}
+
+/**
+ * Standard ISO-8601 date formatter (yyyy-MM-dd)
+ */
+function formatStudioIsoDate_(dateVal) {
+  const d = (dateVal instanceof Date) ? dateVal : new Date();
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const tz = (ss && ss.getSpreadsheetTimeZone) ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+  return Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+}
 
 /**
  * Helper to clean and normalize keys (removes spaces, underscores, symbols, uppercase)
@@ -224,6 +254,74 @@ function findDashboardRollupLayout_(dashSheet) {
 }
 
 /**
+ * Standalone fallback to apply live COUNTIFS formulas on Dashboard if SheetSetup.js is not loaded.
+ */
+function applyDashboardLiveFormulasFallback_(dashSheet) {
+  if (typeof applyDashboardLiveFormulas_ === 'function') {
+    applyDashboardLiveFormulas_(dashSheet);
+    return;
+  }
+  if (!dashSheet || dashSheet.getLastRow() < 4) return;
+  const rollupLayout = findDashboardRollupLayout_(dashSheet);
+  const kpiMaxRow = Math.min(dashSheet.getLastRow(), rollupLayout.titleRow - 1);
+  let outreachRowNum = -1;
+  let dispatchRowNum = -1;
+
+  if (kpiMaxRow >= 4) {
+    const labels = dashSheet.getRange(4, 1, kpiMaxRow - 3, 1).getValues();
+    for (let i = 0; i < labels.length; i++) {
+      const rowNum = 4 + i;
+      const norm = normalizeStudioKey(labels[i][0]);
+      if (norm.indexOf('DISCOVERED') >= 0 && (norm.indexOf('COMPAN') >= 0 || norm.indexOf('QUALIF') >= 0)) {
+        dashSheet.getRange(rowNum, 2).setNumberFormat('0').setFormula('=IF($B$2="",0,COUNTIFS(\'Company Database\'!$J:$J,$B$2,\'Company Database\'!$I:$I,"Qualified"))');
+        dashSheet.getRange(rowNum, 3).setFormula('=IF(B' + rowNum + '>0,"Discovery Complete","Pending Discovery")');
+      } else if (norm.indexOf('PERSONALEADS') >= 0 || norm.indexOf('IDENTIFIEDLEAD') >= 0) {
+        dashSheet.getRange(rowNum, 2).setNumberFormat('0').setFormula('=IF($B$2="",0,COUNTIFS(\'Persona Leads\'!$A:$A,$B$2))');
+        dashSheet.getRange(rowNum, 3).setFormula('=IF(B' + rowNum + '>0,"Mapping Complete","Pending Mapping")');
+      } else if (norm.indexOf('GMAILOUTREACH') >= 0 || norm.indexOf('OUTREACHDRAFTS') >= 0 || norm.indexOf('DRAFTSCREATED') >= 0) {
+        outreachRowNum = rowNum;
+        dashSheet.getRange(rowNum, 2).setNumberFormat('0').setFormula(
+          '=IF($B$2="",0,' +
+          'COUNTIFS(\'Prospect Review Queue\'!$A:$A,$B$2,\'Prospect Review Queue\'!$Y:$Y,"Draft Created")+' +
+          'COUNTIFS(\'Prospect Review Queue\'!$A:$A,$B$2,\'Prospect Review Queue\'!$Y:$Y,"Draft Created in Gmail")+' +
+          'COUNTIFS(\'Prospect Review Queue\'!$A:$A,$B$2,\'Prospect Review Queue\'!$Y:$Y,"Sent")+' +
+          'COUNTIFS(\'Prospect Review Queue\'!$A:$A,$B$2,\'Prospect Review Queue\'!$Y:$Y,"Pushed to Sequencer"))'
+        );
+        dashSheet.getRange(rowNum, 3).setFormula('=IF(B' + rowNum + '>0,"Outreach Ready","No Drafts Yet")');
+      } else if (norm.indexOf('SUPPRESSED') >= 0 || norm.indexOf('BLOCKED') >= 0) {
+        dashSheet.getRange(rowNum, 2).setNumberFormat('0').setFormula(
+          '=IF($B$2="",0,' +
+          'COUNTIFS(\'Prospect Review Queue\'!$A:$A,$B$2,\'Prospect Review Queue\'!$V:$V,"*Rejected*")+' +
+          'COUNTIFS(\'Prospect Review Queue\'!$A:$A,$B$2,\'Prospect Review Queue\'!$V:$V,"*Suppression*",\'Prospect Review Queue\'!$V:$V,"<>*Rejected*")+' +
+          'COUNTIFS(\'Prospect Review Queue\'!$A:$A,$B$2,\'Prospect Review Queue\'!$AP:$AP,"Failed*",\'Prospect Review Queue\'!$V:$V,"<>*Rejected*",\'Prospect Review Queue\'!$V:$V,"<>*Suppression*"))'
+        );
+      } else if (norm.indexOf('EMAILDISPATCH') >= 0 || norm.indexOf('DISPATCHCHANNEL') >= 0) {
+        dispatchRowNum = rowNum;
+      }
+    }
+    if (dispatchRowNum > 0 && outreachRowNum > 0) {
+      dashSheet.getRange(dispatchRowNum, 3).setNumberFormat('0').setFormula('=B' + outreachRowNum);
+    }
+  }
+
+  const lastR = dashSheet.getLastRow();
+  if (lastR >= rollupLayout.dataStartRow) {
+    for (let r = rollupLayout.dataStartRow; r <= lastR; r++) {
+      const campVal = String(dashSheet.getRange(r, 1).getValue() || '').trim();
+      if (!campVal) continue;
+      dashSheet.getRange(r, 5).setNumberFormat('0').setFormula('=IF(A' + r + '="",0,COUNTIFS(\'Company Database\'!$J:$J,A' + r + '))');
+      dashSheet.getRange(r, 6).setNumberFormat('0').setFormula(
+        '=IF(A' + r + '="",0,' +
+        'COUNTIFS(\'Prospect Review Queue\'!$A:$A,A' + r + ',\'Prospect Review Queue\'!$Y:$Y,"Draft Created")+' +
+        'COUNTIFS(\'Prospect Review Queue\'!$A:$A,A' + r + ',\'Prospect Review Queue\'!$Y:$Y,"Draft Created in Gmail")+' +
+        'COUNTIFS(\'Prospect Review Queue\'!$A:$A,A' + r + ',\'Prospect Review Queue\'!$Y:$Y,"Sent")+' +
+        'COUNTIFS(\'Prospect Review Queue\'!$A:$A,A' + r + ',\'Prospect Review Queue\'!$Y:$Y,"Pushed to Sequencer"))'
+      );
+    }
+  }
+}
+
+/**
  * Looks up a Campaign ID in "Campaign Configuration" only if CAMPAIGN_ID matches campaignId.
  */
 function lookupCampaignConfigClientName_(campaignId, ss) {
@@ -307,12 +405,6 @@ function lookupCampaignOwnershipRecord_(campaignId, spreadsheet) {
  * - Always checks Campaigns / matching Campaign Configuration BEFORE trusting explicitClientName.
  * - Throws immediately if an existing campaign record conflicts with explicitClientName.
  * - Never falls back to "Growth Target" on stale/invalid IDs, missing Department, or missing context.
- *
- * @param {string} campaignId Campaign ID (empty only for explicitly client-level operations)
- * @param {string} [explicitClientName] Optional caller-supplied Client / Owner
- * @param {Spreadsheet} [spreadsheet] Optional spreadsheet reference
- * @param {Object} [options] Optional { throwOnUnresolved, throwOnMismatch, allowExplicitClientWhenUnregistered }
- * @return {string} Authoritative Client / Owner name, or '' if unresolved (when non-throwing)
  */
 function resolveCampaignClientName_(campaignId, explicitClientName, spreadsheet, options) {
   const opts = options || {};
@@ -342,7 +434,6 @@ function resolveCampaignClientName_(campaignId, explicitClientName, spreadsheet,
       return rec.clientName;
     }
 
-    // Campaign ID was supplied, but no saved campaign record was found.
     if (opts.allowExplicitClientWhenUnregistered === true && supplied) {
       return supplied;
     }
@@ -354,7 +445,6 @@ function resolveCampaignClientName_(campaignId, explicitClientName, spreadsheet,
     return '';
   }
 
-  // Client-level operation with no campaignId (e.g. mailbox relay sync, local audit, budget widget)
   if (supplied) {
     return supplied;
   }
@@ -367,13 +457,6 @@ function resolveCampaignClientName_(campaignId, explicitClientName, spreadsheet,
 
 /**
  * Universal Strict Credential Resolver (ZERO fallback for external clients or unresolved ownership).
- * Reads exclusively from Apps Script Script Properties (server-side encrypted).
- * Never accepts UserProperties or plain-text sheet cells, and never falls back to Growth Target.
- *
- * @param {Array<string>|string} basePropertyNames Candidate Script Property base names (e.g. ['GEMINI_API_KEY'])
- * @param {Object|string} context Campaign/client context ({ campaignId, clientName }) or campaignId string
- * @param {Object} [options] Optional controls: { serviceLabel, throwOnMissing, allowExplicitClientWhenUnregistered, spreadsheet }
- * @return {Object} { key, clientName, isLocal, propertyUsed, expectedProperty, ownershipError }
  */
 function resolveClientScopedSecret_(basePropertyNames, context, options) {
   const bases = Array.isArray(basePropertyNames) ? basePropertyNames : [basePropertyNames];
@@ -397,7 +480,6 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
     });
   } catch (ownErr) {
     ownershipError = String(ownErr && ownErr.message ? ownErr.message : ownErr);
-    // Ownership mismatch on an existing campaign is ALWAYS fatal (fail closed).
     if (ownershipError.indexOf('Ownership mismatch') >= 0 || opts.throwOnMissing) {
       throw new Error(
         ownershipError + ' (Fail-closed client isolation active — Growth Target keys are never used as fallback.)'
@@ -432,7 +514,6 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
   const scriptProps = PropertiesService.getScriptProperties().getProperties();
 
   if (!isLocal) {
-    // STRICT EXTERNAL CLIENT MODE: Only CLIENT_{CLIENT_NAME}_{BASE_KEY} in Script Properties is allowed. Zero fallback!
     const prefix = normalizeClientPropertyPrefix_(clientName);
     const expectedProperty = prefix + bases[0];
     const normTargets = bases.map(function(b) {
@@ -471,7 +552,6 @@ function resolveClientScopedSecret_(basePropertyNames, context, options) {
     };
   }
 
-  // LOCAL AGENCY MODE ("Growth Target"): Check default Script Properties only, ignoring any CLIENT_* keys
   const normBases = bases.map(function(b) { return normalizeStudioKey(b); });
 
   for (let k in scriptProps) {
@@ -582,7 +662,6 @@ function getInactiveClientsList_(ss) {
 /**
  * Filters the "Campaigns" tab (Column C = Department / Client Owner) using native
  * Google Sheets FilterCriteria so only campaigns belonging to clientName are shown.
- * Preserves the locked 28-column schema and leaves blank template rows untouched.
  */
 function filterCampaignsSheetByClient_(ss, clientName) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -656,9 +735,7 @@ function filterCampaignsSheetByClient_(ss, clientName) {
 }
 
 /**
- * Filters the "Dashboard" tab's Campaign Performance Rollup table (Col C = Department)
- * using native Google Sheets FilterCriteria so only campaigns belonging to clientName are shown.
- * Leaves Dashboard KPI rows completely untouched.
+ * Filters the "Dashboard" tab's Campaign Performance Rollup table (Col C = Department).
  */
 function filterDashboardRollupByClient_(ss, clientName) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -762,9 +839,7 @@ function filterDashboardRollupByClient_(ss, clientName) {
 }
 
 /**
- * Adds or reactivates a Client / Account in "Lists & Settings", pins Client - Account rows
- * at the top, refreshes sheet dropdowns, provisions "Agent Settings", and filters tabs
- * (including Email Deliverability B3/D3).
+ * Adds or reactivates a Client / Account in "Lists & Settings" (6 cols A:F).
  */
 function addClientAccountToSettings(clientName) {
   const cleanName = String(clientName || '').trim();
@@ -778,7 +853,7 @@ function addClientAccountToSettings(clientName) {
   let sheet = ss.getSheetByName('Lists & Settings');
   if (!sheet) {
     sheet = ss.insertSheet('Lists & Settings');
-    sheet.appendRow(['List name', 'Value', 'Active status']);
+    sheet.appendRow(['List name', 'Value', 'Active status', 'Client Scope', 'Reason / Source', 'Date Added']);
   }
 
   let foundRow = -1;
@@ -795,11 +870,19 @@ function addClientAccountToSettings(clientName) {
     }
   }
 
+  const todayIso = formatStudioIsoDate_();
   if (foundRow > 1) {
     sheet.getRange(foundRow, 2).setValue(cleanName);
     sheet.getRange(foundRow, 3).setValue('Active');
+    if (sheet.getLastColumn() >= 6 && !sheet.getRange(foundRow, 6).getValue()) {
+      sheet.getRange(foundRow, 6).setNumberFormat('yyyy-mm-dd').setValue(todayIso);
+    }
   } else {
-    sheet.appendRow(['Client - Account', cleanName, 'Active']);
+    if (sheet.getLastColumn() >= 6) {
+      sheet.appendRow(['Client - Account', cleanName, 'Active', '', 'Added via Control Panel', todayIso]);
+    } else {
+      sheet.appendRow(['Client - Account', cleanName, 'Active']);
+    }
   }
 
   if (typeof sortListsAndSettingsTab_ === 'function') {
@@ -835,8 +918,7 @@ function addClientAccountToSettings(clientName) {
 
 /**
  * Refreshes Agent Settings protection status indicators and filters "Agent Settings",
- * "Campaigns", "Dashboard" Rollup, and "Email Deliverability" (B3/D3) to the specified
- * Client / Owner — including 0-campaign clients.
+ * "Campaigns", "Dashboard" Rollup, and "Email Deliverability" (B3/D3).
  */
 function filterAgentSettingsForClientWorkspace(clientName) {
   const cleanClient = String(clientName || '').trim();
@@ -869,8 +951,7 @@ function filterAgentSettingsForClientWorkspace(clientName) {
 }
 
 /**
- * Safely syncs Growth Target default GEMINI_MODEL / OPENAI_MODEL in "Agent Settings"
- * when explicitly saving a local campaign, respecting strict cell dropdown validation.
+ * Safely syncs Growth Target default GEMINI_MODEL / OPENAI_MODEL in "Agent Settings".
  */
 function syncLocalAgentModelDefault_(ss, aiProvider, aiModel) {
   if (!ss || !aiModel) return;
@@ -925,7 +1006,7 @@ function getSafeReviewerEmail_() {
 }
 
 /**
- * Safely parses numeric fields read from Sheets while ignoring accidental Date cells (e.g. 3/20/1900).
+ * Safely parses numeric fields read from Sheets while ignoring accidental Date cells.
  */
 function parseSafeCampaignNumeric_(val) {
   if (val === null || val === undefined || val === '' || val instanceof Date) return 0;
@@ -936,7 +1017,6 @@ function parseSafeCampaignNumeric_(val) {
 /**
  * Master onOpen Trigger: Clean menu with isolated audit, company/prospect triage,
  * verification & deliverability controls.
- * Note: Outreach functions live in EmailSender.js to avoid global namespace collisions.
  */
 function onOpen() {
   let ui;
@@ -976,14 +1056,7 @@ function onOpen() {
 }
 
 /**
- * Native onEdit Trigger:
- * 1. Syncs Dashboard (D1/C4 Status, B2 Campaign ID) and Campaigns Column 2 (Name) & Column 4 (Status).
- * 2. Syncs Company Database ("Status") <-> Company Intelligence ("Human Review Status" / "Verification Status").
- * 3. Syncs Prospect Review Queue "Review Status" dropdown edits back to Persona Leads Col S.
- * 4. Keeps "Lists & Settings" sorted with Client - Account rows pinned at the top
- *    and refreshes Client dropdown validations whenever a completed row is edited.
- * 5. Automatically resets "Email Deliverability" Campaign Filter (D3) to "All Campaigns"
- *    if Client Filter (B3) is switched away from the selected campaign's owner.
+ * Native onEdit Trigger.
  */
 function onEdit(e) {
   if (!e || !e.range) return;
@@ -1143,7 +1216,7 @@ function onEdit(e) {
           campFilterCell.setValue('All Campaigns');
         }
       }
-    } else if (sheetName === 'Lists & Settings' && row > 1 && col >= 1 && col <= 3) {
+    } else if (sheetName === 'Lists & Settings' && row > 1 && col >= 1 && col <= 6) {
       const rowVals = sheet.getRange(row, 1, 1, 3).getValues()[0];
       const listType = String(rowVals[0] || '').trim();
       const listVal = String(rowVals[1] || '').trim();
@@ -1173,8 +1246,7 @@ function onEdit(e) {
 }
 
 /**
- * Propagates Campaign Name changes into existing rows of "Company Intelligence",
- * "Persona Leads", and "Prospect Review Queue" for the matching Campaign ID.
+ * Propagates Campaign Name changes into operational tabs for the matching Campaign ID.
  */
 function syncCampaignNameAcrossOperationalTabs_(ss, campaignId, campaignName) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1220,8 +1292,7 @@ function syncCampaignNameAcrossOperationalTabs_(ss, campaignId, campaignName) {
 }
 
 /**
- * Synchronizes Status changes from Dashboard (D1/C4) into Campaigns Column 4
- * and updates the Performance Rollup row without shifting columns.
+ * Synchronizes Status changes from Dashboard (D1/C4) into Campaigns Column 4.
  */
 function syncStatusFromDashboard_(newStatus) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1258,11 +1329,12 @@ function updateDashboardStatusOnly_(cid, newStatus) {
   const rollupLayout = findDashboardRollupLayout_(dashSheet);
   const lastRow = dashSheet.getLastRow();
   if (lastRow >= rollupLayout.dataStartRow) {
+    const nowIso = formatStudioIsoTimestamp_();
     for (let r = rollupLayout.dataStartRow; r <= lastRow; r++) {
       const rowCampId = String(dashSheet.getRange(r, 1).getValue()).trim();
       if (rowCampId === cid) {
         dashSheet.getRange(r, 4).setValue(newStatus);
-        dashSheet.getRange(r, 7).setValue(new Date().toLocaleString());
+        dashSheet.getRange(r, 7).setNumberFormat('yyyy-mm-dd hh:mm:ss').setValue(nowIso);
         break;
       }
     }
@@ -1272,8 +1344,6 @@ function updateDashboardStatusOnly_(cid, newStatus) {
 
 /**
  * Collision-proof Active Campaign ID getter.
- * Reads directly from Dashboard Cell B2 or Campaign Configuration.
- * Returns '' if no active campaign is configured (never guesses a hardcoded campaign ID).
  */
 function getStudioActiveCampaignId_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1446,6 +1516,7 @@ function getSidebarInitialData() {
             if (parsed.searchEndpoint) campaignObj.searchEndpoint = String(parsed.searchEndpoint).trim();
             if (parsed.b2bDbProvider) campaignObj.b2bDbProvider = String(parsed.b2bDbProvider).trim();
             if (parsed.b2bDbEndpoint) campaignObj.b2bDbEndpoint = String(parsed.b2bDbEndpoint).trim();
+            if (parsed.personasPerCompany) campaignObj.personasPerCompany = parseSafeCampaignNumeric_(parsed.personasPerCompany) || 2;
           }
         } catch (e) {}
       }
@@ -1497,6 +1568,12 @@ function getSidebarInitialData() {
   const pSheet = findPersonaMapperSettingsSheet(ss);
   if (pSheet && pSheet.getLastRow() > 1) {
     const pData = pSheet.getDataRange().getValues();
+    const pHeaders = pData[0].map(function(h) { return normalizeStudioKey(h); });
+    const pSearchCol = pHeaders.indexOf('SEARCHPROVIDER');
+    const pB2bCol = pHeaders.indexOf('B2BDBPROVIDER');
+    const pSenderEmailCol = pHeaders.indexOf('SENDEREMAIL');
+    const pPerCoCol = pHeaders.indexOf('PERSONASPERCOMPANY');
+
     for (let i = 1; i < pData.length; i++) {
       const cid = String(pData[i][0] || '').trim();
       if (!cid) continue;
@@ -1545,8 +1622,21 @@ function getSidebarInitialData() {
       if (pData[i][36] && !c.emailEndpoint) c.emailEndpoint = String(pData[i][36]);
       c.emailSenderProvider = String(c.emailSenderProvider || pData[i][37] || 'Workspace Gmail (Drafts Only)');
       if (pData[i][38] && !c.emailSenderEndpoint) c.emailSenderEndpoint = String(pData[i][38]);
+      if (pSearchCol >= 0 && pData[i][pSearchCol] && (!c.searchProvider || c.searchProvider === 'None (AI Grounding Only)')) {
+        c.searchProvider = String(pData[i][pSearchCol]).trim();
+      }
+      if (pB2bCol >= 0 && pData[i][pB2bCol] && (!c.b2bDbProvider || c.b2bDbProvider === 'None')) {
+        c.b2bDbProvider = String(pData[i][pB2bCol]).trim();
+      }
+      if (pSenderEmailCol >= 0 && pData[i][pSenderEmailCol] && !c.senderEmail) {
+        c.senderEmail = String(pData[i][pSenderEmailCol]).trim();
+      }
+      if (pPerCoCol >= 0 && parseSafeCampaignNumeric_(pData[i][pPerCoCol]) > 0 && !c.personasPerCompany) {
+        c.personasPerCompany = parseSafeCampaignNumeric_(pData[i][pPerCoCol]);
+      }
       if (!c.searchProvider) c.searchProvider = 'None (AI Grounding Only)';
       if (!c.b2bDbProvider) c.b2bDbProvider = 'None';
+      if (!c.personasPerCompany) c.personasPerCompany = 2;
     }
   }
 
@@ -1592,9 +1682,7 @@ function getAvailableCampaignsList() {
 }
 
 /**
- * Activates a selected campaign: reads full configuration from all 28 Campaigns
- * columns + Persona Mapper Settings, updates Campaign Configuration + Dashboard
- * WITHOUT overwriting existing Campaigns/Persona Mapper Settings rows, and applies filters.
+ * Activates a selected campaign.
  */
 function selectAndActivateCampaign(cid) {
   if (!cid) return { success: false, message: 'No Campaign ID provided.' };
@@ -1625,11 +1713,9 @@ function selectAndActivateCampaign(cid) {
 }
 
 /**
- * Direct Campaign Pipeline Saver (LOCKED 38 PARAMETERS SCHEMA):
- * Preserves the exact 38 parameter rows in Campaign Configuration without erasing validations.
- * Rejects silent Client / Owner changes for existing campaigns (fail-closed) and stores
- * extended settings (searchProvider, searchEndpoint, b2bDbProvider, b2bDbEndpoint,
- * senderEmail, replyToEmail, presetNeed) safely inside Campaigns Col AA JSON.
+ * Direct Campaign Pipeline Saver (LOCKED 38 PARAMETERS SCHEMA & LOCKED 28 CAMPAIGNS COLS):
+ * Stores extended settings safely in Campaigns Col AA JSON and mirrors Search Provider,
+ * B2B DB Provider, Sender Email, and Personas Per Company into trailing Persona Mapper Settings cols AN:AQ.
  */
 function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   if (!payload || !payload.id) {
@@ -1644,7 +1730,7 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   const campName = payload.name || campId;
   let clientOwner = String(payload.department || '').trim();
 
-  // Fail-closed ownership guard: never allow save/activation to silently reassign an existing campaign
+  // Fail-closed ownership guard
   const existingOwnerRec = lookupCampaignOwnershipRecord_(campId, ss);
   if (existingOwnerRec.foundCampaign && existingOwnerRec.clientName) {
     if (clientOwner && !clientNamesMatch_(existingOwnerRec.clientName, clientOwner)) {
@@ -1713,7 +1799,59 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       : (existingJson.replyToEmail || senderEmailVal || '')
   ).trim();
 
-  // Ensure new Client / Owner is registered in Lists & Settings before writing to strict-validated cells
+  // Locate Persona Mapper Settings row early so manual Personas Per Company edits are preserved if omitted by caller
+  let pSheet = findPersonaMapperSettingsSheet(ss);
+  if (!pSheet) pSheet = ss.insertSheet('Persona Mapper Settings');
+
+  if (pSheet.getLastRow() <= 0) {
+    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_43_HEADERS.length).setValues([PERSONA_MAPPER_43_HEADERS]);
+    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_43_HEADERS.length)
+      .setFontWeight('bold')
+      .setFontColor('#174ea6')
+      .setBackground('#e8f0fe');
+    pSheet.setFrozenRows(1);
+  } else if (typeof ensureTrailingHeaders_ === 'function') {
+    ensureTrailingHeaders_(pSheet, PERSONA_MAPPER_43_HEADERS);
+  } else {
+    const curHdrs = pSheet.getRange(1, 1, 1, pSheet.getLastColumn()).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+    const missHdrs = PERSONA_MAPPER_43_HEADERS.filter(function(h) { return curHdrs.indexOf(h) < 0; });
+    if (missHdrs.length > 0) {
+      pSheet.getRange(1, pSheet.getLastColumn() + 1, 1, missHdrs.length).setValues([missHdrs]);
+    }
+  }
+
+  let pTargetRow = 2;
+  const pLast = pSheet.getLastRow();
+  let pFound = false;
+  let existingSheetPersonasPerCo = 0;
+
+  if (pLast > 1) {
+    const pHdrs = pSheet.getRange(1, 1, 1, pSheet.getLastColumn()).getDisplayValues()[0].map(function(h) { return normalizeStudioKey(h); });
+    const perCoIdx = pHdrs.indexOf('PERSONASPERCOMPANY');
+    const colA = pSheet.getRange(2, 1, pLast - 1, 1).getValues();
+    for (let r = 0; r < colA.length; r++) {
+      if (String(colA[r][0] || '').trim().toLowerCase() === campIdLower) {
+        pTargetRow = r + 2;
+        pFound = true;
+        if (perCoIdx >= 0) {
+          existingSheetPersonasPerCo = parseSafeCampaignNumeric_(pSheet.getRange(pTargetRow, perCoIdx + 1).getValue());
+        }
+        break;
+      }
+    }
+    if (!pFound) pTargetRow = pLast + 1;
+  }
+
+  const defaultPerCo = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.defaultPersonasPerCompany)
+    ? Number(APP_CONFIG.defaultPersonasPerCompany)
+    : 2;
+  const personasPerCompanyVal = Math.max(1, Math.min(5,
+    parseSafeCampaignNumeric_(payload.personasPerCompany) ||
+    parseSafeCampaignNumeric_(existingJson.personasPerCompany) ||
+    existingSheetPersonasPerCo ||
+    defaultPerCo
+  ));
+
   const registeredClients = getRegisteredClientsList_(ss);
   const clientExists = registeredClients.some(function(c) {
     return c.toLowerCase() === clientOwner.toLowerCase();
@@ -1807,6 +1945,8 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
     if (!cFound) cTargetRow = cLast + 1;
   }
 
+  const nowIsoTs = formatStudioIsoTimestamp_();
+
   if (!isActivationOnly || !cFound) {
     const normalizedPayload = Object.assign({}, existingJson, payload, {
       id: campId,
@@ -1816,7 +1956,8 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       b2bDbProvider: b2bDbProvider,
       b2bDbEndpoint: b2bDbEndpoint,
       senderEmail: senderEmailVal,
-      replyToEmail: replyToEmailVal
+      replyToEmail: replyToEmailVal,
+      personasPerCompany: personasPerCompanyVal
     });
 
     const campMasterRow = [
@@ -1847,41 +1988,14 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       payload.senderTitle || '',
       payload.senderCompany || '',
       JSON.stringify(normalizedPayload),
-      new Date().toLocaleString()
+      nowIsoTs
     ];
 
     campSheet.getRange(cTargetRow, 8).setNumberFormat('0');
     campSheet.getRange(cTargetRow, 10, 1, 4).setNumberFormat('0');
+    campSheet.getRange(cTargetRow, 28).setNumberFormat('yyyy-mm-dd hh:mm:ss');
     campSheet.getRange(cTargetRow, 1, 1, campMasterRow.length).setValues([campMasterRow]);
     SpreadsheetApp.flush();
-  }
-
-  let pSheet = findPersonaMapperSettingsSheet(ss);
-  if (!pSheet) pSheet = ss.insertSheet('Persona Mapper Settings');
-
-  if (pSheet.getLastRow() <= 0) {
-    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_39_HEADERS.length).setValues([PERSONA_MAPPER_39_HEADERS]);
-    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_39_HEADERS.length)
-      .setFontWeight('bold')
-      .setFontColor('#174ea6')
-      .setBackground('#e8f0fe');
-    pSheet.setFrozenRows(1);
-  }
-
-  let pTargetRow = 2;
-  const pLast = pSheet.getLastRow();
-  let pFound = false;
-
-  if (pLast > 1) {
-    const colA = pSheet.getRange(2, 1, pLast - 1, 1).getValues();
-    for (let r = 0; r < colA.length; r++) {
-      if (String(colA[r][0] || '').trim().toLowerCase() === campIdLower) {
-        pTargetRow = r + 2;
-        pFound = true;
-        break;
-      }
-    }
-    if (!pFound) pTargetRow = pLast + 1;
   }
 
   if (!isActivationOnly || !pFound) {
@@ -1924,12 +2038,17 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       payload.emailVerifier || 'ZeroBounce',
       payload.emailEndpoint || '',
       payload.emailSenderProvider || 'Workspace Gmail (Drafts Only)',
-      payload.emailSenderEndpoint || ''
+      payload.emailSenderEndpoint || '',
+      searchProvider,
+      b2bDbProvider,
+      senderEmailVal,
+      personasPerCompanyVal
     ];
 
     pSheet.getRange(pTargetRow, 26, 1, 3).setNumberFormat('0');
     pSheet.getRange(pTargetRow, 35).setNumberFormat('0');
-    pSheet.getRange(pTargetRow, 1, 1, 39).setValues([pRow]);
+    pSheet.getRange(pTargetRow, 43).setNumberFormat('0');
+    pSheet.getRange(pTargetRow, 1, 1, pRow.length).setValues([pRow]);
     SpreadsheetApp.flush();
   }
 
@@ -2099,7 +2218,8 @@ function resolveDashboardB2bStatus_(ss, cid, clientName, isLocal, b2bDbProvider,
 }
 
 /**
- * EXACT 4-COLUMN DASHBOARD UPDATER (Client-Aware AI, Verifier, Search API & B2B DB Checks)
+ * EXACT 4-COLUMN DASHBOARD UPDATER (Client-Aware AI, Verifier, Search API & B2B DB Checks
+ * + Live COUNTIFS Formulas + ISO-8601 Timestamps)
  */
 function updateDashboardForActiveCampaign(payloadOrId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -2107,7 +2227,6 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   const dashSheet = ss.getSheetByName('Dashboard');
   if (!dashSheet) return;
 
-  // Ensure Row 15 (Search API Configured), Row 16 (B2B Contact DB Configured), and Rollup Row 17/18+ exist
   if (typeof syncDashboardStandardLabels_ === 'function') {
     syncDashboardStandardLabels_(dashSheet);
   }
@@ -2252,61 +2371,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   const searchDisplayObj = resolveDashboardSearchStatus_(ss, cid, dept, isLocalOwner, searchProvider, searchEndpoint);
   const b2bDisplayObj = resolveDashboardB2bStatus_(ss, cid, dept, isLocalOwner, b2bDbProvider, b2bDbEndpoint);
 
-  const nowTimestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
-
-  let discoveredCount = 0;
-  const compSheet = ss.getSheetByName('Company Intelligence');
-  if (compSheet && compSheet.getLastRow() > 1) {
-    const data = compSheet.getDataRange().getValues();
-    const headers = data[0].map(function(h) { return normalizeStudioKey(h); });
-    const campIdCol = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
-    for (let i = 1; i < data.length; i++) {
-      if (String(data[i][campIdCol] || '').trim() === cid) discoveredCount++;
-    }
-  }
-
-  let personasCount = 0;
-  const persSheet = ss.getSheetByName('Persona Leads');
-  if (persSheet && persSheet.getLastRow() > 1) {
-    const data = persSheet.getDataRange().getValues();
-    const headers = data[0].map(function(h) { return normalizeStudioKey(h); });
-    const campIdCol = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
-    for (let i = 1; i < data.length; i++) {
-      if (String(data[i][campIdCol] || '').trim() === cid) personasCount++;
-    }
-  }
-
-  let draftsCount = 0;
-  let suppressedCount = 0;
-  const qSheet = ss.getSheetByName('Prospect Review Queue');
-  if (qSheet && qSheet.getLastRow() > 1) {
-    const data = qSheet.getDataRange().getValues();
-    const headers = data[0].map(function(h) { return normalizeStudioKey(h); });
-    const campIdCol = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
-    const sendCol = headers.indexOf('SENDSTATUS') >= 0 ? headers.indexOf('SENDSTATUS') : 24;
-    const compCol = headers.indexOf('COMPLIANCESTATUS') >= 0 ? headers.indexOf('COMPLIANCESTATUS') : 41;
-    const appCol = headers.indexOf('HUMANAPPROVALSTATUS') >= 0 ? headers.indexOf('HUMANAPPROVALSTATUS') : 21;
-
-    for (let i = 1; i < data.length; i++) {
-      if (String(data[i][campIdCol] || '').trim() === cid) {
-        const sendStatus = String(data[i][sendCol] || '').trim().toLowerCase();
-        const isValidOutreach = (
-          sendStatus === 'draft created' ||
-          sendStatus === 'draft created in gmail' ||
-          sendStatus === 'sent' ||
-          sendStatus === 'pushed to sequencer'
-        );
-        if (isValidOutreach) {
-          draftsCount++;
-        }
-        const compStatus = String(data[i][compCol] || '').trim().toLowerCase();
-        const appStatus = String(data[i][appCol] || '').trim().toLowerCase();
-        if (compStatus.includes('failed') || compStatus.includes('blocked') || appStatus.includes('suppression') || appStatus.includes('rejected')) {
-          suppressedCount++;
-        }
-      }
-    }
-  }
+  const nowTimestamp = formatStudioIsoTimestamp_();
 
   dashSheet.getRange('C1').setValue(campName);
   dashSheet.getRange('D1').setValue(status);
@@ -2316,6 +2381,7 @@ function updateDashboardForActiveCampaign(payloadOrId) {
   const kpiMaxRow = Math.min(dashSheet.getLastRow(), rollupLayout.titleRow - 1);
 
   if (kpiMaxRow >= 4) {
+    dashSheet.getRange(4, 4, kpiMaxRow - 3, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
     const labels = dashSheet.getRange(4, 1, kpiMaxRow - 3, 1).getValues();
 
     for (let r = 0; r < labels.length; r++) {
@@ -2339,27 +2405,18 @@ function updateDashboardForActiveCampaign(payloadOrId) {
         dashSheet.getRange(rowNum, 3).setValue('Enforced Limit');
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('DISCOVERED') && (label.includes('COMPAN') || label.includes('QUALIF'))) {
-        dashSheet.getRange(rowNum, 2).setValue(discoveredCount);
-        dashSheet.getRange(rowNum, 3).setValue(discoveredCount > 0 ? 'Discovery Complete' : 'Pending Discovery');
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('PERSONALEADS') || label.includes('IDENTIFIEDLEAD')) {
-        dashSheet.getRange(rowNum, 2).setValue(personasCount);
-        dashSheet.getRange(rowNum, 3).setValue(personasCount > 0 ? 'Mapping Complete' : 'Pending Mapping');
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('GMAILOUTREACH') || label.includes('OUTREACHDRAFTS') || label.includes('DRAFTSCREATED')) {
         if (String(labels[r][0] || '').trim() !== 'Outreach Drafts Created') {
           dashSheet.getRange(rowNum, 1).setValue('Outreach Drafts Created');
         }
-        dashSheet.getRange(rowNum, 2).setValue(draftsCount);
-        dashSheet.getRange(rowNum, 3).setValue(draftsCount > 0 ? 'Outreach Ready' : 'No Drafts Yet');
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('SUPPRESSED') || label.includes('BLOCKED')) {
-        dashSheet.getRange(rowNum, 2).setValue(suppressedCount);
-        dashSheet.getRange(rowNum, 3).setValue('Suppression Active');
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('EMAILDISPATCH') || label.includes('DISPATCHCHANNEL')) {
         dashSheet.getRange(rowNum, 2).setValue(dispatchChannel);
-        dashSheet.getRange(rowNum, 3).setValue(draftsCount);
         dashSheet.getRange(rowNum, 4).setValue(nowTimestamp);
       } else if (label.includes('PRIMARYAIMODEL') || label.includes('AIMODELCONFIGURED')) {
         dashSheet.getRange(rowNum, 2).setValue(aiLabel);
@@ -2414,26 +2471,19 @@ function updateDashboardForActiveCampaign(payloadOrId) {
       }
     }
 
-    const campaignRowData = [
-      cid,
-      campName,
-      deptDisplay,
-      status,
-      discoveredCount,
-      draftsCount,
-      new Date().toLocaleString()
-    ];
+    const targetRollupRow = (existingRow !== -1)
+      ? existingRow
+      : Math.max(rollupLayout.dataStartRow, currentMax + 1);
 
-    if (existingRow !== -1) {
-      dashSheet.getRange(existingRow, 1, 1, 7).setValues([campaignRowData]);
-    } else {
-      const insertAt = Math.max(rollupLayout.dataStartRow, currentMax + 1);
-      dashSheet.getRange(insertAt, 1, 1, 7).setValues([campaignRowData]);
-    }
+    dashSheet.getRange(targetRollupRow, 1, 1, 4).setValues([[cid, campName, deptDisplay, status]]);
+    dashSheet.getRange(targetRollupRow, 7).setNumberFormat('yyyy-mm-dd hh:mm:ss').setValue(nowTimestamp);
+  }
 
-    if (hasResolvedOwner) {
-      filterDashboardRollupByClient_(ss, dept);
-    }
+  // Ensure live COUNTIFS / IF formulas are active on KPIs and all Rollup rows
+  applyDashboardLiveFormulasFallback_(dashSheet);
+
+  if (hasResolvedOwner) {
+    filterDashboardRollupByClient_(ss, dept);
   }
 
   SpreadsheetApp.flush();
@@ -2477,10 +2527,7 @@ function ensureCompanyDatabaseCampaignIdColumn_(sheet) {
 }
 
 /**
- * Applies Google Sheets native FilterCriteria to operational tabs (including API_Usage_Log,
- * Persona Mapper Settings, and EmailEvents) so rows from other campaigns are hidden,
- * displaying exclusively the active campaign. Also filters "Campaigns", "Dashboard" Rollup,
- * "Agent Settings", and "Email Deliverability" (B3/D3) to the active Client / Owner & Campaign.
+ * Applies Google Sheets native FilterCriteria to operational tabs.
  */
 function filterOperationalSheetsByCampaign_(activeCampaignId, explicitClientName) {
   if (!activeCampaignId) return;
@@ -2612,8 +2659,7 @@ function filterOperationalSheetsByCampaign_(activeCampaignId, explicitClientName
 }
 
 /**
- * Menu action to trigger tab re-filtering manually (also refreshes Campaigns,
- * Dashboard Rollup, Email Deliverability & Agent Settings filters).
+ * Menu action to trigger tab re-filtering manually.
  */
 function filterSheetsForActiveCampaignMenu() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -2882,7 +2928,6 @@ function runStudioSpreadsheetAudit() {
     ss, activeId, activeClient, activeClientIsLocal, activeB2bProv, activeB2bEnd
   );
 
-  // Detect any Search / B2B keys present in Script Properties for Local agency + Active external client
   function listConfiguredKeyNames(clientLabel, campaignContextId) {
     const keyProps = [
       'SERPER_API_KEY', 'SEARCHAPI_API_KEY', 'SERPAPI_API_KEY', 'CUSTOM_SEARCH_API_KEY',
@@ -3014,7 +3059,7 @@ function normalizeCompanySyncName_(rawName) {
 }
 
 /**
- * Resolves exact data-validation-compliant casing on a target cell (e.g. "Needs review").
+ * Resolves exact data-validation-compliant casing on a target cell.
  */
 function resolveCompanyCellAllowedValue_(sheet, rowNum, colNum, preferredCandidates) {
   const candidates = Array.isArray(preferredCandidates) ? preferredCandidates : [preferredCandidates];
@@ -3077,7 +3122,7 @@ function mapCompanyReviewState_(rawStatus) {
 
 /**
  * Synchronizes company approval / disqualification / review statuses between
- * "Company Database" and "Company Intelligence" by Campaign ID + Company ID / Name.
+ * "Company Database" and "Company Intelligence".
  */
 function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
   if (!ss || !Array.isArray(updates) || updates.length === 0) return 0;
@@ -3162,8 +3207,7 @@ function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
 
 /**
  * Approves or disqualifies ALL selected visible company rows in either
- * "Company Database" or "Company Intelligence" (supporting multi-range selection
- * and skipping filtered/hidden rows), and syncs both tabs + Dashboard cleanly.
+ * "Company Database" or "Company Intelligence".
  */
 function updateSelectedCompanyStatus_(targetStateInput) {
   const mappedState = mapCompanyReviewState_(targetStateInput);
@@ -3359,7 +3403,8 @@ function rejectSelectedProspect() {
 }
 
 /**
- * Loads active suppression rules from "Lists & Settings" for manual approval guarding.
+ * Loads active suppression rules from "Lists & Settings" (supporting Col D Client Scope
+ * where blank or "Global" applies everywhere and client-specific scopes apply only to that client).
  */
 function getApprovalSuppressionRules_(ss) {
   const rules = { domains: {}, emails: {} };
@@ -3367,11 +3412,15 @@ function getApprovalSuppressionRules_(ss) {
   const listsSheet = ss.getSheetByName('Lists & Settings');
   if (!listsSheet || listsSheet.getLastRow() <= 1) return rules;
 
-  const data = listsSheet.getDataRange().getValues();
+  const colCount = Math.min(4, listsSheet.getLastColumn());
+  const data = listsSheet.getRange(1, 1, listsSheet.getLastRow(), colCount).getValues();
   for (let i = 1; i < data.length; i++) {
     const listName = String(data[i][0] || '').trim().toLowerCase();
     const val = String(data[i][1] || '').trim().toLowerCase();
     const status = String(data[i][2] || '').trim().toLowerCase();
+    const rawScope = colCount >= 4 ? String(data[i][3] || '').trim() : '';
+    const scope = (!rawScope || rawScope.toLowerCase() === 'global') ? 'GLOBAL' : rawScope;
+
     const isActive = (status === 'active' || status === 'true' || status === '');
     const isSuppression = (
       listName.indexOf('suppression') >= 0 ||
@@ -3383,20 +3432,33 @@ function getApprovalSuppressionRules_(ss) {
     );
     if (isActive && isSuppression && val) {
       if (val.indexOf('@') >= 0) {
-        rules.emails[val] = true;
+        if (!rules.emails[val]) rules.emails[val] = [];
+        rules.emails[val].push(scope);
       } else {
-        rules.domains[val.replace(/^@/, '')] = true;
+        const cleanDom = val.replace(/^@/, '');
+        if (!rules.domains[cleanDom]) rules.domains[cleanDom] = [];
+        rules.domains[cleanDom].push(scope);
       }
     }
   }
   return rules;
 }
 
+function matchesApprovalSuppressionScope_(scopesList, rowClientName) {
+  if (!Array.isArray(scopesList) || scopesList.length === 0) return false;
+  for (let i = 0; i < scopesList.length; i++) {
+    const sc = scopesList[i];
+    if (sc === 'GLOBAL') return true;
+    if (rowClientName && clientNamesMatch_(sc, rowClientName)) return true;
+  }
+  return false;
+}
+
 /**
- * Checks whether a "Prospect Review Queue" row is suppressed or invalid and
- * should be blocked from accidental manual approval.
+ * Checks whether a "Prospect Review Queue" row is suppressed, invalid, or unverified and
+ * must be blocked from manual approval.
  */
-function getProspectApprovalBlockReason_(row, colMap, suppressionRules) {
+function getProspectApprovalBlockReason_(row, colMap, suppressionRules, rowClientName) {
   const email = colMap.email > 0 ? String(row[colMap.email - 1] || '').trim() : '';
   const emailLow = email.toLowerCase();
   const emailDomain = emailLow.indexOf('@') >= 0 ? emailLow.split('@')[1] : '';
@@ -3425,6 +3487,9 @@ function getProspectApprovalBlockReason_(row, colMap, suppressionRules) {
   if (emailVerif === 'invalid') {
     return 'Email Verification Status is "invalid"';
   }
+  if (!emailVerif || emailVerif === 'unverified') {
+    return 'Email Verification Status is "' + (emailVerif || 'blank') + '" (verify email first via "Verify Selected Prospect Emails")';
+  }
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLow)) {
     return email ? ('Invalid Business Email syntax ("' + email + '")') : 'Missing Business Email';
   }
@@ -3436,10 +3501,12 @@ function getProspectApprovalBlockReason_(row, colMap, suppressionRules) {
     }
   }
 
-  if (suppressionRules && suppressionRules.emails && suppressionRules.emails[emailLow]) {
+  if (suppressionRules && suppressionRules.emails &&
+      matchesApprovalSuppressionScope_(suppressionRules.emails[emailLow], rowClientName)) {
     return 'Email "' + email + '" is on active suppression list in Lists & Settings';
   }
-  if (emailDomain && suppressionRules && suppressionRules.domains && suppressionRules.domains[emailDomain]) {
+  if (emailDomain && suppressionRules && suppressionRules.domains &&
+      matchesApprovalSuppressionScope_(suppressionRules.domains[emailDomain], rowClientName)) {
     return 'Domain "' + emailDomain + '" is on active suppression list in Lists & Settings';
   }
 
@@ -3462,8 +3529,6 @@ function normalizePersonaSyncId_(rawVal) {
 
 /**
  * Syncs "Review Status" updates from "Prospect Review Queue" back into "Persona Leads" (Col S).
- * Strictly enforces Persona Leads Col S allowed values:
- * ['Ready for Outreach', 'Needs Review', 'Approved', 'Rejected'].
  */
 function syncQueueReviewStatusToPersonaLeads_(ss, updates) {
   if (!ss || !Array.isArray(updates) || updates.length === 0) return 0;
@@ -3542,10 +3607,9 @@ function syncQueueReviewStatusToPersonaLeads_(ss, updates) {
 
 /**
  * Updates Review Status, Human Approval Status, Reviewer metadata, and Queue Status
- * across ALL selected visible prospect rows in "Prospect Review Queue" (supporting
- * both dragged selections and Ctrl/Cmd-clicked separate rows, while skipping rows
- * hidden by active filters), and syncs Review Status back to "Persona Leads".
- * Blocks accidental approval of suppressed/invalid rows.
+ * across ALL selected visible prospect rows in "Prospect Review Queue",
+ * blocks invalid/suppressed/unverified approvals, confirms catch-all/risky approvals,
+ * and syncs Review Status back to "Persona Leads".
  */
 function updateSelectedProspectStatus(statusText) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -3639,7 +3703,7 @@ function updateSelectedProspectStatus(statusText) {
   }
 
   const user = getSafeReviewerEmail_();
-  const now = new Date().toLocaleString();
+  const now = formatStudioIsoTimestamp_();
   const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) {
     return String(h || '').trim();
   });
@@ -3684,29 +3748,79 @@ function updateSelectedProspectStatus(statusText) {
 
   const isApproving = (statusText === 'Approved');
   const suppressionRules = isApproving ? getApprovalSuppressionRules_(ss) : null;
-  const updatedRows = [];
+  const campaignOwnerCache = {};
+  const eligibleRows = [];
+  const catchAllRows = [];
   const skippedDetails = [];
-  const personaSyncUpdates = [];
 
   targetRows.forEach(function(rowNum) {
     const rowData = allRows[rowNum - 2] || [];
     if (isApproving) {
-      const blockReason = getProspectApprovalBlockReason_(rowData, guardColMap, suppressionRules);
+      const rowCid = campIdCol > 0 ? String(rowData[campIdCol - 1] || '').trim() : '';
+      if (rowCid && campaignOwnerCache[rowCid] === undefined) {
+        campaignOwnerCache[rowCid] = resolveCampaignClientName_(rowCid, '', ss, { throwOnMismatch: false });
+      }
+      const rowClient = rowCid ? (campaignOwnerCache[rowCid] || '') : '';
+      const blockReason = getProspectApprovalBlockReason_(rowData, guardColMap, suppressionRules, rowClient);
       if (blockReason) {
         const emailVal = guardColMap.email > 0 ? String(rowData[guardColMap.email - 1] || '').trim() : '';
         skippedDetails.push('• Row ' + rowNum + (emailVal ? (' (' + emailVal + ')') : '') + ': ' + blockReason);
         return;
       }
+
+      const verifLow = guardColMap.emailVerif > 0 ? String(rowData[guardColMap.emailVerif - 1] || '').trim().toLowerCase() : '';
+      if (verifLow === 'catch-all' || verifLow === 'risky') {
+        const emailVal = guardColMap.email > 0 ? String(rowData[guardColMap.email - 1] || '').trim() : '';
+        catchAllRows.push({ rowNum: rowNum, email: emailVal, status: verifLow });
+      }
     }
+    eligibleRows.push(rowNum);
+  });
+
+  // Explicit single-prompt confirmation for catch-all / risky emails (happy path valid rows need 0 prompts)
+  let allowCatchAll = true;
+  if (isApproving && catchAllRows.length > 0) {
+    try {
+      const ui = SpreadsheetApp.getUi();
+      const preview = catchAllRows.slice(0, 6).map(function(item) {
+        return '• Row ' + item.rowNum + ' (' + item.email + ' — ' + item.status + ')';
+      }).join('\n') + (catchAllRows.length > 6 ? ('\n...and ' + (catchAllRows.length - 6) + ' more') : '');
+      const choice = ui.alert(
+        'Confirm Catch-All / Risky Approval',
+        catchAllRows.length + ' selected contact(s) have "catch-all" or "risky" verification status (higher bounce risk):\n\n' +
+        preview +
+        '\n\nClick YES to approve them anyway, or NO to skip catch-all/risky rows and approve only "valid" rows.',
+        ui.ButtonSet.YES_NO
+      );
+      if (choice !== ui.Button.YES) {
+        allowCatchAll = false;
+      }
+    } catch (e) {}
+  }
+
+  const catchAllSet = {};
+  if (!allowCatchAll) {
+    catchAllRows.forEach(function(item) {
+      catchAllSet[item.rowNum] = true;
+      skippedDetails.push('• Row ' + item.rowNum + ' (' + item.email + '): User declined catch-all/risky confirmation');
+    });
+  }
+
+  const updatedRows = [];
+  const personaSyncUpdates = [];
+
+  eligibleRows.forEach(function(rowNum) {
+    if (catchAllSet[rowNum]) return;
+    const rowData = allRows[rowNum - 2] || [];
 
     sheet.getRange(rowNum, reviewStatusCol).setValue(statusText);
     sheet.getRange(rowNum, reviewerCol).setValue(user);
-    sheet.getRange(rowNum, reviewedAtCol).setValue(now);
+    sheet.getRange(rowNum, reviewedAtCol).setNumberFormat('yyyy-mm-dd hh:mm:ss').setValue(now);
     sheet.getRange(rowNum, approvalStatusCol).setValue(statusText);
 
     if (statusText === 'Approved') {
       sheet.getRange(rowNum, approvedByCol).setValue(user);
-      sheet.getRange(rowNum, approvedAtCol).setValue(now);
+      sheet.getRange(rowNum, approvedAtCol).setNumberFormat('yyyy-mm-dd hh:mm:ss').setValue(now);
     } else if (statusText === 'Rejected') {
       sheet.getRange(rowNum, queueStatusCol).setValue('Rejected');
     } else if (statusText === 'Needs Review') {
@@ -3742,13 +3856,13 @@ function updateSelectedProspectStatus(statusText) {
     let alertTitle = '';
     let alertBody = '';
     if (updatedRows.length === 0) {
-      alertTitle = 'Approval Blocked (Suppressed / Invalid Rows)';
-      alertBody = 'No rows were approved because all ' + skippedDetails.length + ' selected row(s) are suppressed or have invalid emails:\n\n' +
+      alertTitle = 'Approval Blocked (Unverified / Suppressed / Invalid Rows)';
+      alertBody = 'No rows were approved because all ' + skippedDetails.length + ' selected row(s) failed approval guardrails:\n\n' +
         shownLines + extraLine;
     } else {
       alertTitle = 'Partial Approval Completed';
-      alertBody = 'Approved ' + updatedRows.length + ' valid row(s).\n' +
-        'Skipped ' + skippedDetails.length + ' suppressed/invalid row(s):\n\n' +
+      alertBody = 'Approved ' + updatedRows.length + ' verified row(s).\n' +
+        'Skipped ' + skippedDetails.length + ' row(s):\n\n' +
         shownLines + extraLine;
     }
 
@@ -3798,9 +3912,7 @@ function preparePersonaMapperSheets() {
 }
 
 /**
- * Forces Google Apps Script to request & verify ALL manifest scopes (including
- * full Gmail read/search permission via https://mail.google.com/) before
- * reporting authorization complete.
+ * Forces Google Apps Script to request & verify ALL manifest scopes.
  */
 function authorizeStudioPermissions() {
   if (typeof ScriptApp !== 'undefined' && typeof ScriptApp.requireAllScopes === 'function') {

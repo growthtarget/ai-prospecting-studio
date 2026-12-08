@@ -20,9 +20,12 @@
  * 4. Automatically promotes sent Gmail/M365 drafts to "Sent" safely, filters
  *    DSN bounce messages strictly by sender/subject, auto-suppresses Hard
  *    bounces ("Suppression - Email") and Opt-Out / Unsubscribe replies
- *    ("Suppression - Opt-Out Email") into "Lists & Settings", and updates
- *    "Prospect Review Queue" & "Dashboard" suppression indicators cleanly.
- * 5. Exposes queryEmailDeliverabilityMetrics(clientFilter, campaignFilter)
+ *    ("Suppression - Opt-Out Email") into 6-column "Lists & Settings" with
+ *    Client Scope, Reason, and ISO timestamps, and updates "Prospect Review Queue"
+ *    & "Dashboard" suppression indicators cleanly.
+ * 5. Quoted-Thread-Safe Opt-Out Parsing: Strips quoted threads and footers before
+ *    evaluating reply text to eliminate false-positive unsubscribe triggers.
+ * 6. Exposes queryEmailDeliverabilityMetrics(clientFilter, campaignFilter)
  *    and syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter).
  * ============================================================================
  */
@@ -56,6 +59,62 @@ const EMAIL_EVENTS_HEADERS = [
   'bounce_type',
   'reason'
 ];
+
+/**
+ * Standardizes a Date instance or date string to ISO format: yyyy-MM-dd HH:mm:ss.
+ */
+function getStudioDeliverabilityIsoTimestamp_(d, ss) {
+  const dateObj = (d instanceof Date) ? d : (d ? new Date(d) : new Date());
+  if (isNaN(dateObj.getTime())) {
+    return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+  }
+  const tz = (ss && typeof ss.getSpreadsheetTimeZone === 'function')
+    ? ss.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+  return Utilities.formatDate(dateObj, tz, 'yyyy-MM-dd HH:mm:ss');
+}
+
+/**
+ * Safely writes an audit row to "Execution Logs" (Tab 14, canonical 6-column A:F schema)
+ * with standardized ISO timestamp.
+ */
+function logDeliverabilityExecutionEvent_(ss, campaignId, action, target, status, details) {
+  if (!ss) return;
+  const isoTimestamp = getStudioDeliverabilityIsoTimestamp_(new Date(), ss);
+
+  if (typeof appendExecutionLogRow_ === 'function') {
+    appendExecutionLogRow_(ss, campaignId, action, target, status, details);
+    return;
+  }
+
+  try {
+    let logSheet = ss.getSheetByName('Execution Logs');
+    if (!logSheet) {
+      logSheet = ss.insertSheet('Execution Logs');
+    }
+    const headers = ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'];
+    if (logSheet.getLastRow() === 0 || logSheet.getLastColumn() < headers.length) {
+      logSheet.getRange(1, 1, 1, headers.length).setValues([headers])
+        .setFontWeight('bold')
+        .setFontColor('#174ea6')
+        .setBackground('#e8f0fe')
+        .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+      logSheet.setFrozenRows(1);
+    }
+
+    const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
+    logSheet.appendRow([
+      isoTimestamp,
+      activeCamp,
+      String(action || 'DELIVERABILITY_SYNC'),
+      String(target || ''),
+      String(status || 'INFO'),
+      String(details || '').slice(0, 500)
+    ]);
+  } catch (e) {
+    Logger.log('Deliverability Execution Logs notice: ' + e.message);
+  }
+}
 
 /**
  * Helper: Safely checks whether clientName explicitly identifies the local agency ("Growth Target").
@@ -1013,25 +1072,30 @@ function detectOptOutUnsubscribeReply_(subject, replyBody) {
 }
 
 /**
- * Shared helper that adds emails into "Lists & Settings" under a validated
+ * Shared helper that adds emails into 6-column "Lists & Settings" under a validated
  * suppression list name without duplicating existing suppressed addresses.
+ * Columns: [List name, Value, Active status, Client Scope, Reason / Source, Date Added]
  */
-function appendSuppressedEmailsToLists_(ss, emails, listNameLabel, logVerb) {
-  if (!ss || !Array.isArray(emails) || emails.length === 0) {
-    return 0;
-  }
+function appendSuppressedEmailsToLists_(ss, itemsOrMap, listNameLabel, logVerb) {
+  if (!ss || !itemsOrMap) return 0;
+
+  const isMap = !Array.isArray(itemsOrMap);
+  const emails = isMap ? Object.keys(itemsOrMap) : itemsOrMap;
+  if (!emails || emails.length === 0) return 0;
 
   let listsSheet = ss.getSheetByName('Lists & Settings');
+  const canonicalHeaders = ['List name', 'Value', 'Active status', 'Client Scope', 'Reason / Source', 'Date Added'];
   if (!listsSheet) {
     listsSheet = ss.insertSheet('Lists & Settings');
-    listsSheet.appendRow(['List name', 'Value', 'Active status']);
+    listsSheet.appendRow(canonicalHeaders);
   } else if (listsSheet.getLastRow() === 0) {
-    listsSheet.appendRow(['List name', 'Value', 'Active status']);
+    listsSheet.appendRow(canonicalHeaders);
   }
 
   const existingEmails = {};
   if (listsSheet.getLastRow() > 1) {
-    const data = listsSheet.getRange(2, 1, listsSheet.getLastRow() - 1, 3).getValues();
+    const maxCols = Math.max(3, listsSheet.getLastColumn());
+    const data = listsSheet.getRange(2, 1, listsSheet.getLastRow() - 1, maxCols).getValues();
     for (let i = 0; i < data.length; i++) {
       const listName = String(data[i][0] || '').trim().toLowerCase();
       const val = String(data[i][1] || '').trim().toLowerCase();
@@ -1048,6 +1112,7 @@ function appendSuppressedEmailsToLists_(ss, emails, listNameLabel, logVerb) {
   }
 
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const nowIso = getStudioDeliverabilityIsoTimestamp_(new Date(), ss);
   const rowsToAdd = [];
 
   for (let i = 0; i < emails.length; i++) {
@@ -1057,13 +1122,31 @@ function appendSuppressedEmailsToLists_(ss, emails, listNameLabel, logVerb) {
     if (existingEmails[email]) continue;
 
     existingEmails[email] = true;
-    rowsToAdd.push([listNameLabel, email, 'Active']);
+    const detail = isMap ? (itemsOrMap[email] || {}) : {};
+    const clientScope = String(detail.clientId || detail.clientScope || 'Global').trim() || 'Global';
+    const reasonSource = String(detail.reason || listNameLabel).trim().slice(0, 300);
+
+    rowsToAdd.push([
+      listNameLabel,
+      email,
+      'Active',
+      clientScope,
+      reasonSource,
+      nowIso
+    ]);
   }
 
   if (rowsToAdd.length === 0) return 0;
 
   const insertAt = listsSheet.getLastRow() + 1;
-  listsSheet.getRange(insertAt, 1, rowsToAdd.length, 3).setValues(rowsToAdd);
+  const numCols = listsSheet.getLastColumn() >= 6 ? 6 : 3;
+  const finalRows = rowsToAdd.map(function(r) { return r.slice(0, numCols); });
+
+  listsSheet.getRange(insertAt, 1, finalRows.length, numCols).setValues(finalRows);
+  listsSheet.getRange(insertAt, 2, finalRows.length, 1).setNumberFormat('@');
+  if (numCols >= 6) {
+    listsSheet.getRange(insertAt, 6, finalRows.length, 1).setNumberFormat('@');
+  }
 
   if (typeof sortListsAndSettingsTab_ === 'function') {
     try {
@@ -1079,18 +1162,20 @@ function appendSuppressedEmailsToLists_(ss, emails, listNameLabel, logVerb) {
 
 /**
  * Automatically adds Hard-bounced email addresses to "Lists & Settings"
- * under List name = "Suppression - Email", Active status = "Active".
+ * under List name = "Suppression - Email", Active status = "Active",
+ * recording client scope, SMTP diagnostic code, and date added.
  */
-function autoSuppressHardBounces_(ss, hardBounceRecipients) {
-  return appendSuppressedEmailsToLists_(ss, hardBounceRecipients, 'Suppression - Email', 'hard-bounced email(s)');
+function autoSuppressHardBounces_(ss, hardBounceInput) {
+  return appendSuppressedEmailsToLists_(ss, hardBounceInput, 'Suppression - Email', 'hard-bounced email(s)');
 }
 
 /**
  * Automatically adds Opt-Out / Unsubscribe reply addresses to "Lists & Settings"
- * under List name = "Suppression - Opt-Out Email", Active status = "Active".
+ * under List name = "Suppression - Opt-Out Email", Active status = "Active",
+ * recording client scope, detected keyword reason, and date added.
  */
-function autoSuppressOptOutReplies_(ss, optOutRecipients) {
-  return appendSuppressedEmailsToLists_(ss, optOutRecipients, 'Suppression - Opt-Out Email', 'opt-out/unsubscribe reply email(s)');
+function autoSuppressOptOutReplies_(ss, optOutInput) {
+  return appendSuppressedEmailsToLists_(ss, optOutInput, 'Suppression - Opt-Out Email', 'opt-out/unsubscribe reply email(s)');
 }
 
 /**
@@ -1545,7 +1630,11 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             const inClientScope = !filterByClient || clientId.toLowerCase() === rawClientFilter.toLowerCase();
             const inCampScope = !filterByCamp || campId.toLowerCase() === rawCampFilter.toLowerCase();
             if (inClientScope && inCampScope) {
-              hardBounceMap[recip] = { smtpCode: smtpCode || '550', reason: reason };
+              hardBounceMap[recip] = {
+                clientId: clientId,
+                smtpCode: smtpCode || '550',
+                reason: 'Hard Bounce (' + (smtpCode || '550') + '): ' + (reason || 'Mail delivery failed')
+              };
             }
           }
         } else if (eType === 'Replied') {
@@ -1554,7 +1643,11 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             const inClientScope = !filterByClient || clientId.toLowerCase() === rawClientFilter.toLowerCase();
             const inCampScope = !filterByCamp || campId.toLowerCase() === rawCampFilter.toLowerCase();
             if (inClientScope && inCampScope) {
-              optOutMap[recip] = { keyword: 'unsubscribe', reason: reason };
+              optOutMap[recip] = {
+                clientId: clientId,
+                keyword: 'unsubscribe',
+                reason: 'Opt-Out Reply: ' + (reason || 'Unsubscribe requested')
+              };
             }
           }
         } else if (eType === 'Delivered') {
@@ -1664,7 +1757,11 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         if (msgId) indexDeliverabilityMsgId_(bouncedByMsgId, msgId, true);
         if (recip) bouncedByCampRecip[campRecipKey] = true;
         if (bounceType === 'Hard' && recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
-          hardBounceMap[recip] = { smtpCode: smtpCode || '550', reason: reason };
+          hardBounceMap[recip] = {
+            clientId: clientId,
+            smtpCode: smtpCode || '550',
+            reason: 'Hard Bounce (' + (smtpCode || '550') + '): ' + reason
+          };
         }
         const msgKey = (clientId + '::' + (normMsgIdLow || recip)).toLowerCase();
         if (assumedDeliveredIdByMsgKey[msgKey]) {
@@ -1672,7 +1769,11 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         }
       } else if (eType === 'Replied') {
         if (evt.isOptOut && recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
-          optOutMap[recip] = { keyword: evt.optOutKeyword || 'unsubscribe', reason: reason };
+          optOutMap[recip] = {
+            clientId: clientId,
+            keyword: evt.optOutKeyword || 'unsubscribe',
+            reason: 'Opt-Out Reply (' + (evt.optOutKeyword || 'unsubscribe') + '): ' + reason
+          };
         }
       }
       return true;
@@ -1862,11 +1963,9 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       // Commit staged draft promotions in Prospect Review Queue
       promotedCount = commitQueuedDraftPromotions_(ss, queueInfo);
 
-      // Auto-suppress Hard-bounced emails & Opt-Out/Unsubscribe replies into Lists & Settings + Prospect Review Queue
-      const hardBounceEmails = Object.keys(hardBounceMap);
-      const optOutEmails = Object.keys(optOutMap);
-      autoSuppressedBounces = autoSuppressHardBounces_(ss, hardBounceEmails);
-      autoSuppressedOptOuts = autoSuppressOptOutReplies_(ss, optOutEmails);
+      // Auto-suppress Hard-bounced emails & Opt-Out/Unsubscribe replies into 6-column Lists & Settings
+      autoSuppressedBounces = autoSuppressHardBounces_(ss, hardBounceMap);
+      autoSuppressedOptOuts = autoSuppressOptOutReplies_(ss, optOutMap);
       totalAutoSuppressed = autoSuppressedBounces + autoSuppressedOptOuts;
 
       const queueBouncesUpdated = syncQueueWithHardBounceSuppressions_(ss, hardBounceMap);
@@ -1908,6 +2007,15 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       (autoSuppressedOptOuts > 0 ? ('\nAuto-suppressed ' + autoSuppressedOptOuts + ' opt-out/unsubscribe email(s) in Lists & Settings.') : '') +
       (totalQueueSuppressedUpdated > 0 ? ('\nMarked ' + totalQueueSuppressedUpdated + ' suppressed row(s) in Prospect Review Queue.') : '') +
       (clientNotes.length > 0 ? ('\nNotes: ' + clientNotes.join(' | ')) : '');
+
+    logDeliverabilityExecutionEvent_(
+      ss,
+      scopeOpts.rawCampFilter || 'ALL',
+      'DELIVERABILITY_SYNC_COMPLETE',
+      scopeOpts.rawClientFilter || 'All Clients',
+      clientNotes.length > 0 ? 'WARN' : 'SUCCESS',
+      summary.replace(/\n/g, ' ')
+    );
 
     if (ui) ui.alert('Email Deliverability Sync Complete', summary, ui.ButtonSet.OK);
     else Logger.log(summary);
@@ -2707,16 +2815,37 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
     throw new Error('No Sender Email / Mailbox configured for Microsoft 365 campaign.');
   }
 
-  const tenantId = getSenderApiKey_('MS_TENANT_ID', ss, { clientName: clientName });
-  const clientId = getSenderApiKey_('MS_CLIENT_ID', ss, { clientName: clientName });
-  const clientSecret = getSenderApiKey_('MS_CLIENT_SECRET', ss, { clientName: clientName });
+  function getSenderProp(key) {
+    if (typeof getSenderApiKey_ === 'function') {
+      try {
+        return getSenderApiKey_(key, ss, { clientName: clientName });
+      } catch (e) {}
+    }
+    if (typeof resolveClientScopedSecret_ === 'function') {
+      try {
+        const res = resolveClientScopedSecret_([key], { clientName: clientName }, { throwOnMissing: false, spreadsheet: ss });
+        if (res && res.key) return res.key;
+      } catch (e) {}
+    }
+    return '';
+  }
+
+  const tenantId = getSenderProp('MS_TENANT_ID');
+  const clientId = getSenderProp('MS_CLIENT_ID');
+  const clientSecret = getSenderProp('MS_CLIENT_SECRET');
 
   if (!tenantId || !clientId || !clientSecret) {
     throw new Error('Missing MS_TENANT_ID / MS_CLIENT_ID / MS_CLIENT_SECRET for "' + clientName + '".');
   }
 
   const oauthDeadlineMs = pollDeadlineMs ? Math.min(pollDeadlineMs, Date.now() + 30000) : (Date.now() + 30000);
-  const accessToken = getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache, oauthDeadlineMs);
+  const accessToken = (typeof getMicrosoftGraphAccessToken_ === 'function')
+    ? getMicrosoftGraphAccessToken_(tenantId, clientId, clientSecret, clientName, msTokenCache, oauthDeadlineMs)
+    : '';
+
+  if (!accessToken) {
+    throw new Error('Failed to acquire Microsoft Graph OAuth access token for "' + clientName + '".');
+  }
 
   const clientSent = sentEvents.filter(function(s) {
     return s.client_id.toLowerCase() === clientName.toLowerCase() &&
@@ -2887,7 +3016,10 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
     }
 
     if (msgRes.getResponseCode() !== 200) {
-      throw new Error(parseMicrosoftGraphError_(msgRes.getResponseCode(), msgRes.getContentText(), 'read mailbox messages', mailbox));
+      const errParser = (typeof parseMicrosoftGraphError_ === 'function')
+        ? parseMicrosoftGraphError_
+        : function(code, text) { return 'Graph HTTP ' + code + ': ' + text.slice(0, 150); };
+      throw new Error(errParser(msgRes.getResponseCode(), msgRes.getContentText(), 'read mailbox messages', mailbox));
     }
 
     const msgJson = JSON.parse(msgRes.getContentText() || '{}');
@@ -3048,7 +3180,8 @@ function commitQueuedDraftPromotions_(ss, queueInfo) {
     try {
       sh.getRange(targetRow, sendStatusCol + 1).setValue('Sent');
       if (sentAtCol >= 0) {
-        sh.getRange(targetRow, sentAtCol + 1).setValue(p.sentAt);
+        const sentIso = getStudioDeliverabilityIsoTimestamp_(p.sentAt, ss);
+        sh.getRange(targetRow, sentAtCol + 1).setValue(sentIso);
       }
       if (msgIdCol >= 0 && p.sentMsgId) {
         const msgCell = sh.getRange(targetRow, msgIdCol + 1);

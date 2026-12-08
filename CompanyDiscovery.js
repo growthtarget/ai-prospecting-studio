@@ -8,8 +8,8 @@
  * CAPABILITIES:
  * 1. Clean Capability-Adaptive Handoff (Zero Email Verification):
  *    - Stage 0: Fail-closed Client/Owner verification, O(1) pre-flight budget
- *      cap & AI key gate, Lists & Settings domain suppression load, and $0.00
- *      pre-run B2B/Search credit balance checks.
+ *      cap & AI key gate, client-scoped Lists & Settings domain suppression load,
+ *      and $0.00 pre-run B2B/Search credit balance checks.
  *    - Stage 1 (B2B DB): Sources real ICP accounts via Apollo Company Search
  *      ($0.00), Hunter Discover ($0.00), PDL Company Search ($0.100/record w/
  *      atomic pre-fetch budget reservation), Auto Waterfall, or Custom HTTPS.
@@ -17,22 +17,36 @@
  *      SerpApi, or Custom Search for buying triggers, evidence URLs, and gap-fill
  *      (using Serper Free Tier-safe syntax without @domain).
  *    - Stage 3 (Primary AI): Evaluates, scores (0-100), synthesizes triggers &
- *      fills gaps in one call—disabling redundant AI web_search/grounding when
- *      Search API already supplied live web results, and enabling it when needed.
+ *      fills gaps in one call—honoring INCLUDE_* toggles and disabling redundant AI
+ *      web_search/grounding when Search API already supplied live web results.
  *    - Bounded 30s REST timeouts across all B2B & Search APIs + 220s AI batch deadline.
  * 2. Out-of-Credits Auto-Bypass: Circuit-breaks exhausted optional Search/B2B
- *    services, logs OUT_OF_CREDITS_BYPASS / SERVICE_BYPASSED to canonical 6-col
- *    Execution Logs, sends 6h cooldown email alerts, and never halts.
- * 3. Strict Score (0-100) & Grounded Evidence Qualification Gates, Placeholder
- *    Filtering, Total Campaign Cap Enforcement & Scenario B Deduplication.
+ *    services, logs OUT_OF_CREDITS_BYPASS / SERVICE_BYPASSED / START & COMPLETE
+ *    summaries to canonical 6-col Execution Logs, sends 6h cooldown alerts, and never halts.
+ * 3. Strict Score (0-100), Deterministic Headcount Range & Grounded Evidence
+ *    Qualification Gates, Placeholder Filtering, Total Cap & Scenario B Deduplication.
  * 4. Dual-Tab Population ("Company Database" + 25-col "Company Intelligence")
- *    & Grounded Citations ("Research Evidence"), strictly honoring dropdown rules
- *    and keeping Human Review Status = "Pending" until an operator acts.
+ *    & Grounded Citations ("Research Evidence") with ISO-8601 timestamps,
+ *    strictly honoring dropdown rules and keeping Human Review Status = "Pending".
  * ============================================================================
  */
 
 const DISCOVERY_REST_TIMEOUT_SECONDS_ = 30;
 const DISCOVERY_AI_BATCH_BUDGET_MS_ = 220000;
+
+function formatDiscoveryIsoTimestamp_(dateVal, ss) {
+  const d = (dateVal instanceof Date) ? dateVal : new Date();
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+  return Utilities.formatDate(d, tz, 'yyyy-MM-dd HH:mm:ss');
+}
+
+function formatDiscoveryIsoDate_(dateVal, ss) {
+  const d = (dateVal instanceof Date) ? dateVal : new Date();
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+  return Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+}
 
 /**
  * Helper: Identifies whether clientName explicitly names the local agency ("Growth Target").
@@ -131,14 +145,16 @@ function logDiscoveryExecutionEvent_(ss, campaignId, action, target, status, det
     }
 
     const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
-    logSheet.appendRow([
+    const rowIdx = logSheet.getLastRow() + 1;
+    logSheet.getRange(rowIdx, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    logSheet.getRange(rowIdx, 1, 1, 6).setValues([[
       new Date(),
       activeCamp,
       String(action || 'COMPANY_DISCOVERY'),
       String(target || ''),
       String(status || 'WARN'),
       String(details || '').slice(0, 500)
-    ]);
+    ]]);
 
     const existingFilter = logSheet.getFilter();
     if (existingFilter) {
@@ -232,19 +248,25 @@ function validateDiscoveryPreRunGuardrails_(ss, config) {
 }
 
 /**
- * Loads active suppressed/competitor/internal domains from "Lists & Settings".
+ * Loads active suppressed/competitor/internal domains from "Lists & Settings"
+ * scoped to Global or matching clientName (Col D Client Scope).
  */
-function loadDiscoverySuppressedDomains_(ss) {
+function loadDiscoverySuppressedDomains_(ss, clientName) {
   const suppressed = {};
   if (!ss) return suppressed;
   const sheet = ss.getSheetByName('Lists & Settings');
   if (!sheet || sheet.getLastRow() <= 1) return suppressed;
 
-  const data = sheet.getDataRange().getValues();
+  const colCount = Math.min(4, sheet.getLastColumn());
+  const data = sheet.getRange(1, 1, sheet.getLastRow(), colCount).getValues();
+  const cleanClient = String(clientName || '').trim();
+
   for (let i = 1; i < data.length; i++) {
     const ln = String(data[i][0] || '').trim().toLowerCase();
     const val = String(data[i][1] || '').trim().toLowerCase();
     const st = String(data[i][2] || '').trim().toLowerCase();
+    const rowScope = colCount >= 4 ? String(data[i][3] || '').trim() : '';
+
     const isActive = (st === 'active' || st === 'true' || st === '');
     const isSuppression = (
       ln.indexOf('suppression') >= 0 ||
@@ -252,7 +274,12 @@ function loadDiscoverySuppressedDomains_(ss) {
       ln.indexOf('competitor') >= 0 ||
       ln.indexOf('exclusion') >= 0
     );
-    if (isActive && isSuppression && val && val.indexOf('@') < 0) {
+    const scopeMatches = !rowScope || rowScope.toLowerCase() === 'global' ||
+      (cleanClient && (typeof clientNamesMatch_ === 'function'
+        ? clientNamesMatch_(rowScope, cleanClient)
+        : rowScope.toLowerCase() === cleanClient.toLowerCase()));
+
+    if (isActive && isSuppression && scopeMatches && val && val.indexOf('@') < 0) {
       const dom = extractDiscoveryDomainFromUrl_(val.replace(/^@/, ''));
       if (dom) suppressed[dom] = true;
     }
@@ -294,7 +321,7 @@ function checkAndLogDiscoveryGroundingBypass_(ss, config, provider, aiResponse, 
   }
 
   const groundingEnabled = (typeof isGeminiSearchGroundingEnabled_ === 'function')
-    ? isGeminiSearchGroundingEnabled_({ campaignId: config.id, clientName: config.department })
+    ? isGeminiSearchGroundingEnabled_({ campaignId: config.id, clientName: config.department, spreadsheet: ss })
     : true;
 
   if (!groundingEnabled) return '';
@@ -348,7 +375,7 @@ function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
 }
 
 /**
- * Resolves configured B2B DB providers for Company Discovery and runs $0.00 balance pre-checks.
+ * Resolves configured B2B DB providers for Company Discovery.
  */
 function resolveDiscoveryB2bPlan_(ss, config, runtimeState) {
   const rawChoice = String((config && config.b2bDbProvider) || 'None').trim();
@@ -428,7 +455,6 @@ function runDiscoveryServiceCreditChecks_(ss, config, runtimeState, b2bPlan) {
   const campaignId = config.id;
   const clientName = config.department;
 
-  // 1. Search API pre-check
   const searchProv = String((config && config.searchProvider) || 'None (AI Grounding Only)').trim();
   const sLow = searchProv.toLowerCase();
   if (!runtimeState.searchExhausted && searchProv && sLow !== 'none' && sLow.indexOf('ai grounding') < 0) {
@@ -474,7 +500,6 @@ function runDiscoveryServiceCreditChecks_(ss, config, runtimeState, b2bPlan) {
     }
   }
 
-  // 2. B2B Database pre-check
   if (b2bPlan && Array.isArray(b2bPlan.providers) && typeof fetchB2bCreditBalance_ === 'function') {
     b2bPlan.providers.forEach(function(prov) {
       if (!prov || !prov.key || runtimeState.b2bExhausted[prov.name]) return;
@@ -496,7 +521,7 @@ function runDiscoveryServiceCreditChecks_(ss, config, runtimeState, b2bPlan) {
 
 /**
  * ============================================================================
- * STAGE 1: B2B DATABASE COMPANY DISCOVERY (APOLLO / HUNTER / PDL / CUSTOM)
+ * STAGE 1: B2B DATABASE COMPANY DISCOVERY & HEADCOUNT PARSING
  * ============================================================================
  */
 
@@ -514,6 +539,56 @@ function parseEmployeeSizeRange_(sizeStr) {
     return { min: nums[0], max: null };
   }
   return { min: Math.max(1, Math.floor(nums[0] * 0.5)), max: Math.ceil(nums[0] * 2) };
+}
+
+/**
+ * Parses an exact or ranged candidate employee count without +/-50% expansion
+ * (used strictly for post-AI deterministic ICP headcount checks).
+ */
+function parseCandidateHeadcountBounds_(empStr) {
+  const raw = String(empStr || '').replace(/,/g, '').trim();
+  if (!raw) return null;
+  const primaryOnly = raw.replace(/\([^)]*\)/g, ' ').trim() || raw;
+  const rangeMatch = primaryOnly.match(/(\d+)\s*(?:-|–|—|to)\s*(\d+)/i);
+  if (rangeMatch) {
+    const a = parseInt(rangeMatch[1], 10);
+    const b = parseInt(rangeMatch[2], 10);
+    if (isFinite(a) && isFinite(b) && a > 0 && b > 0) {
+      return { min: Math.min(a, b), max: Math.max(a, b) };
+    }
+  }
+  const singleMatch = primaryOnly.match(/\d+/);
+  if (!singleMatch) return null;
+  const val = parseInt(singleMatch[0], 10);
+  if (!isFinite(val) || val <= 0) return null;
+  if (/\+|plus|more|over|above/i.test(primaryOnly)) {
+    return { min: val, max: null };
+  }
+  return { min: val, max: val };
+}
+
+function parseTargetHeadcountBounds_(targetSizeStr) {
+  const raw = String(targetSizeStr || '').replace(/,/g, '').trim();
+  if (!raw || /^(any|all)$/i.test(raw)) return null;
+  const nums = (raw.match(/\d+/g) || []).map(function(n) { return parseInt(n, 10); }).filter(function(n) { return isFinite(n) && n > 0; });
+  if (!nums.length) return null;
+  if (nums.length >= 2) {
+    return { min: Math.min(nums[0], nums[1]), max: Math.max(nums[0], nums[1]) };
+  }
+  if (/\+|plus|more|over|above|enterprise/i.test(raw)) {
+    return { min: nums[0], max: null };
+  }
+  return { min: nums[0], max: nums[0] };
+}
+
+function isCandidateSizeWithinTarget_(candidateEmpStr, targetSizeStr) {
+  const target = parseTargetHeadcountBounds_(targetSizeStr);
+  if (!target) return true;
+  const cand = parseCandidateHeadcountBounds_(candidateEmpStr);
+  if (!cand) return true;
+  if (target.max !== null && cand.min > target.max) return false;
+  if (cand.max !== null && cand.max < target.min) return false;
+  return true;
 }
 
 function splitTargetingList_(rawStr, splitAmpersand) {
@@ -546,45 +621,30 @@ function logDiscoveryB2bUsage_(campaignId, clientName, serviceName, op, httpStat
 }
 
 /**
- * Rejects vague, truncated, or AI-placeholder company names (e.g. "hydro One Inc. supply chain division or similar...")
- * while preserving legitimate operating company names (e.g. "Ballard Power Systems Inc.", "SimilarWeb Ltd.", "Target Corporation").
+ * Rejects vague, truncated, or AI-placeholder company names.
  */
 function isPlaceholderCompanyName_(name) {
   const raw = String(name || '').trim();
   if (!raw || raw.length < 2) return true;
-
-  // Reject truncated / unfinished descriptions ("...", "..", or Unicode ellipsis "…")
   if (/\.{2,}|…/.test(raw)) return true;
-
-  // Reject bracketed template placeholders like "[Company Name]" or "<Target Company>"
   if (/^\[.*\]$|^<.*>$/.test(raw)) return true;
 
   const lower = raw.toLowerCase().replace(/\s+/g, ' ').trim();
-
-  // Exact placeholder / empty strings
   if (/^(?:n\/a|na|none|null|undefined|unknown|tbd|tba|to be determined|placeholder|various|multiple|other|etc\.?|company name|exact operating name|target company|prospect company|sample company|test company|example company|example corp\.?|confidential|undisclosed|anonymous|redacted|stealth|stealth startup)$/.test(lower)) {
     return true;
   }
-
-  // Vague comparative or list-padding phrases ("or similar", "or equivalent", "such as", "e.g.", "among others")
   if (/\b(?:or\s+(?:similar|equivalent|comparable|alike|the\s+like)|similar\s+compan(?:y|ies)|such\s+as|for\s+example|e\.g\.|i\.e\.|among\s+others|and\s+(?:others|more|similar))\b/i.test(lower)) {
     return true;
   }
-
-  // Trailing ", etc." / "and etc." / "etc."
   if (/(?:,\s*etc\.?$|\band\s+etc\.?$|\betc\.$)/i.test(lower)) {
     return true;
   }
-
-  // Generic unnamed descriptions with no real brand ("A leading energy company", "Various Canadian utilities")
   if (/^(?:a|an|any|some)\s+(?:[\w-]+\s+){0,3}(?:company|firm|business|organization|enterprise|utility|manufacturer|supplier|vendor|provider)\s*$/i.test(lower)) {
     return true;
   }
   if (/^(?:leading|major|various|multiple|several|other|similar|top|key)\s+(?:[\w&-]+\s+){0,3}(?:companies|firms|businesses|organizations|enterprises|utilities|manufacturers|suppliers|vendors|providers)\s*$/i.test(lower)) {
     return true;
   }
-
-  // Leading placeholder prefixes ("Unknown Company", "Unnamed Entity", "Sample Organization")
   if (/^(?:unknown|unnamed|unspecified|generic|sample|placeholder|example)\s+(?:company|corp|corporation|enterprise|firm|organization|entity|division|subsidiary|business)\b/i.test(lower)) {
     return true;
   }
@@ -593,7 +653,7 @@ function isPlaceholderCompanyName_(name) {
 }
 
 /**
- * Rejects template/RFC placeholder domains so hallucinated example websites never get saved.
+ * Rejects template/RFC placeholder domains.
  */
 function isPlaceholderCompanyDomain_(domain) {
   const dom = extractDiscoveryDomainFromUrl_(domain);
@@ -712,7 +772,6 @@ function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
       let rawList = (Array.isArray(resp.parsed.accounts) && resp.parsed.accounts.length)
         ? resp.parsed.accounts
         : (Array.isArray(resp.parsed.organizations) ? resp.parsed.organizations : []);
-      // If overly strict keyword tags yielded 0 hits at $0.00, broaden once to industry/geo/size only
       if (rawList.length === 0 && primaryTags.length > 0) {
         const retryTags = industries.length > 0 && primaryTags.length > industries.length ? industries.slice(0, 2) : [];
         const retryResp = executeApolloSearch(retryTags);
@@ -840,7 +899,6 @@ function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState) {
 
 /**
  * People Data Labs Company Search (POST /v5/company/search) — $0.100 per returned record.
- * Strictly caps & reserves exact size * unit cost beforehand (leaving a small AI buffer).
  */
 function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
   if (!apiKey || (runtimeState && runtimeState.b2bExhausted['People Data Labs'])) return [];
@@ -853,7 +911,6 @@ function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
 
   let pdlSize = Math.min(25, Math.max(1, targetCount));
 
-  // Ensure PDL pull leaves enough daily budget for Stage 3 AI scoring call
   if (typeof getClientBudgetSummary_ === 'function') {
     const summary = getClientBudgetSummary_(campaignId, clientName, runtimeState ? runtimeState.spreadsheet : null);
     const maxAffordable = Math.floor(Math.max(0, summary.remainingUsd - 0.05) / pdlUnitCost);
@@ -1040,8 +1097,7 @@ function callCustomB2bCompanySearch_(apiKey, endpointUrl, config, targetCount, e
 }
 
 /**
- * Orchestrates Stage 1 B2B Company Discovery (Waterfall or single provider),
- * filtering duplicates and suppressed domains immediately.
+ * Orchestrates Stage 1 B2B Company Discovery.
  */
 function fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existingCompanies, suppressedDomains, runtimeState) {
   const result = { candidates: [], providersUsed: [] };
@@ -1116,7 +1172,6 @@ function buildDiscoverySearchQueries_(config, b2bCandidates, remainingNeeded) {
 
   const hasEnoughB2b = Array.isArray(b2bCandidates) && b2bCandidates.length >= remainingNeeded;
 
-  // 1. If B2B DB was None/short/exhausted, run 1 ICP discovery + trigger query
   if (!hasEnoughB2b) {
     const indPart = industries.slice(0, 2).map(function(i) { return '"' + i.replace(/"/g, '') + '"'; }).join(' OR ');
     const geoPart = countries.slice(0, 2).map(function(c) { return '"' + c.replace(/"/g, '') + '"'; }).join(' OR ');
@@ -1131,7 +1186,6 @@ function buildDiscoverySearchQueries_(config, b2bCandidates, remainingNeeded) {
     });
   }
 
-  // 2. If Stage 1 B2B found candidates, run 1-2 compact batched site:domain trigger queries
   if (Array.isArray(b2bCandidates) && b2bCandidates.length > 0) {
     const maxDomainQueries = hasEnoughB2b ? 2 : 1;
     const chunkSize = 4;
@@ -1324,9 +1378,6 @@ function fetchDiscoverySearchContext_(ss, config, b2bCandidates, remainingNeeded
  * ============================================================================
  */
 
-/**
- * Called directly from the Sidebar Control Panel (Resolves active campaign if parameter is blank)
- */
 function runCompanyDiscoveryFromSidebar(campaignId) {
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   const lock = LockService.getDocumentLock();
@@ -1373,6 +1424,19 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     // Stage 0: Fail-closed budget & AI key check before spending any Search/B2B credits
     validateDiscoveryPreRunGuardrails_(spreadsheet, config);
 
+    const provider = String(config.aiProvider || 'GEMINI').toUpperCase();
+    const model = resolveAiModel_(provider, config.aiModel);
+    const aiLabel = provider === 'OPENAI' ? 'OpenAI (' + model + ')' : 'Google Gemini (' + model + ')';
+
+    logDiscoveryExecutionEvent_(
+      spreadsheet,
+      config.id,
+      'COMPANY_DISCOVERY_START',
+      aiLabel + ' / ' + (config.b2bDbProvider || 'None') + ' / ' + (config.searchProvider || 'None'),
+      'INFO',
+      '[' + config.department + '] Starting discovery for ' + remainingNeeded + ' net-new company(s) (Existing: ' + existingCount + ', Cap: ' + companyLimit + ').'
+    );
+
     const runtimeState = {
       spreadsheet: spreadsheet,
       searchExhausted: false,
@@ -1381,18 +1445,17 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       warnedServices: {}
     };
 
-    const suppressedDomains = loadDiscoverySuppressedDomains_(spreadsheet);
+    const suppressedDomains = loadDiscoverySuppressedDomains_(spreadsheet, config.department);
     const b2bPlan = resolveDiscoveryB2bPlan_(spreadsheet, config, runtimeState);
     runDiscoveryServiceCreditChecks_(spreadsheet, config, runtimeState, b2bPlan);
 
-    // Stage 1: B2B Database Company Discovery (no Email Verification)
+    // Stage 1: B2B Database Company Discovery
     const b2bResult = fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existingCompanies, suppressedDomains, runtimeState);
 
-    // Stage 2: Search API Trigger & Evidence Discovery (or gap-fill)
+    // Stage 2: Search API Trigger & Evidence Discovery
     const searchContext = fetchDiscoverySearchContext_(spreadsheet, config, b2bResult.candidates, remainingNeeded, suppressedDomains, runtimeState);
 
     // Stage 3: Primary AI Evaluation, Scoring & Gap-Filling
-    // Only invoke AI's built-in web_search/grounding if Search API did not return live results
     const useAiWebSearch = !searchContext.hasResults;
     const promptCandidateCount = existingCount > 0
       ? Math.min(25, remainingNeeded + 2)
@@ -1408,22 +1471,11 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       searchContext
     );
 
-    const provider = String(config.aiProvider || 'GEMINI').toUpperCase();
-    const model = resolveAiModel_(provider, config.aiModel);
-    const aiLabel = provider === 'OPENAI' ? 'OpenAI (' + model + ')' : 'Google Gemini (' + model + ')';
     const stackParts = [];
     if (b2bResult.providersUsed.length > 0) stackParts.push(b2bResult.providersUsed.join(' / '));
     if (searchContext.hasResults) stackParts.push(searchContext.provider.split(' ')[0]);
     stackParts.push(aiLabel);
     const discoveryMethodLabel = stackParts.join(' + ');
-
-    Logger.log(
-      'Launching Agent 1 [' + discoveryMethodLabel + '] for ' + config.id +
-      ' (Client: ' + config.department + ', Existing: ' + existingCount +
-      ', Cap: ' + companyLimit + ', Remaining: ' + remainingNeeded +
-      ', B2B Hits: ' + b2bResult.candidates.length + ', Search Hits: ' + searchContext.results.length +
-      ', AI WebSearch: ' + useAiWebSearch + ')'
-    );
 
     const aiResponse = executeAiDiscoveryCall_({
       campaignId: config.id,
@@ -1481,6 +1533,19 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     );
     updateCampaignDiscoveryCounts_(spreadsheet, config.id);
 
+    const modelNote = (aiResponse && aiResponse.modelUsed && aiResponse.modelUsed !== model)
+      ? (' (AI fallback model: ' + aiResponse.modelUsed + ')')
+      : '';
+    logDiscoveryExecutionEvent_(
+      spreadsheet,
+      config.id,
+      'COMPANY_DISCOVERY_COMPLETE',
+      discoveryMethodLabel,
+      addedCount > 0 ? 'SUCCESS' : 'WARN',
+      '[' + config.department + '] Added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
+      (existingCount + addedCount) + '/' + companyLimit + ')' + modelNote + '.'
+    );
+
     if (typeof updateDashboardForActiveCampaign === 'function' &&
         typeof getStudioActiveCampaignId_ === 'function' &&
         config.id === getStudioActiveCampaignId_()) {
@@ -1520,9 +1585,6 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
   }
 }
 
-/**
- * Called from the Top Menu (Uses standard Google Sheets dialogs with safe context fallback)
- */
 function runCompanyDiscoveryForSelectedCampaign() {
   let ui = null;
   try {
@@ -1599,6 +1661,15 @@ function runCompanyDiscoveryForSelectedCampaign() {
       );
     }
 
+    logDiscoveryExecutionEvent_(
+      spreadsheet,
+      config.id,
+      'COMPANY_DISCOVERY_START',
+      aiLabel + ' / ' + (config.b2bDbProvider || 'None') + ' / ' + (config.searchProvider || 'None'),
+      'INFO',
+      '[' + config.department + '] Starting discovery for ' + remainingNeeded + ' net-new company(s) (Existing: ' + existingCount + ', Cap: ' + companyLimit + ').'
+    );
+
     const runtimeState = {
       spreadsheet: spreadsheet,
       searchExhausted: false,
@@ -1607,7 +1678,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
       warnedServices: {}
     };
 
-    const suppressedDomains = loadDiscoverySuppressedDomains_(spreadsheet);
+    const suppressedDomains = loadDiscoverySuppressedDomains_(spreadsheet, config.department);
     const b2bPlan = resolveDiscoveryB2bPlan_(spreadsheet, config, runtimeState);
     runDiscoveryServiceCreditChecks_(spreadsheet, config, runtimeState, b2bPlan);
 
@@ -1687,6 +1758,19 @@ function runCompanyDiscoveryForSelectedCampaign() {
     );
     updateCampaignDiscoveryCounts_(spreadsheet, config.id);
 
+    const modelNote = (aiResponse && aiResponse.modelUsed && aiResponse.modelUsed !== model)
+      ? (' (AI fallback model: ' + aiResponse.modelUsed + ')')
+      : '';
+    logDiscoveryExecutionEvent_(
+      spreadsheet,
+      config.id,
+      'COMPANY_DISCOVERY_COMPLETE',
+      discoveryMethodLabel,
+      addedCount > 0 ? 'SUCCESS' : 'WARN',
+      '[' + config.department + '] Added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
+      (existingCount + addedCount) + '/' + companyLimit + ')' + modelNote + '.'
+    );
+
     if (typeof updateDashboardForActiveCampaign === 'function' &&
         typeof getStudioActiveCampaignId_ === 'function' &&
         config.id === getStudioActiveCampaignId_()) {
@@ -1749,8 +1833,7 @@ function extractDiscoveredCompaniesList_(aiResponse) {
 }
 
 /**
- * Builds the Structured Discovery & Qualification Prompt (incorporating B2B DB candidates,
- * live Search API trigger snippets, Campaign Exclusion List, and Suppressed Domains).
+ * Builds the Structured Discovery & Qualification Prompt (honoring INCLUDE_* toggles).
  */
 function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainingNeeded, suppressedDomains, b2bCandidates, searchContext) {
   const existingList = Array.isArray(existingCompanies) ? existingCompanies : [];
@@ -1759,6 +1842,16 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
   const hasB2b = b2bList.length > 0;
   const hasSearch = Boolean(searchContext && searchContext.hasResults && Array.isArray(searchContext.results) && searchContext.results.length > 0);
   const targetNetNew = Number(remainingNeeded || limit || 1);
+
+  const disabledDims = [];
+  if (config.incEsgObligations === false) disabledDims.push('ESG Reporting Obligations');
+  if (config.incEsgMaturity === false) disabledDims.push('ESG Reporting Maturity');
+  if (config.incSupplyChain === false) disabledDims.push('Supply Chain Complexity');
+  if (config.incScope3 === false) disabledDims.push('Scope 3 Exposure');
+  if (config.incDataChallenges === false) disabledDims.push('Sustainability Data Needs');
+  if (config.incDigital === false) disabledDims.push('Digital Transformation Signals ("digitalSignals": "N/A")');
+  if (config.incEsgGovernance === false) disabledDims.push('ESG Governance');
+  if (config.incTriggers === false) disabledDims.push('Business Triggers ("businessTriggers": "N/A")');
 
   const lines = [
     'Act as the Senior B2B Account Research & Market Intelligence Agent.',
@@ -1778,6 +1871,12 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
     config.customBusinessNeeds || 'Scope 3 vendor emissions transparency, supply chain audits, vendor questionnaires',
     ''
   ];
+
+  if (disabledDims.length > 0) {
+    lines.push('DISABLED DIMENSIONS (DO NOT RESEARCH OR WEIGHT THESE — OUTPUT "N/A"):');
+    lines.push('• ' + disabledDims.join(', '));
+    lines.push('');
+  }
 
   if (existingList.length > 0 || suppressedList.length > 0) {
     lines.push('STRICT EXCLUSION LIST (DO NOT RETURN ANY OF THESE):');
@@ -1821,14 +1920,14 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
   }
 
   lines.push('DISCOVERY & QUALIFICATION RULES:');
-  lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, and size. Never invent fictional company names, and NEVER output vague, generic, or placeholder descriptions (such as "...or similar", "division or similar...", "TBD", "N/A", "Unknown", "e.g.", or truncated names ending in "..."). Return only exact legal or operating company names.');
+  lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, AND headcount (' + (config.size || '50 - 250 employees') + '). Never invent fictional company names, and NEVER output vague, generic, or placeholder descriptions (such as "...or similar", "division or similar...", "TBD", "N/A", "Unknown", "e.g.", or truncated names ending in "..."). Return only exact legal or operating company names.');
   lines.push('2. Return official root website URLs (e.g. "https://companyname.com"). Never output example/template domains.');
   if (existingList.length > 0 && limit > targetNetNew) {
     lines.push('3. Return ' + limit + ' distinct net-new real companies ranked highest fit first (so at least ' + targetNetNew + ' unique company qualifies without overlapping the exclusion list).');
   } else {
     lines.push('3. Return up to ' + limit + ' distinct real companies that best match the criteria.');
   }
-  lines.push('4. Score each company from 0 to 100 on how closely they exhibit the specified business needs, pain points, or buying signals.');
+  lines.push('4. Score each company from 0 to 100 on how closely they exhibit the enabled business needs, pain points, or buying signals.');
   lines.push('5. Prioritize companies scoring ' + (config.minCompanyScore || 80) + ' or higher.');
   lines.push('6. Include the official company URL or relevant public evidence URL in "sourceUrl".');
   lines.push('');
@@ -1842,11 +1941,11 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
   lines.push('      "industry": "Specific Industry Sector",');
   lines.push('      "companySize": "Estimated employee count (e.g. 150 employees)",');
   lines.push('      "businessSummary": "1-2 sentence description of primary business activities",');
-  lines.push('      "businessTriggers": "Specific pain points or buying triggers detected matching the campaign needs",');
+  lines.push('      "businessTriggers": "' + (config.incTriggers === false ? 'N/A' : 'Specific pain points or buying triggers detected matching the campaign needs') + '",');
   lines.push('      "solutionFit": "High, Medium, or Low",');
   lines.push('      "companyOpportunityScore": 90,');
   lines.push('      "companyOpportunity": "Core commercial opportunity or bottleneck to address",');
-  lines.push('      "digitalSignals": "Cloud systems, ERP/TMS, tooling, or modernization signals detected",');
+  lines.push('      "digitalSignals": "' + (config.incDigital === false ? 'N/A' : 'Cloud systems, ERP/TMS, tooling, or modernization signals detected') + '",');
   lines.push('      "scoreRationale": "Clear explanation of why this company matches qualification criteria",');
   lines.push('      "sourceUrl": "Direct URL where company profile or trigger was verified"');
   lines.push('    }');
@@ -1856,9 +1955,6 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
   return lines.join('\n');
 }
 
-/**
- * Safely extracts JSON from standalone OpenAI Chat Completions text if AIProvider.js is absent.
- */
 function parseDiscoveryJsonSafely_(rawText) {
   let clean = String(rawText || '').trim();
   if (!clean) return null;
@@ -1878,9 +1974,6 @@ function parseDiscoveryJsonSafely_(rawText) {
   }
 }
 
-/**
- * Resilient AI Router honoring ApiTracker budget guardrails and strict client key routing
- */
 function executeAiDiscoveryCall_(options) {
   if (typeof callAI === 'function') {
     return callAI(options);
@@ -1937,10 +2030,6 @@ function normalizeDiscoverySolutionFit_(rawVal, status, score) {
   return 'Low';
 }
 
-/**
- * Parses Company Opportunity Score strictly within 0-100.
- * Preserves valid 0 scores (never turns 0 or missing values into 85).
- */
 function parseDiscoveryOpportunityScore_(item) {
   if (!item || typeof item !== 'object') return { valid: false, score: null };
   const candidates = [
@@ -1963,10 +2052,6 @@ function parseDiscoveryOpportunityScore_(item) {
   return { valid: false, score: null };
 }
 
-/**
- * Indexes all verified evidence URLs, domains, and grounding snippets across
- * Stage 1 B2B DB, Stage 2 Search API, Gemini Search Grounding, and OpenAI web_search.
- */
 function buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, searchContext) {
   const exactUrls = {};
   const domains = {};
@@ -2044,11 +2129,9 @@ function buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, sear
 }
 
 /**
- * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence".
- * Merges verified B2B firmographics when matched, enforces finite 0-100 scoring & grounded evidence
- * before auto-qualifying (keeping Human Review Status = "Pending" until an operator acts),
- * blocks placeholder names/domains, suppressed domains, & Scenario B duplicates,
- * enforces strict dropdown validation values, and honors maxToAdd cap.
+ * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence"
+ * with ISO-8601 timestamps, INCLUDE_* toggle support, deterministic headcount validation,
+ * finite 0-100 scoring, grounded evidence gates, and Human Review Status = "Pending".
  */
 function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, config, providerLabel, aiResponse, maxToAdd, suppressedDomains, b2bCandidates, searchContext, runtimeState) {
   let dbSheet = spreadsheet.getSheetByName('Company Database');
@@ -2060,7 +2143,8 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
 
   const canonicalDbHeaders = [
     'Company ID', 'Company Name', 'Domain', 'Country', 'Industry',
-    'Employee Size', 'Discovery Method', 'Discovery Date', 'Status', 'Campaign ID'
+    'Employee Size', 'Discovery Method', 'Discovery Date', 'Status', 'Campaign ID',
+    'Persona Mapping Status'
   ];
   const canonicalIntelHeaders = [
     'Campaign ID','Campaign Name','Company ID','Company Name','Country','Industry','Company Size',
@@ -2080,12 +2164,18 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     dbSheet.getRange(1, 1, 1, canonicalDbHeaders.length).setValues([canonicalDbHeaders]);
   } else {
     const lastCol = Math.max(dbSheet.getLastColumn(), 10);
-    const currentDbHeaders = dbSheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    const currentDbHeaders = dbSheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function(h) { return String(h || '').trim(); });
     const hasCampaignCol = currentDbHeaders.some(function(h) {
-      return String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '') === 'campaignid';
+      return h.toLowerCase().replace(/[^a-z0-9]/g, '') === 'campaignid';
     });
     if (!hasCampaignCol) {
       dbSheet.getRange(1, 10).setValue('Campaign ID');
+    }
+    const hasMapStatusCol = currentDbHeaders.some(function(h) {
+      return h.toLowerCase().replace(/[^a-z0-9]/g, '') === 'personamappingstatus';
+    });
+    if (!hasMapStatusCol) {
+      dbSheet.getRange(1, dbSheet.getLastColumn() + 1).setValue('Persona Mapping Status');
     }
   }
 
@@ -2112,7 +2202,6 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   const intelHeaders = intelSheet.getRange(1, 1, 1, intelSheet.getLastColumn()).getValues()[0];
   const dbHeaders = dbSheet.getRange(1, 1, 1, dbSheet.getLastColumn()).getValues()[0];
 
-  // Index Stage 1 B2B candidates so verified root domains/headcount/HQ are preserved cleanly
   const b2bByDomain = {};
   const b2bByName = {};
   (b2bCandidates || []).forEach(function(c) {
@@ -2152,7 +2241,8 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   const placeholderSamples = [];
   const needsReviewSamples = [];
   const now = new Date();
-  const dateStr = now.toISOString().split('T')[0];
+  const dateStr = formatDiscoveryIsoDate_(now, spreadsheet);
+  const isoTsStr = formatDiscoveryIsoTimestamp_(now, spreadsheet);
 
   const esgSignalText = [
     config.name,
@@ -2228,11 +2318,9 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       })
     );
     const hasMatchingEvidence = Boolean(isExactUrlGrounded || isDomainGrounded);
+    const sizeMatchesTarget = isCandidateSizeWithinTarget_(empSize, config.size);
 
-    // Strict qualification & review gating (respecting SheetSetup.js dropdowns & PersonaMapper.js filter):
-    // - Company Intelligence Col V ("Verification Status") allows: ['Verified', 'Unverified', 'Disqualified', 'Needs review']
-    // - Company Intelligence Col W ("Human Review Status") allows: ['Accepted', 'Pending', 'Rejected']
-    //   and remains 'Pending' on auto-qualified companies until an operator approves/edits them.
+    // Strict qualification & review gating
     let dbStatus = 'Needs Review';
     let intelVerificationStatus = 'Needs review';
     let intelHumanReviewStatus = 'Pending';
@@ -2257,6 +2345,13 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       rationaleFallback = 'Held in Needs Review: score ' + score + '/100 met threshold, but no matching B2B, Search, or AI citation evidence was found.';
       needsReviewCount++;
       if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (ungrounded evidence)');
+    } else if (!sizeMatchesTarget) {
+      dbStatus = 'Needs Review';
+      intelVerificationStatus = 'Verified';
+      intelHumanReviewStatus = 'Pending';
+      rationaleFallback = 'Held in Needs Review: company size ("' + empSize + '") is outside target range ("' + config.size + '").';
+      needsReviewCount++;
+      if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (size ' + empSize + ')');
     } else {
       dbStatus = 'Qualified';
       intelVerificationStatus = 'Verified';
@@ -2274,11 +2369,11 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       'Employee Size': empSize,
       'Discovery Method': providerLabel + ' - ' + config.department,
       'Discovery Date': dateStr,
-      'Status': dbStatus
+      'Status': dbStatus,
+      'Persona Mapping Status': ''
     };
     dbSheet.appendRow(buildDiscoveryRowFromHeaders_(dbHeaders, dbRecord));
 
-    // Track immediately inside existingDbRecords so within-batch duplicates are also blocked.
     existingDbRecords.push({
       'Campaign ID': campaignId,
       'Company ID': companyId,
@@ -2302,15 +2397,15 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
         'Country': hq,
         'Industry': ind,
         'Company Size': empSize,
-        'ESG Frameworks': isEsg ? 'CSRD, CDP, GHG Protocol' : 'N/A (Enterprise Stack)',
-        'Reporting Obligations': isEsg ? 'Mandatory Tier 1 Scope 3 Reporting' : 'Standard Regulatory Compliance',
-        'ESG Reporting Maturity': normalizeDiscoveryEsgMaturity_(item.reportingMaturity, isEsg),
-        'Supply Chain Profile': 'Multi-tier supplier & infrastructure network',
-        'Scope 3 Exposure': isEsg ? 'High (Supply Chain Emissions)' : 'N/A',
-        'Sustainability Data Needs': isEsg ? 'Automated vendor ESG data ingestion' : 'System observability & audit automation',
-        'Digital Transformation Signals': item.digitalSignals || item.digitalTransformationSignals || item.businessSummary || 'Cloud infrastructure detected',
-        'ESG Governance': isEsg ? 'Director of Sustainability' : 'VP of Engineering / Operations',
-        'Business Triggers': item.businessTriggers || item.triggers || item.businessSummary || String(config.customBusinessNeeds || '').slice(0, 150),
+        'ESG Frameworks': config.incEsgObligations === false ? 'N/A' : (isEsg ? 'CSRD, CDP, GHG Protocol' : 'N/A (Enterprise Stack)'),
+        'Reporting Obligations': config.incEsgObligations === false ? 'N/A' : (isEsg ? 'Mandatory Tier 1 Scope 3 Reporting' : 'Standard Regulatory Compliance'),
+        'ESG Reporting Maturity': config.incEsgMaturity === false ? 'N/A' : normalizeDiscoveryEsgMaturity_(item.reportingMaturity, isEsg),
+        'Supply Chain Profile': config.incSupplyChain === false ? 'N/A' : 'Multi-tier supplier & infrastructure network',
+        'Scope 3 Exposure': config.incScope3 === false ? 'N/A' : (isEsg ? 'High (Supply Chain Emissions)' : 'N/A'),
+        'Sustainability Data Needs': config.incDataChallenges === false ? 'N/A' : (isEsg ? 'Automated vendor ESG data ingestion' : 'System observability & audit automation'),
+        'Digital Transformation Signals': config.incDigital === false ? 'N/A' : (item.digitalSignals || item.digitalTransformationSignals || item.businessSummary || 'Cloud infrastructure detected'),
+        'ESG Governance': config.incEsgGovernance === false ? 'N/A' : (isEsg ? 'Director of Sustainability' : 'VP of Engineering / Operations'),
+        'Business Triggers': config.incTriggers === false ? 'N/A' : (item.businessTriggers || item.triggers || item.businessSummary || String(config.customBusinessNeeds || '').slice(0, 150)),
         'eValuater Solution Fit': fitLabel,
         'Company Opportunity Score': scoreInfo.valid ? score : '',
         'Company Opportunity': item.companyOpportunity || oppLabel,
@@ -2318,7 +2413,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
         'Evidence Checked Date': dateStr,
         'Verification Status': intelVerificationStatus,
         'Human Review Status': intelHumanReviewStatus,
-        'Last Enriched At': now.toLocaleString(),
+        'Last Enriched At': isoTsStr,
         'Company Score Rationale': finalRationale
       };
       intelSheet.appendRow(buildDiscoveryRowFromHeaders_(intelHeaders, intelRecord));
@@ -2345,7 +2440,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
         sourceUrl,
         snippet,
         verificationScore,
-        now.toLocaleString()
+        isoTsStr
       ]);
     }
 
@@ -2376,7 +2471,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   }
 
   if (needsReviewCount > 0) {
-    const reviewWarn = needsReviewCount + ' discovered company record(s) held in "Needs Review" (missing score or ungrounded evidence): ' +
+    const reviewWarn = needsReviewCount + ' discovered company record(s) held in "Needs Review" (missing score, out-of-range size, or ungrounded evidence): ' +
       needsReviewSamples.join('; ') + '. Review in "Company Database" before Step 2.';
     if (runtimeState) {
       handleDiscoveryServiceBypass_(runtimeState, 'Company Discovery', config.department, campaignId, reviewWarn, false, 'COMPANY_NEEDS_REVIEW');
@@ -2395,9 +2490,6 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   return addedCount;
 }
 
-/**
- * Reads existing companies already discovered for a specific Campaign ID from "Company Database".
- */
 function getExistingCampaignCompanies_(spreadsheet, campaignId) {
   const dbSheet = spreadsheet.getSheetByName('Company Database');
   if (!dbSheet || dbSheet.getLastRow() <= 1) return [];
@@ -2429,10 +2521,6 @@ function getExistingCampaignCompanies_(spreadsheet, campaignId) {
   return list;
 }
 
-/**
- * Checks whether a candidate company is a duplicate or division/brand variant of an existing
- * company in the SAME Campaign ID (Scenario B keeps separate campaigns cleanly isolated).
- */
 function isDuplicateCompanyInCampaign_(companyName, domain, existingRecords, campaignId) {
   const targetCamp = String(campaignId || '').trim();
   const candDomain = extractDiscoveryDomainFromUrl_(domain || '');
@@ -2462,7 +2550,6 @@ function isDuplicateCompanyInCampaign_(companyName, domain, existingRecords, cam
     const rowPrimaryNorm = rowVariants.length ? rowVariants[0] : '';
     const rowStem = extractDomainBrandStem_(rowDomain);
 
-    // Same root domain stem across different TLDs (e.g. .com vs .ca) when primary brand word aligns
     if (candStem && rowStem && candStem === rowStem && candStem.length >= 6) {
       const rowFirstWord = rowPrimaryNorm ? rowPrimaryNorm.split(' ')[0] : '';
       if (candFirstWord && rowFirstWord && candFirstWord.length >= 4 && candFirstWord === rowFirstWord) {
@@ -2470,7 +2557,6 @@ function isDuplicateCompanyInCampaign_(companyName, domain, existingRecords, cam
       }
     }
 
-    // Parent/subsidiary brand prefix match (e.g. "Enbridge Inc." + enbridge.com vs "Enbridge Gas Inc." + enbridgegas.com)
     if (candPrimaryNorm && rowPrimaryNorm && candStem && rowStem) {
       const shorterName = candPrimaryNorm.length <= rowPrimaryNorm.length ? candPrimaryNorm : rowPrimaryNorm;
       const longerName = candPrimaryNorm.length > rowPrimaryNorm.length ? candPrimaryNorm : rowPrimaryNorm;
@@ -2514,7 +2600,6 @@ function normalizeCompanyNameForDedup_(name) {
   let clean = String(name || '').trim().toLowerCase();
   if (!clean) return '';
 
-  // Remove parenthetical qualifiers such as "(Affiliated Clean Infrastructure Division)"
   clean = clean.replace(/\([^)]*\)/g, ' ');
   clean = clean.replace(/[.,'"&]+/g, ' ').replace(/[-_/]+/g, ' ').replace(/\s+/g, ' ').trim();
 
@@ -2567,6 +2652,15 @@ function resolveAiModel_(provider, configuredModel) {
   return (provider === 'OPENAI') ? 'gpt-4o' : 'gemini-3.8-flash';
 }
 
+function toDiscoveryBool_(val, defaultVal) {
+  if (val === undefined || val === null || val === '') return defaultVal;
+  if (typeof val === 'boolean') return val;
+  const s = String(val).trim().toLowerCase();
+  if (s === 'false' || s === 'no' || s === '0' || s === 'disabled') return false;
+  if (s === 'true' || s === 'yes' || s === '1' || s === 'enabled') return true;
+  return defaultVal;
+}
+
 function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
   const configSheet = spreadsheet.getSheetByName('Campaign Configuration');
   const campaignsSheet = spreadsheet.getSheetByName('Campaigns');
@@ -2597,7 +2691,16 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
     searchProvider: 'None (AI Grounding Only)',
     searchEndpoint: '',
     b2bDbProvider: 'None',
-    b2bDbEndpoint: ''
+    b2bDbEndpoint: '',
+    incEsgObligations: true,
+    incEsgMaturity: true,
+    incSupplyChain: true,
+    incScope3: true,
+    incDataChallenges: true,
+    incDigital: true,
+    incEsgGovernance: true,
+    incTriggers: true,
+    incEvaluater: true
   };
 
   let hydratedFromSidebar = false;
@@ -2625,12 +2728,20 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
         if (c.searchEndpoint) config.searchEndpoint = String(c.searchEndpoint).trim();
         if (c.b2bDbProvider) config.b2bDbProvider = String(c.b2bDbProvider).trim();
         if (c.b2bDbEndpoint) config.b2bDbEndpoint = String(c.b2bDbEndpoint).trim();
+        config.incEsgObligations = toDiscoveryBool_(c.incEsgObligations, config.incEsgObligations);
+        config.incEsgMaturity = toDiscoveryBool_(c.incEsgMaturity, config.incEsgMaturity);
+        config.incSupplyChain = toDiscoveryBool_(c.incSupplyChain, config.incSupplyChain);
+        config.incScope3 = toDiscoveryBool_(c.incScope3, config.incScope3);
+        config.incDataChallenges = toDiscoveryBool_(c.incDataChallenges, config.incDataChallenges);
+        config.incDigital = toDiscoveryBool_(c.incDigital, config.incDigital);
+        config.incEsgGovernance = toDiscoveryBool_(c.incEsgGovernance, config.incEsgGovernance);
+        config.incTriggers = toDiscoveryBool_(c.incTriggers, config.incTriggers);
+        config.incEvaluater = toDiscoveryBool_(c.incEvaluater, config.incEvaluater);
         hydratedFromSidebar = true;
       }
     } catch (e) {}
   }
 
-  // Standalone fallback read from "Campaigns" (including Col AA Campaign Config JSON)
   if (!hydratedFromSidebar && campaignsSheet && campaignsSheet.getLastRow() > 1) {
     const campMatch = getDiscoverySheetRecords_(campaignsSheet).find(function(row) {
       return String(row['Campaign ID'] || '').trim().toLowerCase() === targetId.toLowerCase();
@@ -2646,6 +2757,15 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
             if (parsed.b2bDbProvider) config.b2bDbProvider = String(parsed.b2bDbProvider).trim();
             if (parsed.b2bDbEndpoint) config.b2bDbEndpoint = String(parsed.b2bDbEndpoint).trim();
             if (parsed.customBusinessNeeds) config.customBusinessNeeds = String(parsed.customBusinessNeeds).trim();
+            config.incEsgObligations = toDiscoveryBool_(parsed.incEsgObligations, config.incEsgObligations);
+            config.incEsgMaturity = toDiscoveryBool_(parsed.incEsgMaturity, config.incEsgMaturity);
+            config.incSupplyChain = toDiscoveryBool_(parsed.incSupplyChain, config.incSupplyChain);
+            config.incScope3 = toDiscoveryBool_(parsed.incScope3, config.incScope3);
+            config.incDataChallenges = toDiscoveryBool_(parsed.incDataChallenges, config.incDataChallenges);
+            config.incDigital = toDiscoveryBool_(parsed.incDigital, config.incDigital);
+            config.incEsgGovernance = toDiscoveryBool_(parsed.incEsgGovernance, config.incEsgGovernance);
+            config.incTriggers = toDiscoveryBool_(parsed.incTriggers, config.incTriggers);
+            config.incEvaluater = toDiscoveryBool_(parsed.incEvaluater, config.incEvaluater);
           }
         } catch (e) {}
       }
@@ -2696,10 +2816,19 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
       if (dict['CUSTOMBUSINESSNEEDS']) config.customBusinessNeeds = String(dict['CUSTOMBUSINESSNEEDS']).trim();
       if (dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']) config.aiProvider = String(dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER']).trim().toUpperCase();
       if (dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']) config.aiModel = String(dict['AIMODEL'] || dict['OPENAIMODEL'] || dict['GEMINIMODEL']).trim();
+
+      config.incEsgObligations = toDiscoveryBool_(dict['INCLUDEESGOBLIGATIONS'], config.incEsgObligations);
+      config.incEsgMaturity = toDiscoveryBool_(dict['INCLUDEESGMATURITY'], config.incEsgMaturity);
+      config.incSupplyChain = toDiscoveryBool_(dict['INCLUDESUPPLYCHAIN'], config.incSupplyChain);
+      config.incScope3 = toDiscoveryBool_(dict['INCLUDESCOPE3'], config.incScope3);
+      config.incDataChallenges = toDiscoveryBool_(dict['INCLUDEDATACHALLENGES'], config.incDataChallenges);
+      config.incDigital = toDiscoveryBool_(dict['INCLUDEDIGITAL'], config.incDigital);
+      config.incEsgGovernance = toDiscoveryBool_(dict['INCLUDEESGGOVERNANCE'], config.incEsgGovernance);
+      config.incTriggers = toDiscoveryBool_(dict['INCLUDETRIGGERS'], config.incTriggers);
+      config.incEvaluater = toDiscoveryBool_(dict['INCLUDEEVALUATER'], config.incEvaluater);
     }
   }
 
-  // Strictly verify ownership (fail-closed: never fall back to Growth Target)
   if (typeof resolveCampaignClientName_ === 'function') {
     config.department = resolveCampaignClientName_(config.id, config.department, spreadsheet, {
       throwOnUnresolved: true,
@@ -2709,7 +2838,6 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
     throw new Error('Campaign "' + config.id + '" has no assigned Client / Owner ("Department") in Campaigns.');
   }
 
-  // Only read Growth Target default model/provider overrides from Agent Settings for Growth Target
   if (agentSheet && agentSheet.getLastRow() > 1 && isDiscoveryLocalAgencyClient_(config.department)) {
     const agentData = agentSheet.getDataRange().getValues();
     for (let i = 1; i < agentData.length; i++) {
@@ -2792,7 +2920,11 @@ function updateCampaignDiscoveryCounts_(spreadsheet, campaignId) {
 
   for (let i = 0; i < campRows.length; i++) {
     if (String(campRows[i][idCol]).trim() === String(campaignId).trim()) {
-      if (updatedCol >= 0) campSheet.getRange(i + 2, updatedCol + 1).setValue(new Date().toLocaleString());
+      if (updatedCol >= 0) {
+        campSheet.getRange(i + 2, updatedCol + 1)
+          .setNumberFormat('yyyy-mm-dd hh:mm:ss')
+          .setValue(formatDiscoveryIsoTimestamp_(new Date(), spreadsheet));
+      }
       break;
     }
   }

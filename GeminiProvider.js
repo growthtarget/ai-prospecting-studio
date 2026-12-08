@@ -9,11 +9,60 @@
  * with real-time Google Search Grounding, Gemini 4 + Gemini 3 compatibility,
  * free-tier/unpaid fallback safety, cost-aware model cascading
  * (4-hydrogen / 3.8-flash -> 3.6-flash -> 3.5-flash-lite),
+ * bounded UrlFetchApp timeouts, explicit Execution Logs fallback attribution,
  * thinkingConfig management, resilient JSON parsing, fail-closed ownership
  * verification, strict Script Properties key resolution, per-call pre-flight
  * budget reservation (including grounding query buffer), and ApiTracker logging.
  * ============================================================================
  */
+
+const GEMINI_DEFAULT_TIMEOUT_SECONDS_ = 40;
+const GEMINI_GROUNDING_TIMEOUT_SECONDS_ = 45;
+const GEMINI_MAX_ELAPSED_MS_ = 220000; // Stop gracefully before Apps Script's 360s hard limit
+
+function resolveGeminiTimeoutSeconds_(options, enableGroundingTool, startTimeMs) {
+  const opts = options || {};
+  let baseSec = enableGroundingTool ? GEMINI_GROUNDING_TIMEOUT_SECONDS_ : GEMINI_DEFAULT_TIMEOUT_SECONDS_;
+  if (opts.timeoutSeconds !== undefined && isFinite(Number(opts.timeoutSeconds)) && Number(opts.timeoutSeconds) > 0) {
+    baseSec = Math.max(10, Math.min(90, Math.floor(Number(opts.timeoutSeconds))));
+  }
+
+  const hardDeadlineMs = (opts.deadlineMs && isFinite(Number(opts.deadlineMs)))
+    ? Math.min(Number(opts.deadlineMs), startTimeMs + GEMINI_MAX_ELAPSED_MS_)
+    : (startTimeMs + GEMINI_MAX_ELAPSED_MS_);
+
+  const remainingMs = hardDeadlineMs - Date.now();
+  if (remainingMs <= 8000) {
+    throw new Error(
+      'Gemini request skipped: remaining batch time budget (' +
+      Math.max(0, Math.ceil(remainingMs / 1000)) + 's) is too low.'
+    );
+  }
+  const remainingSec = Math.max(8, Math.floor(remainingMs / 1000) - 2);
+  return Math.max(8, Math.min(baseSec, remainingSec));
+}
+
+function logGeminiExecutionFallback_(ss, campaignId, clientName, primaryModel, finalModel, fallbackSteps, isFinalFailure) {
+  if (!fallbackSteps || !fallbackSteps.length) return;
+  try {
+    const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+    if (!spreadsheet) return;
+
+    const targetLabel = isFinalFailure
+      ? (primaryModel + ' (All Fallbacks Failed)')
+      : (primaryModel + ' -> ' + finalModel);
+    const statusLabel = isFinalFailure ? 'ERROR' : 'WARN';
+    const details = '[' + (clientName || 'Unresolved') + '] ' +
+      (isFinalFailure ? 'All Gemini models failed: ' : 'Model cascade succeeded on ' + finalModel + ' after: ') +
+      fallbackSteps.join(' | ');
+
+    if (typeof appendExecutionLogRow_ === 'function') {
+      appendExecutionLogRow_(spreadsheet, campaignId || 'CMP-DEFAULT', 'AI_MODEL_FALLBACK', targetLabel, statusLabel, details);
+    }
+  } catch (e) {
+    Logger.log('Gemini fallback Execution Logs notice: ' + e.message);
+  }
+}
 
 function callGemini_(options) {
   if (!options || !options.prompt) {
@@ -21,11 +70,10 @@ function callGemini_(options) {
   }
 
   const startTimeMs = Date.now();
-  const MAX_ELAPSED_MS = 220000; // Stop gracefully before Apps Script's 360s hard limit
 
   // 0A. Fail-Closed Campaign / Client Ownership Verification
   const verifiedClientName = (typeof resolveCampaignClientName_ === 'function')
-    ? resolveCampaignClientName_(options.campaignId || '', options.clientName || '', null, {
+    ? resolveCampaignClientName_(options.campaignId || '', options.clientName || '', options.spreadsheet || null, {
         throwOnUnresolved: true,
         throwOnMismatch: true
       })
@@ -38,7 +86,10 @@ function callGemini_(options) {
     );
   }
 
-  const scopedOptions = Object.assign({}, options, { clientName: verifiedClientName });
+  const scopedOptions = Object.assign({}, options, {
+    clientName: verifiedClientName,
+    _startTimeMs: startTimeMs
+  });
 
   // 0B. Fast Cap-Already-Reached Check (Scoped per Verified Client / Owner; per-request reserve is enforced inside executeGeminiFetch_)
   if (typeof checkApiBudgetGuardrails_ === 'function') {
@@ -76,11 +127,13 @@ function callGemini_(options) {
 
   let responseData = null;
   let lastError = null;
+  const fallbackSteps = [];
 
   for (let i = 0; i < candidateModels.length; i++) {
     const activeModel = candidateModels[i];
 
-    if (Date.now() - startTimeMs > MAX_ELAPSED_MS) {
+    if (Date.now() - startTimeMs > GEMINI_MAX_ELAPSED_MS_) {
+      logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
       throw new Error('Gemini request aborted safely before Apps Script timeout. Last error: ' + (lastError ? lastError.message : 'Timeout risk'));
     }
 
@@ -107,7 +160,8 @@ function callGemini_(options) {
           Logger.log('Gemini Search Grounding tier/quota unavailable (' + groundingErr.message + '). Skipping grounding for ' + skipSeconds + 's and retrying ungrounded...');
           setCacheFlag_(groundingSkipKey, skipSeconds);
 
-          if (Date.now() - startTimeMs > MAX_ELAPSED_MS) {
+          if (Date.now() - startTimeMs > GEMINI_MAX_ELAPSED_MS_) {
+            logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
             throw groundingErr;
           }
 
@@ -117,16 +171,21 @@ function callGemini_(options) {
           } catch (ungroundedErr) {
             lastError = ungroundedErr;
             if (ungroundedErr && ungroundedErr.isModelFallbackEligible && i < candidateModels.length - 1) {
+              const reasonSnippet = String(ungroundedErr.message || '').replace(/\s+/g, ' ').slice(0, 100);
+              fallbackSteps.push(activeModel + ' (' + reasonSnippet + ')');
               Logger.log('Model ' + activeModel + ' overloaded/unavailable (' + ungroundedErr.message + '). Falling back to next Gemini model...');
               Utilities.sleep(1000);
               continue;
             }
+            logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
             throw ungroundedErr;
           }
         }
 
         // Case B: Transient overload / RPM 429 / model unavailable -> keep grounding ON and try next model
         if (groundingErr && groundingErr.isModelFallbackEligible && i < candidateModels.length - 1) {
+          const reasonSnippet = String(groundingErr.message || '').replace(/\s+/g, ' ').slice(0, 100);
+          fallbackSteps.push(activeModel + ' (' + reasonSnippet + ')');
           Logger.log('Model ' + activeModel + ' transient error (' + groundingErr.message + '). Retrying next Gemini model WITH Search Grounding...');
           Utilities.sleep(1200);
           continue;
@@ -139,6 +198,7 @@ function callGemini_(options) {
           break;
         }
 
+        logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
         throw groundingErr;
       }
     } else {
@@ -151,17 +211,26 @@ function callGemini_(options) {
           throw err;
         }
         if (err && err.isModelFallbackEligible && i < candidateModels.length - 1) {
+          const reasonSnippet = String(err.message || '').replace(/\s+/g, ' ').slice(0, 100);
+          fallbackSteps.push(activeModel + ' (' + reasonSnippet + ')');
           Logger.log('Model ' + activeModel + ' unavailable (' + err.message + '). Falling back to next Gemini model...');
           Utilities.sleep(1000);
           continue;
         }
+        logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
         throw err;
       }
     }
   }
 
   if (!responseData || !responseData.body) {
+    logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
     throw lastError || new Error('Gemini returned no response.');
+  }
+
+  const finalModelUsed = responseData.model || primaryModel;
+  if (fallbackSteps.length > 0 && finalModelUsed !== primaryModel) {
+    logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, finalModelUsed, fallbackSteps, false);
   }
 
   const body = responseData.body;
@@ -172,7 +241,7 @@ function callGemini_(options) {
   }
 
   if (candidate.finishReason && candidate.finishReason !== 'STOP') {
-    Logger.log('Gemini finishReason on ' + (responseData.model || primaryModel) + ': ' + candidate.finishReason);
+    Logger.log('Gemini finishReason on ' + finalModelUsed + ': ' + candidate.finishReason);
   }
 
   // Filter out internal thinking parts (part.thought === true) so JSON extraction stays clean
@@ -214,6 +283,7 @@ function callGemini_(options) {
     json: parsedJson,
     citations: Array.from(new Set(citations)),
     usedSearchGrounding: Boolean(responseData.usedGrounding),
+    modelUsed: finalModelUsed,
     raw: body
   };
 }
@@ -320,8 +390,8 @@ function estimateGeminiRequestReserveUsd_(model, promptText, generationConfig, e
 }
 
 /**
- * Performs a single Gemini HTTP request with per-call atomic budget reservation
- * and logs tokens/thinking/grounding query fees/errors to ApiTracker.
+ * Performs a single Gemini HTTP request with bounded timeoutSeconds, per-call atomic
+ * budget reservation, and logs tokens/thinking/grounding query fees/errors to ApiTracker.
  */
 function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThinkingConfig) {
   let promptText = String(options.prompt || '');
@@ -333,6 +403,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
   }
 
   const generationConfig = buildGeminiGenerationConfig_(model, options, enableGroundingTool, allowThinkingConfig);
+  const timeoutSeconds = resolveGeminiTimeoutSeconds_(options, enableGroundingTool, options._startTimeMs || Date.now());
 
   const payload = {
     contents: [
@@ -371,6 +442,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
       method: 'post',
       contentType: 'application/json',
       payload: serializedPayload,
+      timeoutSeconds: timeoutSeconds,
       muteHttpExceptions: true
     });
     statusCode = response.getResponseCode();
@@ -386,14 +458,14 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         inputUnits: 0,
         outputUnits: 0,
         status: 'ERROR',
-        details: netErr.toString().slice(0, 600),
+        details: 'Model: ' + model + ' | Timeout/Network (' + timeoutSeconds + 's limit): ' + netErr.toString().slice(0, 500),
         modelName: model,
         reservationId: reservationId
       });
     } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
       releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
     }
-    const netError = new Error('Gemini Network Error (' + model + '): ' + netErr.toString());
+    const netError = new Error('Gemini Network/Timeout Error (' + model + '): ' + netErr.toString());
     netError.isModelFallbackEligible = true;
     throw netError;
   }
@@ -411,7 +483,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         inputUnits: 0,
         outputUnits: 0,
         status: 'ERROR',
-        details: (enableGroundingTool ? '[Grounded Attempt] ' : '[Standard JSON] ') + rawText.slice(0, 600),
+        details: (enableGroundingTool ? '[Grounded Attempt] ' : '[Standard JSON] ') + 'Model: ' + model + ' | ' + rawText.slice(0, 550),
         modelName: model,
         reservationId: reservationId
       });
@@ -492,7 +564,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         inputUnits: 0,
         outputUnits: 0,
         status: 'PARSE_ERROR',
-        details: 'Invalid JSON response from Gemini: ' + String(rawText || '').slice(0, 400),
+        details: 'Model: ' + model + ' | Invalid JSON response from Gemini: ' + String(rawText || '').slice(0, 380),
         modelName: model,
         reservationId: reservationId
       });
@@ -628,7 +700,8 @@ function resolveValidGeminiApiKey_(options) {
       },
       {
         serviceLabel: 'Gemini AI',
-        throwOnMissing: true
+        throwOnMissing: true,
+        spreadsheet: options && options.spreadsheet ? options.spreadsheet : undefined
       }
     );
     return resolved.key || '';
@@ -693,7 +766,7 @@ function isValidGeminiKeyValue_(val) {
  */
 function isGeminiSearchGroundingEnabled_(options) {
   try {
-    const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+    const ss = (options && options.spreadsheet) || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
     let clientName = '';
     let isLocal = false;
 

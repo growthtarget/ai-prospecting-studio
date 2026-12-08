@@ -6,7 +6,7 @@
  * File: EmailSender.gs / EmailSender.js
  *
  * CAPABILITIES:
- * 1. Multi-Provider Dispatch: Google Workspace (Local & Client Relay),
+ * 1. Multi-Provider Dispatch: Google Workspace (Local & Client Relay v2.4),
  *    Microsoft 365 / Exchange Online (Drafts Only & Direct Send via Graph API),
  *    Smartlead, Instantly, Custom Webhooks.
  * 2. Strict Client Isolation & Fail-Closed Ownership: External clients strictly
@@ -24,13 +24,20 @@
  *    blocks blind retries after ambiguous network/timeout errors, prevents post-send
  *    sheet errors from marking sent rows "Draft Failed", and keeps Daily Send
  *    Limits accurate.
- * 6. Runtime Suppression, Duplicate-Send & Daily Send-Limit Guardrails + Pacing.
- * 7. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
+ * 6. Verification Status & 90-Day TTL Gate: Blocks unverified/blank emails with
+ *    "Verification Required" and pauses emails whose verification date is older than
+ *    90 days (or missing) with "Verification expired (>90 days) — re-verify email first"
+ *    without permanently suppressing the row.
+ * 7. Client-Scoped Suppression & Duplicate Guards: Scans 6-column Lists & Settings
+ *    honoring Client Scope ('Global' vs. client-specific) and prevents duplicate
+ *    dispatches within the active campaign.
+ * 8. CASL / B2B Opt-Out Compliance Footer: Automatically appends client-scoped
  *    sender identification and an opt-out instruction when not already present.
- * 8. Deliverability & Execution Audit Capture: Captures Draft / Message IDs in
- *    Prospect Review Queue (AT:AV), records inline "Sent" events to EmailEvents,
- *    and logs batch summaries, daily-limit pauses & failures to "Execution Logs".
- * 9. Headless Safe: Gracefully executes in both UI dialog and silent background/sidebar modes.
+ * 9. Standardized ISO Timestamps & Deliverability Audit: Formats Sent At, Draft
+ *    Created At, and Execution Logs timestamps to standard ISO (yyyy-MM-dd HH:mm:ss),
+ *    captures IDs in Prospect Review Queue (AT:AV), and records inline "Sent" events
+ *    outside ScriptLock to Tab 2 (EmailEvents).
+ * 10. Headless Safe: Gracefully executes in both UI dialog and silent background/sidebar modes.
  * ============================================================================
  */
 
@@ -43,6 +50,7 @@ const OUTREACH_HTTP_TIMEOUT_SECONDS_ = 45; // Single external dispatch call cap 
 const OUTREACH_MS_OAUTH_TIMEOUT_SECONDS_ = 25; // Entra ID OAuth2 token fetch cap
 const OUTREACH_MS_GRAPH_TIMEOUT_SECONDS_ = 35; // Single Microsoft Graph draft/send call cap
 const OUTREACH_ROW_DISPATCH_BUDGET_MS_ = 75000; // Strictly < 90s OUTREACH_BATCH_LEASE_TTL_MS_
+const EMAIL_VERIFICATION_TTL_DAYS_DEFAULT_ = 90; // Verification validity window (90 days)
 
 /**
  * Universal sender: Dispatches outreach for the Active Campaign based on its configured provider.
@@ -82,6 +90,32 @@ function createOutreachDispatchError_(message, isAmbiguous) {
   const err = new Error(String(message || 'Outreach dispatch failed.'));
   err.isAmbiguousDispatch = Boolean(isAmbiguous);
   return err;
+}
+
+/**
+ * Standardizes a Date instance or date string to ISO format: yyyy-MM-dd HH:mm:ss.
+ */
+function getStudioIsoTimestamp_(d, ss) {
+  const dateObj = (d instanceof Date) ? d : (d ? new Date(d) : new Date());
+  if (isNaN(dateObj.getTime())) {
+    return Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+  }
+  const tz = (ss && typeof ss.getSpreadsheetTimeZone === 'function')
+    ? ss.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+  return Utilities.formatDate(dateObj, tz, 'yyyy-MM-dd HH:mm:ss');
+}
+
+/**
+ * Evaluates whether an email verification date is expired beyond maxDays (or missing/invalid).
+ */
+function isEmailVerificationExpired_(verifDateRaw, maxDays) {
+  if (!verifDateRaw) return true;
+  const d = (verifDateRaw instanceof Date) ? verifDateRaw : new Date(verifDateRaw);
+  if (isNaN(d.getTime())) return true;
+  const days = Number(maxDays) || EMAIL_VERIFICATION_TTL_DAYS_DEFAULT_;
+  const ttlMs = days * 24 * 60 * 60 * 1000;
+  return (Date.now() - d.getTime()) > ttlMs;
 }
 
 /**
@@ -212,11 +246,12 @@ function executeOutreachHttpPost_(url, fetchOptions, providerLabel, rowDeadlineM
 }
 
 /**
- * Safely writes an audit row to "Execution Logs" (delegating to appendExecutionLogRow_ when loaded,
- * with a standalone filter-safe fallback).
+ * Safely writes an audit row to "Execution Logs" with standardized ISO timestamp.
  */
 function logSenderExecutionEvent_(ss, campaignId, action, target, status, details) {
   if (!ss) return;
+  const isoTimestamp = getStudioIsoTimestamp_(new Date(), ss);
+
   if (typeof appendExecutionLogRow_ === 'function') {
     appendExecutionLogRow_(ss, campaignId, action, target, status, details);
     return;
@@ -239,7 +274,7 @@ function logSenderExecutionEvent_(ss, campaignId, action, target, status, detail
 
     const activeCamp = String(campaignId || 'CMP-DEFAULT').trim();
     logSheet.appendRow([
-      new Date(),
+      isoTimestamp,
       activeCamp,
       String(action || 'OUTREACH_DISPATCH'),
       String(target || ''),
@@ -646,20 +681,34 @@ function recoverStaleOutreachInflightReservation_(ss, sheet, cols) {
 }
 
 /**
- * Loads active suppression rules from "Lists & Settings" for runtime safety checks.
+ * Loads active suppression rules from 6-column "Lists & Settings", strictly
+ * honoring Client Scope ('Global' vs. clientName).
  */
-function loadSenderSuppressionRules_(ss) {
+function loadSenderSuppressionRules_(ss, clientName) {
   const rules = { domains: {}, emails: {} };
   if (!ss) return rules;
   const sheet = ss.getSheetByName('Lists & Settings');
   if (!sheet || sheet.getLastRow() <= 1) return rules;
 
   const data = sheet.getDataRange().getValues();
+  const targetClientLow = String(clientName || '').trim().toLowerCase();
+
   for (let i = 1; i < data.length; i++) {
     const listName = String(data[i][0] || '').trim().toLowerCase();
     const val = String(data[i][1] || '').trim().toLowerCase();
     const status = String(data[i][2] || '').trim().toLowerCase();
+    const rawScope = data[i].length > 3 ? String(data[i][3] || '').trim().toLowerCase() : '';
     const isActive = (status === 'active' || status === 'true' || status === '');
+
+    // Scope check: applies if scope is blank, 'global', 'all', 'agency-wide', or matches clientName
+    const isScopeMatch = (
+      !rawScope ||
+      rawScope === 'global' ||
+      rawScope === 'all' ||
+      rawScope === 'agency-wide' ||
+      (targetClientLow && rawScope === targetClientLow)
+    );
+
     const isSuppression = (
       listName.indexOf('suppression') >= 0 ||
       listName.indexOf('blacklist') >= 0 ||
@@ -668,7 +717,8 @@ function loadSenderSuppressionRules_(ss) {
       listName.indexOf('unsubscribe') >= 0 ||
       listName.indexOf('competitor') >= 0
     );
-    if (isActive && isSuppression && val) {
+
+    if (isActive && isSuppression && isScopeMatch && val) {
       if (val.indexOf('@') >= 0) {
         rules.emails[val] = true;
       } else {
@@ -802,9 +852,20 @@ function countClientSendsToday_(ss, clientName, queueData, campIdCol, emailCol, 
       if (st !== 'sent' && st !== 'pushed to sequencer') continue;
       const rawSentAt = row[sentAtCol];
       if (!rawSentAt) continue;
-      const d = (rawSentAt instanceof Date) ? rawSentAt : new Date(rawSentAt);
-      if (isNaN(d.getTime())) continue;
-      if (Utilities.formatDate(d, tz, 'yyyy-MM-dd') !== todayIso) continue;
+
+      let rowDateIso = '';
+      if (rawSentAt instanceof Date) {
+        rowDateIso = Utilities.formatDate(rawSentAt, tz, 'yyyy-MM-dd');
+      } else if (typeof rawSentAt === 'string') {
+        rowDateIso = rawSentAt.trim().slice(0, 10);
+      } else {
+        const d = new Date(rawSentAt);
+        if (!isNaN(d.getTime())) {
+          rowDateIso = Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+        }
+      }
+      if (rowDateIso !== todayIso) continue;
+
       const cid = campIdCol >= 0 ? String(row[campIdCol] || '').trim() : '';
       const rowClient = (typeof resolveCampaignClientName_ === 'function')
         ? String(resolveCampaignClientName_(cid, '', ss, { throwOnMismatch: false }) || '').trim().toLowerCase()
@@ -964,11 +1025,11 @@ function appendCaslOptOutFooter_(bodyText, config, spreadsheet) {
 function mapSenderQueueColumns_(headers) {
   return {
     campIdCol: findSenderHeaderCol_(headers, ['Campaign ID']),
-    emailCol: findSenderHeaderCol_(headers, ['Business Email']),
+    emailCol: findSenderHeaderCol_(headers, ['Business Email', 'Email Address', 'Email']),
     approvedSubjectCol: findSenderHeaderCol_(headers, ['Approved Email Subject']),
-    subjectCol: findSenderHeaderCol_(headers, ['Draft Subject', 'Email Subject']),
+    subjectCol: findSenderHeaderCol_(headers, ['Draft Subject', 'Email Subject', 'Subject']),
     approvedBodyCol: findSenderHeaderCol_(headers, ['Approved Email Body']),
-    bodyCol: findSenderHeaderCol_(headers, ['Draft Email', 'Email Body']),
+    bodyCol: findSenderHeaderCol_(headers, ['Draft Email', 'Email Body', 'Body']),
     humanApprCol: findSenderHeaderCol_(headers, ['Human Approval Status']),
     reviewStatusCol: findSenderHeaderCol_(headers, ['Review Status']),
     sendStatusCol: findSenderHeaderCol_(headers, ['Send Status']),
@@ -981,7 +1042,9 @@ function mapSenderQueueColumns_(headers) {
     companyCol: findSenderHeaderCol_(headers, ['Company Name']),
     complianceCol: findSenderHeaderCol_(headers, ['Compliance Status']),
     suppressionCol: findSenderHeaderCol_(headers, ['Suppression Check']),
-    verifStatusCol: findSenderHeaderCol_(headers, ['Email Verification Status'])
+    verifStatusCol: findSenderHeaderCol_(headers, ['Email Verification Status', 'Verification Status']),
+    verifDateCol: findSenderHeaderCol_(headers, ['Email Verification Date', 'Verification Date', 'Verified Date', 'Verified At']),
+    reviewedAtCol: findSenderHeaderCol_(headers, ['Reviewed At', 'Approved At', 'Review Date'])
   };
 }
 
@@ -1022,9 +1085,9 @@ function locateQueueRowIndex_(sheet, cols, item) {
 
 /**
  * Re-validates live row eligibility inside Step B's short ScriptLock right before reserving and sending,
- * catching concurrent status edits or hard-bounce/opt-out suppressions written by Deliverability Sync.
+ * catching concurrent status edits, verification expirations, or hard-bounce/opt-out suppressions.
  */
-function checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, rowIndex, item) {
+function checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, rowIndex, item, clientName) {
   if (!sheet || rowIndex < 2 || rowIndex > sheet.getLastRow()) {
     return { eligible: false, reason: 'missing_row' };
   }
@@ -1037,7 +1100,7 @@ function checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, rowIndex, item)
   const sendError = cols.sendErrorCol >= 0 ? String(row[cols.sendErrorCol] || '').trim() : '';
   const compStatus = cols.complianceCol >= 0 ? String(row[cols.complianceCol] || '').trim().toLowerCase() : '';
   const suppCheck = cols.suppressionCol >= 0 ? String(row[cols.suppressionCol] || '').trim().toLowerCase() : '';
-  const verifStatus = cols.verifStatusCol >= 0 ? String(row[cols.verifStatusCol] || '').trim().toLowerCase() : '';
+  const verifStatusClean = cols.verifStatusCol >= 0 ? String(row[cols.verifStatusCol] || '').trim().toLowerCase() : '';
 
   const isRejected = (humanAppr.startsWith('rejected') || reviewStatus === 'rejected');
   const isApproved = !isRejected && (
@@ -1057,12 +1120,13 @@ function checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, rowIndex, item)
     return { eligible: false, reason: 'status_changed' };
   }
 
-  const suppressionRules = loadSenderSuppressionRules_(spreadsheet);
+  // 1. Suppression checks (client-scoped)
+  const suppressionRules = loadSenderSuppressionRules_(spreadsheet, clientName);
   const emailDomain = emailLow.indexOf('@') >= 0 ? emailLow.split('@')[1] : '';
   let blockReason = '';
   if (compStatus.indexOf('failed') >= 0 || suppCheck.indexOf('blocked') >= 0) {
     blockReason = 'Blocked: Compliance/Suppression status failed';
-  } else if (verifStatus === 'invalid') {
+  } else if (verifStatusClean === 'invalid') {
     blockReason = 'Blocked: Email verification status is invalid';
   } else if (suppressionRules.emails[emailLow]) {
     blockReason = 'Blocked: Email is on active suppression list in Lists & Settings';
@@ -1074,15 +1138,29 @@ function checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, rowIndex, item)
     return { eligible: false, reason: 'suppressed', blockReason: blockReason };
   }
 
+  // 2. Unverified Email & 90-Day TTL Gate
+  if (!verifStatusClean || verifStatusClean === 'unverified') {
+    return { eligible: false, reason: 'verification_required', blockReason: 'Verification Required' };
+  }
+
+  const verifDateRaw = cols.verifDateCol >= 0 ? row[cols.verifDateCol] : null;
+  if (isEmailVerificationExpired_(verifDateRaw, EMAIL_VERIFICATION_TTL_DAYS_DEFAULT_)) {
+    return {
+      eligible: false,
+      reason: 'verification_expired',
+      blockReason: 'Verification expired (>90 days) — re-verify email first'
+    };
+  }
+
   return { eligible: true, sendError: sendError };
 }
 
 /**
  * Scans Prospect Review Queue into an eligible dispatch batch.
- * When mutateBlockedRows === true (strictly inside ScriptLock), updates newly caught
- * suppressed/duplicate rows and self-heals rows whose post-send sheet write previously failed.
+ * Blocks unverified emails ('Verification Required') and expired verifications (>90d),
+ * while mutating blocked suppression/duplicate rows inside short ScriptLock.
  */
-function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mutateBlockedRows) {
+function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mutateBlockedRows, clientName) {
   const lastRow = sheet.getLastRow();
   const lastCol = sheet.getLastColumn();
   if (lastRow < 2) {
@@ -1093,12 +1171,13 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
       blockedSuppressedCount: 0,
       duplicateBlockedCount: 0,
       blockedUncertainCount: 0,
+      pausedVerificationCount: 0,
       persistedGuards: {}
     };
   }
 
   const data = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
-  const suppressionRules = loadSenderSuppressionRules_(spreadsheet);
+  const suppressionRules = loadSenderSuppressionRules_(spreadsheet, clientName);
   const persistedGuards = loadOutreachPersistedGuards_();
   const dispatchedLookup = loadAlreadyDispatchedLookup_(
     spreadsheet,
@@ -1118,6 +1197,7 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
   let blockedSuppressedCount = 0;
   let duplicateBlockedCount = 0;
   let blockedUncertainCount = 0;
+  let pausedVerificationCount = 0;
 
   for (let i = 0; i < data.length; i++) {
     const row = data[i];
@@ -1206,7 +1286,7 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
     // 4. Runtime Suppression & Invalid-Email Guard
     const compStatus = cols.complianceCol >= 0 ? String(row[cols.complianceCol] || '').trim().toLowerCase() : '';
     const suppCheck = cols.suppressionCol >= 0 ? String(row[cols.suppressionCol] || '').trim().toLowerCase() : '';
-    const verifStatus = cols.verifStatusCol >= 0 ? String(row[cols.verifStatusCol] || '').trim().toLowerCase() : '';
+    const verifStatusClean = cols.verifStatusCol >= 0 ? String(row[cols.verifStatusCol] || '').trim().toLowerCase() : '';
     const emailDomain = emailLow.indexOf('@') >= 0 ? emailLow.split('@')[1] : '';
 
     let blockReason = '';
@@ -1214,7 +1294,7 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
       blockReason = 'Blocked: Invalid email syntax';
     } else if (compStatus.indexOf('failed') >= 0 || suppCheck.indexOf('blocked') >= 0) {
       blockReason = 'Blocked: Compliance/Suppression status failed';
-    } else if (verifStatus === 'invalid') {
+    } else if (verifStatusClean === 'invalid') {
       blockReason = 'Blocked: Email verification status is invalid';
     } else if (rolePrefixes.some(function(pre) { return emailLow.indexOf(pre) === 0; })) {
       blockReason = 'Blocked: Role-based email prefix';
@@ -1233,7 +1313,28 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
       continue;
     }
 
-    // 5. Duplicate-Send Protection (per Campaign + Recipient)
+    // 5. Unverified Email & 90-Day Verification TTL Gate
+    let verifNote = '';
+    if (!verifStatusClean || verifStatusClean === 'unverified') {
+      verifNote = 'Verification Required';
+    } else {
+      const verifDateRaw = cols.verifDateCol >= 0 ? row[cols.verifDateCol] : null;
+      if (isEmailVerificationExpired_(verifDateRaw, EMAIL_VERIFICATION_TTL_DAYS_DEFAULT_)) {
+        verifNote = 'Verification expired (>90 days) — re-verify email first';
+      }
+    }
+
+    if (verifNote) {
+      pausedVerificationCount++;
+      if (mutateBlockedRows && cols.sendErrorCol >= 0) {
+        if (sendError !== verifNote) {
+          try { writeSenderCellWithRetry_(sheet, rowIndex, cols.sendErrorCol, verifNote); } catch (eVerifNote) {}
+        }
+      }
+      continue;
+    }
+
+    // 6. Duplicate-Send Protection (per Campaign + Recipient)
     if (dispatchedLookup[dedupKey] || batchSeenKeys[dedupKey]) {
       duplicateBlockedCount++;
       if (mutateBlockedRows) {
@@ -1264,6 +1365,7 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
     blockedSuppressedCount: blockedSuppressedCount,
     duplicateBlockedCount: duplicateBlockedCount,
     blockedUncertainCount: blockedUncertainCount,
+    pausedVerificationCount: pausedVerificationCount,
     persistedGuards: persistedGuards
   };
 }
@@ -1355,11 +1457,14 @@ function processOutreachQueue_(forceDrafts) {
   // Interactive UI confirmation happens BEFORE acquiring any lock or lease so human response
   // delay never blocks other operations. Read-only preview only; authoritative re-scan happens in Step A.
   if (ui) {
-    const preview = buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, false);
+    const preview = buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, false, verifiedActiveClient);
     if (preview.queueToProcess.length === 0) {
       let noReadyMsg = 'No approved prospects are pending outreach for active campaign "' + activeCampaignId + '".\n\n';
       if (preview.otherCampaignReadyCount > 0) {
         noReadyMsg += '• Note: ' + preview.otherCampaignReadyCount + ' approved prospect(s) exist in other campaigns and were safely excluded. Switch campaigns in the Control Panel to process them.\n';
+      }
+      if (preview.pausedVerificationCount > 0) {
+        noReadyMsg += '• Paused by Verification Guard (Unverified or Expired >90d): ' + preview.pausedVerificationCount + ' (Verify email via top menu or sidebar before sending)\n';
       }
       if (preview.blockedSuppressedCount > 0) {
         noReadyMsg += '• Blocked by Suppression/Invalid guard: ' + preview.blockedSuppressedCount + '\n';
@@ -1373,7 +1478,7 @@ function processOutreachQueue_(forceDrafts) {
       noReadyMsg += '\nTo approve a prospect:\n' +
         '1. Set Human Approval Status or Review Status to "Approved"\n' +
         '2. Ensure Send Status is "Queued" or "Draft Failed"\n' +
-        '3. Ensure Business Email and Email Subject/Body are filled.';
+        '3. Ensure Business Email is verified within 90 days and Subject/Body are filled.';
       ui.alert('No Prospects Ready', noReadyMsg, ui.ButtonSet.OK);
       return;
     }
@@ -1419,6 +1524,9 @@ function processOutreachQueue_(forceDrafts) {
     if (preview.otherCampaignReadyCount > 0) {
       confirmMsg += '• Excluded from other campaigns: ' + preview.otherCampaignReadyCount + '\n';
     }
+    if (preview.pausedVerificationCount > 0) {
+      confirmMsg += '• Paused (Verification Required or Expired >90d): ' + preview.pausedVerificationCount + '\n';
+    }
     if (preview.blockedSuppressedCount > 0) {
       confirmMsg += '• Blocked (Suppressed/Invalid): ' + preview.blockedSuppressedCount + '\n';
     }
@@ -1449,6 +1557,7 @@ function processOutreachQueue_(forceDrafts) {
   let failCount = 0;
   let ambiguousFailCount = 0;
   let pausedByLimitCount = 0;
+  let pausedVerificationCount = 0;
   let stoppedByTimeBudgetCount = 0;
   let stoppedByLeaseOrLockCount = 0;
   let pausedAfterReserveFailCount = 0;
@@ -1504,16 +1613,17 @@ function processOutreachQueue_(forceDrafts) {
       SpreadsheetApp.flush();
       recoverStaleOutreachInflightReservation_(spreadsheet, sheet, cols);
 
-      snapshot = buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, true);
+      snapshot = buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, true, verifiedActiveClient);
       const data = snapshot.data;
       queueToProcess = snapshot.queueToProcess;
       otherCampaignReadyCount = snapshot.otherCampaignReadyCount;
       blockedSuppressedCount = snapshot.blockedSuppressedCount;
       duplicateBlockedCount = snapshot.duplicateBlockedCount;
       blockedUncertainCount = snapshot.blockedUncertainCount;
+      pausedVerificationCount = snapshot.pausedVerificationCount;
 
       if (queueToProcess.length === 0) {
-        if (blockedSuppressedCount > 0 || duplicateBlockedCount > 0 || blockedUncertainCount > 0) {
+        if (blockedSuppressedCount > 0 || duplicateBlockedCount > 0 || blockedUncertainCount > 0 || pausedVerificationCount > 0) {
           logSenderExecutionEvent_(
             spreadsheet,
             activeCampaignId,
@@ -1521,6 +1631,7 @@ function processOutreachQueue_(forceDrafts) {
             forceDrafts ? 'Drafts Only' : 'Outreach Dispatch',
             'WARN',
             '[' + verifiedActiveClient + '] 0 dispatched — Blocked by Suppression/Invalid: ' + blockedSuppressedCount +
+              ', Paused (Verification Required/Expired): ' + pausedVerificationCount +
               ', Blocked Duplicates: ' + duplicateBlockedCount +
               ', Interrupted/Ambiguous Guard: ' + blockedUncertainCount
           );
@@ -1529,6 +1640,9 @@ function processOutreachQueue_(forceDrafts) {
         let msg = 'No approved prospects are pending outreach for active campaign "' + activeCampaignId + '".\n\n';
         if (otherCampaignReadyCount > 0) {
           msg += '• Note: ' + otherCampaignReadyCount + ' approved prospect(s) exist in other campaigns and were safely excluded.\n';
+        }
+        if (pausedVerificationCount > 0) {
+          msg += '• Paused by Verification Guard (Unverified or Expired >90d): ' + pausedVerificationCount + ' (Verify email via top menu or sidebar before sending)\n';
         }
         if (blockedSuppressedCount > 0) {
           msg += '• Blocked by Suppression/Invalid guard: ' + blockedSuppressedCount + '\n';
@@ -1542,7 +1656,7 @@ function processOutreachQueue_(forceDrafts) {
         msg += '\nTo approve a prospect:\n' +
           '1. Set Human Approval Status or Review Status to "Approved"\n' +
           '2. Ensure Send Status is "Queued" or "Draft Failed"\n' +
-          '3. Ensure Business Email and Email Subject/Body are filled.';
+          '3. Ensure Business Email is verified within 90 days and Subject/Body are filled.';
 
         completionAlertTitle = 'No Prospects Ready';
         completionAlertBody = msg;
@@ -1765,7 +1879,7 @@ function processOutreachQueue_(forceDrafts) {
                 item.rowIndex = liveRowIdx;
                 dispatchItem.rowIndex = liveRowIdx;
 
-                const liveElig = checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, liveRowIdx, item);
+                const liveElig = checkLiveQueueRowEligibility_(spreadsheet, sheet, cols, liveRowIdx, item, clientName);
                 if (!liveElig.eligible) {
                   preSkipItem = true;
                   if (liveElig.reason === 'suppressed') {
@@ -1775,6 +1889,12 @@ function processOutreachQueue_(forceDrafts) {
                     }
                     if (cols.sendErrorCol >= 0) {
                       try { writeSenderCellWithRetry_(sheet, liveRowIdx, cols.sendErrorCol, liveElig.blockReason); } catch (eS2) {}
+                    }
+                    SpreadsheetApp.flush();
+                  } else if (liveElig.reason === 'verification_required' || liveElig.reason === 'verification_expired') {
+                    pausedVerificationCount++;
+                    if (cols.sendErrorCol >= 0) {
+                      try { writeSenderCellWithRetry_(sheet, liveRowIdx, cols.sendErrorCol, liveElig.blockReason); } catch (eV1) {}
                     }
                     SpreadsheetApp.flush();
                   }
@@ -2059,6 +2179,7 @@ function processOutreachQueue_(forceDrafts) {
 
         const trackedId = String(dispatchResult.queueTrackId || dispatchResult.providerMessageId || dispatchResult.draftId || '').trim();
         const nowDate = new Date();
+        const nowIso = getStudioIsoTimestamp_(nowDate, spreadsheet);
 
         let postSuccessLeaseLost = false;
         let shouldRecordInlineSentEvent = false;
@@ -2148,17 +2269,27 @@ function processOutreachQueue_(forceDrafts) {
               }
               if (cols.draftCreatedAtCol >= 0 && (finalStatus === 'Draft Created' || finalStatus === 'Draft Created in Gmail')) {
                 try {
-                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.draftCreatedAtCol, nowDate);
+                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.draftCreatedAtCol, nowIso);
                 } catch (dErr) {
                   metaErrors.push('Draft Created At: ' + (dErr && dErr.message ? dErr.message : dErr));
                 }
               }
               if (cols.sentAtCol >= 0 && (finalStatus === 'Sent' || finalStatus === 'Pushed to Sequencer')) {
                 try {
-                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.sentAtCol, nowDate);
+                  writeSenderCellWithRetry_(sheet, postRowIdx, cols.sentAtCol, nowIso);
                 } catch (sErr) {
                   metaErrors.push('Sent At: ' + (sErr && sErr.message ? sErr.message : sErr));
                 }
+              }
+
+              // Record ISO Reviewed At timestamp if present and not already stamped
+              if (cols.reviewedAtCol >= 0) {
+                try {
+                  const currRevAt = sheet.getRange(postRowIdx, cols.reviewedAtCol + 1).getValue();
+                  if (!currRevAt) {
+                    writeSenderCellWithRetry_(sheet, postRowIdx, cols.reviewedAtCol, nowIso);
+                  }
+                } catch (rErr) {}
               }
 
               if (metaErrors.length > 0) {
@@ -2225,7 +2356,7 @@ function processOutreachQueue_(forceDrafts) {
               provider: dispatchResult.provider,
               provider_message_id: dispatchResult.providerMessageId || trackedId,
               event_type: 'Sent',
-              event_date: nowDate,
+              event_date: nowIso,
               recipient: item.email,
               smtp_code: '250 2.0.0',
               reason: 'Dispatched via ' + rawProvider
@@ -2267,6 +2398,10 @@ function processOutreachQueue_(forceDrafts) {
       if (pausedByLimitCount > 0) {
         completionMsg += '• Paused by Daily Send Limit: ' + pausedByLimitCount + ' (Remaining rows stay Queued for tomorrow)\n';
       }
+      if (pausedVerificationCount > 0) {
+        completionMsg += '• Paused by Verification Guard (Unverified or Expired >90d): ' + pausedVerificationCount +
+          ' (Re-verify email via top menu or sidebar before sending)\n';
+      }
       if (stoppedByTimeBudgetCount > 0) {
         completionMsg += '• Paused safely near Apps Script runtime limit: ' + stoppedByTimeBudgetCount + ' (Run again to continue remaining Queued rows)\n';
       }
@@ -2286,8 +2421,8 @@ function processOutreachQueue_(forceDrafts) {
         completionMsg += '• Excluded from other campaigns: ' + otherCampaignReadyCount + '\n';
       }
       if (failCount === 0 && ambiguousFailCount === 0 && pausedByLimitCount === 0 &&
-          stoppedByTimeBudgetCount === 0 && stoppedByLeaseOrLockCount === 0 &&
-          pausedAfterReserveFailCount === 0 && postWriteWarnCount === 0) {
+          pausedVerificationCount === 0 && stoppedByTimeBudgetCount === 0 &&
+          stoppedByLeaseOrLockCount === 0 && pausedAfterReserveFailCount === 0 && postWriteWarnCount === 0) {
         completionMsg += '• All eligible active-campaign records processed cleanly.';
       }
 
@@ -2308,14 +2443,16 @@ function processOutreachQueue_(forceDrafts) {
             : (isLiveSendRun ? 'OUTREACH_EMAILS_SENT' : 'OUTREACH_DRAFTS_CREATED');
           const summaryStatus = ((failCount > 0 || ambiguousFailCount > 0) && successCount === 0)
             ? 'ERROR'
-            : ((failCount > 0 || ambiguousFailCount > 0 || pausedByLimitCount > 0 || blockedSuppressedCount > 0 ||
-                duplicateBlockedCount > 0 || blockedUncertainCount > 0 || stoppedByTimeBudgetCount > 0 ||
-                stoppedByLeaseOrLockCount > 0 || pausedAfterReserveFailCount > 0 || postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
+            : ((failCount > 0 || ambiguousFailCount > 0 || pausedByLimitCount > 0 || pausedVerificationCount > 0 ||
+                blockedSuppressedCount > 0 || duplicateBlockedCount > 0 || blockedUncertainCount > 0 ||
+                stoppedByTimeBudgetCount > 0 || stoppedByLeaseOrLockCount > 0 || pausedAfterReserveFailCount > 0 ||
+                postWriteWarnCount > 0) ? 'WARN' : 'SUCCESS');
           const summaryDetails = '[' + primaryClient + '] Processed: ' + successCount +
             ', Failed(PreSend): ' + failCount +
             (pausedAfterReserveFailCount > 0 ? (', Paused(PreReserveFail): ' + pausedAfterReserveFailCount) : '') +
             (ambiguousFailCount > 0 ? (', Paused(AmbiguousError): ' + ambiguousFailCount) : '') +
             (pausedByLimitCount > 0 ? (', Paused(Limit): ' + pausedByLimitCount) : '') +
+            (pausedVerificationCount > 0 ? (', Paused(Verification): ' + pausedVerificationCount) : '') +
             (stoppedByTimeBudgetCount > 0 ? (', Paused(TimeBudget): ' + stoppedByTimeBudgetCount) : '') +
             (stoppedByLeaseOrLockCount > 0 ? (', Paused(LockContention): ' + stoppedByLeaseOrLockCount) : '') +
             (postWriteWarnCount > 0 ? (', PostWriteWarnings: ' + postWriteWarnCount) : '') +

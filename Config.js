@@ -59,6 +59,9 @@ const APP_CONFIG = Object.freeze({
   defaultSearchProvider: 'None (AI Grounding Only)',
   defaultB2bDbProvider: 'None',
   defaultSenderMode: 'Workspace Gmail (Drafts Only)',
+  defaultPersonasPerCompany: 2,
+  zeroPersonaCooldownDays: 30,
+  emailVerificationTtlDays: 90,
   emailEventsSheetName: 'EmailEvents',
   deliverabilityDashboardSheetName: 'Email Deliverability',
   deliverabilityLookbackDays: 7,
@@ -162,7 +165,7 @@ const APP_CONFIG = Object.freeze({
   sheetDefinitions: [
     {
       name: 'Dashboard',
-      headers: ['Campaign ID', 'Campaign Name', 'Department', 'Status', 'Companies Found', 'Gmail Drafts', 'Last Run']
+      headers: ['Campaign ID', 'Campaign Name', 'Department', 'Status', 'Companies Found', 'Outreach Drafts Created', 'Last Run']
     },
     {
       name: 'API_Usage_Log',
@@ -224,7 +227,8 @@ const APP_CONFIG = Object.freeze({
         'Human Approval Required', 'Auto Send Enabled', 'Email Priority Weight Company Score',
         'Email Priority Weight Persona Fit', 'Email Priority Weight Buying Signal',
         'Notes', 'Max Companies Per Run', 'Email Verification Provider',
-        'Email Verification Endpoint', 'Email Sender Provider', 'Email Sender Endpoint'
+        'Email Verification Endpoint', 'Email Sender Provider', 'Email Sender Endpoint',
+        'Search Provider', 'B2B DB Provider', 'Sender Email', 'Personas Per Company'
       ]
     },
     {
@@ -240,7 +244,8 @@ const APP_CONFIG = Object.freeze({
         'Email Source URL', 'Email Discovery Method', 'Email Verification Status',
         'Email Verification Date', 'Email Verification Provider', 'Email Identity Confidence',
         'Email Verification Notes', 'Queue Status', 'Compliance Status', 'Suppression Check',
-        'Date Added', 'Personalized Hook'
+        'Date Added', 'Personalized Hook', 'Dispatch Mode', 'Thread / Message ID', 'Draft Created At',
+        'Jurisdiction', 'Lawful Basis / Provenance'
       ]
     },
     {
@@ -251,7 +256,8 @@ const APP_CONFIG = Object.freeze({
       name: 'Company Database',
       headers: [
         'Company ID', 'Company Name', 'Domain', 'Country', 'Industry',
-        'Employee Size', 'Discovery Method', 'Discovery Date', 'Status', 'Campaign ID'
+        'Employee Size', 'Discovery Method', 'Discovery Date', 'Status', 'Campaign ID',
+        'Persona Mapping Status'
       ]
     },
     {
@@ -272,7 +278,7 @@ const APP_CONFIG = Object.freeze({
     },
     {
       name: 'Lists & Settings',
-      headers: ['List name', 'Value', 'Active status']
+      headers: ['List name', 'Value', 'Active status', 'Client Scope', 'Reason / Source', 'Date Added']
     },
     {
       name: 'EmailEvents',
