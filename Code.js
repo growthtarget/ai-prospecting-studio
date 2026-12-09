@@ -1128,9 +1128,8 @@ function onEdit(e) {
         const editedHeader = normalizeStudioKey(sheet.getRange(1, col).getDisplayValue());
         const isDbStatusEdit = (sheetName === 'Company Database' && (editedHeader === 'STATUS' || editedHeader === 'QUALIFICATIONRESULT'));
         const isIntelHumanEdit = (sheetName === 'Company Intelligence' && editedHeader === 'HUMANREVIEWSTATUS');
-        const isIntelVerifEdit = (sheetName === 'Company Intelligence' && editedHeader === 'VERIFICATIONSTATUS');
 
-        if (isDbStatusEdit || isIntelHumanEdit || isIntelVerifEdit) {
+        if (isDbStatusEdit || isIntelHumanEdit) {
           const mappedState = mapCompanyReviewState_(val);
           if (mappedState) {
             const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) {
@@ -1150,24 +1149,13 @@ function onEdit(e) {
             const companyId = getCompCell(['COMPANYID']);
             const companyName = getCompCell(['COMPANYNAME']);
 
-            if (isIntelHumanEdit) {
-              const verifIdx = headers.indexOf('VERIFICATIONSTATUS');
-              if (verifIdx >= 0) {
-                const targetVerif = resolveCompanyCellAllowedValue_(sheet, row, verifIdx + 1, mappedState.verifCandidates);
-                if (String(rowVals[verifIdx] || '').trim() !== targetVerif) {
-                  sheet.getRange(row, verifIdx + 1).setValue(targetVerif);
-                }
-              }
-            }
-
             if (ss && (companyId || companyName)) {
               syncCompanyStatusAcrossTabs_(ss, sheetName, [{
                 campaignId: campaignId,
                 companyId: companyId,
                 companyName: companyName,
                 dbStatus: mappedState.dbStatus,
-                verifCandidates: mappedState.verifCandidates,
-                humanStatus: isIntelVerifEdit ? '' : mappedState.humanStatus
+                humanStatus: mappedState.humanStatus
               }]);
             }
           }
@@ -3090,8 +3078,9 @@ function resolveCompanyCellAllowedValue_(sheet, rowNum, colNum, preferredCandida
 }
 
 /**
- * Maps any company review status input into canonical values across
- * Company Database ("Status") and Company Intelligence ("Verification Status" / "Human Review Status").
+ * Maps company review / operator triage statuses across
+ * Company Database ("Status") and Company Intelligence ("Human Review Status"),
+ * keeping Verification Status (evidence grounding) completely separate.
  */
 function mapCompanyReviewState_(rawStatus) {
   const s = String(rawStatus || '').trim().toLowerCase();
@@ -3099,21 +3088,18 @@ function mapCompanyReviewState_(rawStatus) {
   if (s === 'qualified' || s === 'approved' || s === 'accepted' || s === 'verified') {
     return {
       dbStatus: 'Qualified',
-      verifCandidates: ['Verified'],
       humanStatus: 'Accepted'
     };
   }
   if (s === 'disqualified' || s === 'rejected') {
     return {
       dbStatus: 'Disqualified',
-      verifCandidates: ['Disqualified'],
       humanStatus: 'Rejected'
     };
   }
   if (s === 'needs review' || s === 'needsreview' || s === 'pending' || s === 'unverified') {
     return {
       dbStatus: 'Needs Review',
-      verifCandidates: ['Needs review', 'Needs Review', 'Unverified'],
       humanStatus: 'Pending'
     };
   }
@@ -3122,7 +3108,8 @@ function mapCompanyReviewState_(rawStatus) {
 
 /**
  * Synchronizes company approval / disqualification / review statuses between
- * "Company Database" and "Company Intelligence".
+ * "Company Database" ("Status") and "Company Intelligence" ("Human Review Status"),
+ * keeping "Verification Status" strictly separate (evidence check only).
  */
 function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
   if (!ss || !Array.isArray(updates) || updates.length === 0) return 0;
@@ -3142,11 +3129,10 @@ function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
   const compIdCol = headers.indexOf('COMPANYID');
   const compNameCol = headers.indexOf('COMPANYNAME');
   const dbStatusCol = headers.indexOf('STATUS') >= 0 ? headers.indexOf('STATUS') : headers.indexOf('QUALIFICATIONRESULT');
-  const intelVerifCol = headers.indexOf('VERIFICATIONSTATUS');
   const intelHumanCol = headers.indexOf('HUMANREVIEWSTATUS');
 
   if (targetSheetName === 'Company Database' && dbStatusCol < 0) return 0;
-  if (targetSheetName === 'Company Intelligence' && intelVerifCol < 0 && intelHumanCol < 0) return 0;
+  if (targetSheetName === 'Company Intelligence' && intelHumanCol < 0) return 0;
 
   const rows = targetSheet.getRange(2, 1, targetSheet.getLastRow() - 1, lastCol).getValues();
   let updatedCount = 0;
@@ -3173,21 +3159,15 @@ function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
       let rowChanged = false;
 
       if (targetSheetName === 'Company Database') {
-        const targetDbVal = resolveCompanyCellAllowedValue_(targetSheet, rowNum, dbStatusCol + 1, [upd.dbStatus]);
-        if (String(rows[r][dbStatusCol] || '').trim() !== targetDbVal) {
-          targetSheet.getRange(rowNum, dbStatusCol + 1).setValue(targetDbVal);
-          rows[r][dbStatusCol] = targetDbVal;
-          rowChanged = true;
-        }
-      } else {
-        if (intelVerifCol >= 0 && Array.isArray(upd.verifCandidates) && upd.verifCandidates.length > 0) {
-          const targetVerifVal = resolveCompanyCellAllowedValue_(targetSheet, rowNum, intelVerifCol + 1, upd.verifCandidates);
-          if (String(rows[r][intelVerifCol] || '').trim() !== targetVerifVal) {
-            targetSheet.getRange(rowNum, intelVerifCol + 1).setValue(targetVerifVal);
-            rows[r][intelVerifCol] = targetVerifVal;
+        if (upd.dbStatus) {
+          const targetDbVal = resolveCompanyCellAllowedValue_(targetSheet, rowNum, dbStatusCol + 1, [upd.dbStatus]);
+          if (String(rows[r][dbStatusCol] || '').trim() !== targetDbVal) {
+            targetSheet.getRange(rowNum, dbStatusCol + 1).setValue(targetDbVal);
+            rows[r][dbStatusCol] = targetDbVal;
             rowChanged = true;
           }
         }
+      } else {
         if (intelHumanCol >= 0 && upd.humanStatus) {
           const targetHumanVal = resolveCompanyCellAllowedValue_(targetSheet, rowNum, intelHumanCol + 1, [upd.humanStatus]);
           if (String(rows[r][intelHumanCol] || '').trim() !== targetHumanVal) {
@@ -3207,7 +3187,7 @@ function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
 
 /**
  * Approves or disqualifies ALL selected visible company rows in either
- * "Company Database" or "Company Intelligence".
+ * "Company Database" or "Company Intelligence", keeping "Verification Status" separate.
  */
 function updateSelectedCompanyStatus_(targetStateInput) {
   const mappedState = mapCompanyReviewState_(targetStateInput);
@@ -3319,14 +3299,13 @@ function updateSelectedCompanyStatus_(targetStateInput) {
   const compIdCol = resolveCompCol(['Company ID'], sheetName === 'Company Database' ? 1 : 3);
   const compNameCol = resolveCompCol(['Company Name'], sheetName === 'Company Database' ? 2 : 4);
   const dbStatusCol = resolveCompCol(['Status', 'Qualification Result'], sheetName === 'Company Database' ? 9 : 0);
-  const intelVerifCol = resolveCompCol(['Verification Status'], sheetName === 'Company Intelligence' ? 22 : 0);
   const intelHumanCol = resolveCompCol(['Human Review Status'], sheetName === 'Company Intelligence' ? 23 : 0);
 
   if (sheetName === 'Company Database' && dbStatusCol <= 0) {
     throw new Error('Could not locate "Status" column in Company Database.');
   }
-  if (sheetName === 'Company Intelligence' && intelVerifCol <= 0 && intelHumanCol <= 0) {
-    throw new Error('Could not locate "Verification Status" or "Human Review Status" column in Company Intelligence.');
+  if (sheetName === 'Company Intelligence' && intelHumanCol <= 0) {
+    throw new Error('Could not locate "Human Review Status" column in Company Intelligence.');
   }
 
   const syncUpdates = [];
@@ -3343,14 +3322,8 @@ function updateSelectedCompanyStatus_(targetStateInput) {
       const dbVal = resolveCompanyCellAllowedValue_(sheet, rowNum, dbStatusCol, [mappedState.dbStatus]);
       sheet.getRange(rowNum, dbStatusCol).setValue(dbVal);
     } else {
-      if (intelVerifCol > 0) {
-        const vVal = resolveCompanyCellAllowedValue_(sheet, rowNum, intelVerifCol, mappedState.verifCandidates);
-        sheet.getRange(rowNum, intelVerifCol).setValue(vVal);
-      }
-      if (intelHumanCol > 0) {
-        const hVal = resolveCompanyCellAllowedValue_(sheet, rowNum, intelHumanCol, [mappedState.humanStatus]);
-        sheet.getRange(rowNum, intelHumanCol).setValue(hVal);
-      }
+      const hVal = resolveCompanyCellAllowedValue_(sheet, rowNum, intelHumanCol, [mappedState.humanStatus]);
+      sheet.getRange(rowNum, intelHumanCol).setValue(hVal);
     }
 
     syncUpdates.push({
@@ -3358,7 +3331,6 @@ function updateSelectedCompanyStatus_(targetStateInput) {
       companyId: compId,
       companyName: compName,
       dbStatus: mappedState.dbStatus,
-      verifCandidates: mappedState.verifCandidates,
       humanStatus: mappedState.humanStatus
     });
   });

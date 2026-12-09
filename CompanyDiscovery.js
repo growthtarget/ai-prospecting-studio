@@ -17,16 +17,19 @@
  *      SerpApi, or Custom Search for buying triggers, evidence URLs, and gap-fill
  *      (using Serper Free Tier-safe syntax without @domain).
  *    - Stage 3 (Primary AI): Evaluates, scores (0-100), synthesizes triggers &
- *      fills gaps in one call—honoring INCLUDE_* toggles and disabling redundant AI
+ *      extracts strictly company-specific intelligence in one call—honoring
+ *      INCLUDE_* toggles ("N/A" when disabled, "Not found" / dropdown-safe "N/A"
+ *      when company-specific evidence is absent) and disabling redundant AI
  *      web_search/grounding when Search API already supplied live web results.
  *    - Bounded 30s REST timeouts across all B2B & Search APIs + 220s AI batch deadline.
  * 2. Out-of-Credits Auto-Bypass: Circuit-breaks exhausted optional Search/B2B
  *    services, logs OUT_OF_CREDITS_BYPASS / SERVICE_BYPASSED / START & COMPLETE
  *    summaries to canonical 6-col Execution Logs, sends 6h cooldown alerts, and never halts.
  * 3. Strict Score (0-100), Deterministic Headcount Range & Grounded Evidence
- *    Qualification Gates, Placeholder Filtering, Total Cap & Scenario B Deduplication.
+ *    Qualification Gates, Placeholder Filtering, Total Cap (batched safely at
+ *    up to 25 net-new per run) & Scenario B Deduplication.
  * 4. Dual-Tab Population ("Company Database" + 25-col "Company Intelligence")
- *    & Grounded Citations ("Research Evidence") with ISO-8601 timestamps,
+ *    & Claim-Level Grounded Citations ("Research Evidence") with ISO-8601 timestamps,
  *    strictly honoring dropdown rules and keeping Human Review Status = "Pending".
  * ============================================================================
  */
@@ -1405,7 +1408,10 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     resolvedCampaignId = config.id;
     resolvedClientName = config.department || '';
 
-    const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
+    const parsedLimit = Number(config.companyLimit);
+    const companyLimit = (isFinite(parsedLimit) && parsedLimit > 0)
+      ? Math.max(1, Math.floor(parsedLimit))
+      : 5;
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
     const existingCount = existingCompanies.length;
     const remainingNeeded = Math.max(0, companyLimit - existingCount);
@@ -1421,6 +1427,8 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       };
     }
 
+    const batchTarget = Math.min(25, remainingNeeded);
+
     // Stage 0: Fail-closed budget & AI key check before spending any Search/B2B credits
     validateDiscoveryPreRunGuardrails_(spreadsheet, config);
 
@@ -1434,7 +1442,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       'COMPANY_DISCOVERY_START',
       aiLabel + ' / ' + (config.b2bDbProvider || 'None') + ' / ' + (config.searchProvider || 'None'),
       'INFO',
-      '[' + config.department + '] Starting discovery for ' + remainingNeeded + ' net-new company(s) (Existing: ' + existingCount + ', Cap: ' + companyLimit + ').'
+      '[' + config.department + '] Starting discovery for ' + batchTarget + ' net-new company(s) (Existing: ' + existingCount + ', Target Remaining: ' + remainingNeeded + ', Cap: ' + companyLimit + ').'
     );
 
     const runtimeState = {
@@ -1450,22 +1458,22 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     runDiscoveryServiceCreditChecks_(spreadsheet, config, runtimeState, b2bPlan);
 
     // Stage 1: B2B Database Company Discovery
-    const b2bResult = fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existingCompanies, suppressedDomains, runtimeState);
+    const b2bResult = fetchDiscoveryB2bCandidates_(config, b2bPlan, batchTarget, existingCompanies, suppressedDomains, runtimeState);
 
     // Stage 2: Search API Trigger & Evidence Discovery
-    const searchContext = fetchDiscoverySearchContext_(spreadsheet, config, b2bResult.candidates, remainingNeeded, suppressedDomains, runtimeState);
+    const searchContext = fetchDiscoverySearchContext_(spreadsheet, config, b2bResult.candidates, batchTarget, suppressedDomains, runtimeState);
 
     // Stage 3: Primary AI Evaluation, Scoring & Gap-Filling
     const useAiWebSearch = !searchContext.hasResults;
     const promptCandidateCount = existingCount > 0
-      ? Math.min(25, remainingNeeded + 2)
-      : remainingNeeded;
+      ? Math.min(25, batchTarget + 2)
+      : batchTarget;
 
     const prompt = buildCompanyDiscoveryPrompt_(
       config,
       promptCandidateCount,
       existingCompanies,
-      remainingNeeded,
+      batchTarget,
       suppressedDomains,
       b2bResult.candidates,
       searchContext
@@ -1525,7 +1533,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       config,
       discoveryMethodLabel,
       aiResponse,
-      remainingNeeded,
+      batchTarget,
       suppressedDomains,
       b2bResult.candidates,
       searchContext,
@@ -1566,6 +1574,11 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       };
     }
 
+    const stillRemainingAfterRun = Math.max(0, companyLimit - (existingCount + addedCount));
+    const nextBatchHint = stillRemainingAfterRun > 0
+      ? (' (' + stillRemainingAfterRun + ' more needed to reach your Discovery Limit of ' + companyLimit + ' — click Discover again for the next batch.)')
+      : '';
+
     return {
       success: true,
       count: addedCount,
@@ -1574,7 +1587,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       message: 'Discovered ' + addedCount + ' net-new company record(s) (Campaign total: ' +
         (existingCount + addedCount) + ' / ' + companyLimit + ') using ' + discoveryMethodLabel +
         ' for ' + config.department + '! Populated in "Company Database", "Company Intelligence", and "Research Evidence".' +
-        warningSuffix
+        nextBatchHint + warningSuffix
     };
   } catch (error) {
     Logger.log('Discovery Error: ' + error.stack);
@@ -1625,7 +1638,10 @@ function runCompanyDiscoveryForSelectedCampaign() {
     resolvedCampaignId = config.id;
     resolvedClientName = config.department || '';
 
-    const companyLimit = Math.min(25, Math.max(1, Number(config.companyLimit || 5)));
+    const parsedLimit = Number(config.companyLimit);
+    const companyLimit = (isFinite(parsedLimit) && parsedLimit > 0)
+      ? Math.max(1, Math.floor(parsedLimit))
+      : 5;
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
     const existingCount = existingCompanies.length;
     const remainingNeeded = Math.max(0, companyLimit - existingCount);
@@ -1640,6 +1656,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
       return;
     }
 
+    const batchTarget = Math.min(25, remainingNeeded);
+
     validateDiscoveryPreRunGuardrails_(spreadsheet, config);
 
     const provider = String(config.aiProvider || 'GEMINI').toUpperCase();
@@ -1649,7 +1667,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
     if (ui) {
       ui.alert(
         'Starting Company Discovery (Agent 1)',
-        'Searching for ' + remainingNeeded + ' net-new company(s) (Existing: ' + existingCount + ', Target Cap: ' + companyLimit + ') for Campaign ' + config.id + ':\n' +
+        'Searching for ' + batchTarget + ' net-new company(s) (Existing: ' + existingCount + ', Target Cap: ' + companyLimit + ') for Campaign ' + config.id + ':\n' +
         '• Client / Owner: ' + config.department + '\n' +
         '• B2B DB: ' + (config.b2bDbProvider || 'None') + '\n' +
         '• Search API: ' + (config.searchProvider || 'None (AI Grounding Only)') + '\n' +
@@ -1667,7 +1685,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
       'COMPANY_DISCOVERY_START',
       aiLabel + ' / ' + (config.b2bDbProvider || 'None') + ' / ' + (config.searchProvider || 'None'),
       'INFO',
-      '[' + config.department + '] Starting discovery for ' + remainingNeeded + ' net-new company(s) (Existing: ' + existingCount + ', Cap: ' + companyLimit + ').'
+      '[' + config.department + '] Starting discovery for ' + batchTarget + ' net-new company(s) (Existing: ' + existingCount + ', Target Remaining: ' + remainingNeeded + ', Cap: ' + companyLimit + ').'
     );
 
     const runtimeState = {
@@ -1682,8 +1700,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
     const b2bPlan = resolveDiscoveryB2bPlan_(spreadsheet, config, runtimeState);
     runDiscoveryServiceCreditChecks_(spreadsheet, config, runtimeState, b2bPlan);
 
-    const b2bResult = fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existingCompanies, suppressedDomains, runtimeState);
-    const searchContext = fetchDiscoverySearchContext_(spreadsheet, config, b2bResult.candidates, remainingNeeded, suppressedDomains, runtimeState);
+    const b2bResult = fetchDiscoveryB2bCandidates_(config, b2bPlan, batchTarget, existingCompanies, suppressedDomains, runtimeState);
+    const searchContext = fetchDiscoverySearchContext_(spreadsheet, config, b2bResult.candidates, batchTarget, suppressedDomains, runtimeState);
     const useAiWebSearch = !searchContext.hasResults;
 
     const stackParts = [];
@@ -1693,14 +1711,14 @@ function runCompanyDiscoveryForSelectedCampaign() {
     const discoveryMethodLabel = stackParts.join(' + ');
 
     const promptCandidateCount = existingCount > 0
-      ? Math.min(25, remainingNeeded + 2)
-      : remainingNeeded;
+      ? Math.min(25, batchTarget + 2)
+      : batchTarget;
 
     const prompt = buildCompanyDiscoveryPrompt_(
       config,
       promptCandidateCount,
       existingCompanies,
-      remainingNeeded,
+      batchTarget,
       suppressedDomains,
       b2bResult.candidates,
       searchContext
@@ -1750,7 +1768,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
       config,
       discoveryMethodLabel,
       aiResponse,
-      remainingNeeded,
+      batchTarget,
       suppressedDomains,
       b2bResult.candidates,
       searchContext,
@@ -1777,6 +1795,11 @@ function runCompanyDiscoveryForSelectedCampaign() {
       updateDashboardForActiveCampaign(config.id);
     }
 
+    const stillRemainingAfterRun = Math.max(0, companyLimit - (existingCount + addedCount));
+    const nextBatchNote = stillRemainingAfterRun > 0
+      ? ('\n' + stillRemainingAfterRun + ' more needed to reach your Discovery Limit of ' + companyLimit + ' — run Discover again for the next batch.')
+      : '';
+
     if (ui) {
       if (addedCount === 0) {
         ui.alert(
@@ -1789,8 +1812,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
           'Company Discovery Complete',
           'Discovered and added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
           (existingCount + addedCount) + ' / ' + companyLimit + ') to "Company Database", "Company Intelligence", and "Research Evidence" using ' +
-          discoveryMethodLabel + ' for ' + config.department + '.\n\n' +
-          'Next Step: Run "Agent 2: Persona Mapping" from the sidebar to find decision-makers and draft outreach.' + warningSuffix,
+          discoveryMethodLabel + ' for ' + config.department + '.' + nextBatchNote + '\n\n' +
+          'Next Step: Review discovered companies in "Company Intelligence" / "Company Database" (set Human Review Status = "Accepted" or click "Approve Selected Companies"), then run "2. Run Persona Mapper" to find decision-makers and draft outreach.' + warningSuffix,
           ui.ButtonSet.OK
         );
       }
@@ -1833,7 +1856,8 @@ function extractDiscoveredCompaniesList_(aiResponse) {
 }
 
 /**
- * Builds the Structured Discovery & Qualification Prompt (honoring INCLUDE_* toggles).
+ * Builds the Structured Discovery & Qualification Prompt (honoring INCLUDE_* toggles
+ * and enforcing strictly company-specific extraction with zero boilerplate defaults).
  */
 function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainingNeeded, suppressedDomains, b2bCandidates, searchContext) {
   const existingList = Array.isArray(existingCompanies) ? existingCompanies : [];
@@ -1844,14 +1868,20 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
   const targetNetNew = Number(remainingNeeded || limit || 1);
 
   const disabledDims = [];
-  if (config.incEsgObligations === false) disabledDims.push('ESG Reporting Obligations');
-  if (config.incEsgMaturity === false) disabledDims.push('ESG Reporting Maturity');
-  if (config.incSupplyChain === false) disabledDims.push('Supply Chain Complexity');
-  if (config.incScope3 === false) disabledDims.push('Scope 3 Exposure');
-  if (config.incDataChallenges === false) disabledDims.push('Sustainability Data Needs');
+  if (config.incEsgObligations === false) disabledDims.push('ESG Reporting Obligations & Frameworks ("esgFrameworks": "N/A", "reportingObligations": "N/A")');
+  if (config.incEsgMaturity === false) disabledDims.push('ESG Reporting Maturity ("reportingMaturity": "N/A")');
+  if (config.incSupplyChain === false) disabledDims.push('Supply Chain Profile ("supplyChainProfile": "N/A")');
+  if (config.incScope3 === false) disabledDims.push('Scope 3 Exposure ("scope3Exposure": "N/A")');
+  if (config.incDataChallenges === false) disabledDims.push('Sustainability Data Needs ("sustainabilityDataNeeds": "N/A")');
   if (config.incDigital === false) disabledDims.push('Digital Transformation Signals ("digitalSignals": "N/A")');
-  if (config.incEsgGovernance === false) disabledDims.push('ESG Governance');
+  if (config.incEsgGovernance === false) disabledDims.push('ESG Governance ("esgGovernance": "N/A")');
   if (config.incTriggers === false) disabledDims.push('Business Triggers ("businessTriggers": "N/A")');
+  if (config.incEvaluater === false) disabledDims.push('eValuater Solution Fit (do not research or weight solution fit in scoring/rationale; keep "solutionFit" strictly one of High|Medium|Low|Disqualified - Direct Competitor)');
+
+  const sizeTargetLabel = config.size ? (' (' + config.size + ')') : '';
+  const enabledOrNa = function(isEnabled, enabledDescription) {
+    return isEnabled === false ? 'N/A' : enabledDescription;
+  };
 
   const lines = [
     'Act as the Senior B2B Account Research & Market Intelligence Agent.',
@@ -1859,16 +1889,16 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
     '',
     'CAMPAIGN PARAMETERS:',
     '• Client / Account Owner: ' + config.department,
-    '• Target Geographies / Countries: ' + (config.country || 'United States & Canada'),
-    '• Target Industry Verticals: ' + (config.industry || 'Freight & Logistics, Manufacturing'),
-    '• Target Company Size (Headcount): ' + (config.size || '50 - 250 employees'),
+    '• Target Geographies / Countries: ' + (config.country || 'Any'),
+    '• Target Industry Verticals: ' + (config.industry || 'Any'),
+    '• Target Company Size (Headcount): ' + (config.size || 'Any'),
     '• Research Depth: ' + (config.researchDepth || 'Deep Persona'),
     '• Evidence Lookback Period: Last ' + (config.evidencePeriodMonths || 12) + ' months',
-    '• Campaign Focus: ' + (config.campaignFocus || 'Operational resilience & compliance readiness'),
-    '• Search Keywords: ' + (config.searchKeywords || 'Scope 3, CSRD, compliance audits'),
+    '• Campaign Focus: ' + (config.campaignFocus || 'Not specified'),
+    '• Search Keywords: ' + (config.searchKeywords || 'Not specified'),
     '• Target Minimum Fit Score: ' + (config.minCompanyScore || 80) + ' out of 100',
     '• Specific Business Needs / Buying Signals to Match: ',
-    config.customBusinessNeeds || 'Scope 3 vendor emissions transparency, supply chain audits, vendor questionnaires',
+    config.customBusinessNeeds || 'Not specified',
     ''
   ];
 
@@ -1915,21 +1945,22 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
     searchContext.results.slice(0, 14).forEach(function(r) {
       lines.push('• ' + r.title + ' | URL: ' + r.link + (r.snippet ? (' | Snippet: ' + r.snippet) : ''));
     });
-    lines.push('Use the exact URLs and trigger signals above as "sourceUrl" and "businessTriggers" wherever relevant.');
+    lines.push('Use the exact URLs and trigger signals above as "sourceUrl", "evidence", and "businessTriggers" wherever relevant.');
     lines.push('');
   }
 
-  lines.push('DISCOVERY & QUALIFICATION RULES:');
-  lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, AND headcount (' + (config.size || '50 - 250 employees') + '). Never invent fictional company names, and NEVER output vague, generic, or placeholder descriptions (such as "...or similar", "division or similar...", "TBD", "N/A", "Unknown", "e.g.", or truncated names ending in "..."). Return only exact legal or operating company names.');
+  lines.push('DISCOVERY, EVIDENCE & FACT EXTRACTION RULES:');
+  lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, AND headcount' + sizeTargetLabel + '. Never invent fictional company names, and NEVER output vague, generic, or placeholder descriptions (such as "...or similar", "division or similar...", "TBD", "N/A", "Unknown", "e.g.", or truncated names ending in "..."). Return only exact legal or operating company names.');
   lines.push('2. Return official root website URLs (e.g. "https://companyname.com"). Never output example/template domains.');
   if (existingList.length > 0 && limit > targetNetNew) {
     lines.push('3. Return ' + limit + ' distinct net-new real companies ranked highest fit first (so at least ' + targetNetNew + ' unique company qualifies without overlapping the exclusion list).');
   } else {
     lines.push('3. Return up to ' + limit + ' distinct real companies that best match the criteria.');
   }
-  lines.push('4. Score each company from 0 to 100 on how closely they exhibit the enabled business needs, pain points, or buying signals.');
-  lines.push('5. Prioritize companies scoring ' + (config.minCompanyScore || 80) + ' or higher.');
-  lines.push('6. Include the official company URL or relevant public evidence URL in "sourceUrl".');
+  lines.push('4. Score each company from 0 to 100 on how closely they exhibit the enabled business needs, pain points, or buying signals. Prioritize companies scoring ' + (config.minCompanyScore || 80) + ' or higher.');
+  lines.push('5. COMPANY-SPECIFIC EVIDENCE ONLY: Extract ONLY facts backed by B2B database records, search snippets, or verified public sources for that specific company. NEVER fabricate generic industry boilerplate, and NEVER copy campaign targeting criteria (target country, target industry, target size, campaign focus, or custom business needs) into a company field when company-specific evidence is absent.');
+  lines.push('6. MISSING vs. DISABLED FIELD VALUES: For "headquarters", "industry", "companySize", "companyOpportunity", and every ENABLED text research field ("esgFrameworks", "reportingObligations", "supplyChainProfile", "scope3Exposure", "sustainabilityDataNeeds", "digitalSignals", "esgGovernance", "businessTriggers"), output "Not found" if company-specific evidence is absent. For "reportingMaturity" (when enabled), output ONLY "Early Stage", "Developing / Spreadsheet-reliant", "Developing", "Mature", or "Advanced" when directly evidenced, otherwise output "N/A". For any DISABLED field listed above, output "N/A".');
+  lines.push('7. Include the official company URL or primary public evidence URL in "sourceUrl", and populate "evidence" with claim-level citations (verified URL, specific observed fact/claim, and confidence: "High", "Medium", or "Low").');
   lines.push('');
   lines.push('Return ONLY a valid, parsable JSON object with NO markdown formatting, matching this exact schema:');
   lines.push('{');
@@ -1937,17 +1968,31 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
   lines.push('    {');
   lines.push('      "companyName": "Exact Operating Name",');
   lines.push('      "website": "https://companydomain.com",');
-  lines.push('      "headquarters": "City, Country",');
-  lines.push('      "industry": "Specific Industry Sector",');
-  lines.push('      "companySize": "Estimated employee count (e.g. 150 employees)",');
+  lines.push('      "headquarters": "Verified City, Country (or Not found)",');
+  lines.push('      "industry": "Verified Specific Industry Sector (or Not found)",');
+  lines.push('      "companySize": "Verified employee count e.g. 150 employees (or Not found)",');
   lines.push('      "businessSummary": "1-2 sentence description of primary business activities",');
-  lines.push('      "businessTriggers": "' + (config.incTriggers === false ? 'N/A' : 'Specific pain points or buying triggers detected matching the campaign needs') + '",');
-  lines.push('      "solutionFit": "High, Medium, or Low",');
+  lines.push('      "esgFrameworks": "' + enabledOrNa(config.incEsgObligations, 'Company-specific ESG/reporting frameworks observed e.g. CSRD, GRI, CDP (or Not found)') + '",');
+  lines.push('      "reportingObligations": "' + enabledOrNa(config.incEsgObligations, 'Company-specific statutory or customer reporting obligations observed (or Not found)') + '",');
+  lines.push('      "reportingMaturity": "' + (config.incEsgMaturity === false ? 'N/A' : 'Early Stage|Developing / Spreadsheet-reliant|Developing|Mature|Advanced|N/A') + '",');
+  lines.push('      "supplyChainProfile": "' + enabledOrNa(config.incSupplyChain, 'Company-specific supply chain or supplier network details observed (or Not found)') + '",');
+  lines.push('      "scope3Exposure": "' + enabledOrNa(config.incScope3, 'Company-specific Scope 3 emissions exposure observed (or Not found)') + '",');
+  lines.push('      "sustainabilityDataNeeds": "' + enabledOrNa(config.incDataChallenges, 'Company-specific sustainability/ESG data challenges observed (or Not found)') + '",');
+  lines.push('      "digitalSignals": "' + enabledOrNa(config.incDigital, 'Company-specific cloud, ERP/TMS, tooling, or modernization signals observed (or Not found)') + '",');
+  lines.push('      "esgGovernance": "' + enabledOrNa(config.incEsgGovernance, 'Company-specific ESG/sustainability governance or leadership observed (or Not found)') + '",');
+  lines.push('      "businessTriggers": "' + enabledOrNa(config.incTriggers, 'Company-specific buying triggers or initiatives observed (or Not found)') + '",');
+  lines.push('      "solutionFit": "High, Medium, Low, or Disqualified - Direct Competitor",');
   lines.push('      "companyOpportunityScore": 90,');
-  lines.push('      "companyOpportunity": "Core commercial opportunity or bottleneck to address",');
-  lines.push('      "digitalSignals": "' + (config.incDigital === false ? 'N/A' : 'Cloud systems, ERP/TMS, tooling, or modernization signals detected') + '",');
+  lines.push('      "companyOpportunity": "Core commercial opportunity or bottleneck observed (or Not found)",');
   lines.push('      "scoreRationale": "Clear explanation of why this company matches qualification criteria",');
-  lines.push('      "sourceUrl": "Direct URL where company profile or trigger was verified"');
+  lines.push('      "sourceUrl": "Direct URL where company profile or trigger was verified",');
+  lines.push('      "evidence": [');
+  lines.push('        {');
+  lines.push('          "url": "https://verified-source-url",');
+  lines.push('          "claim": "Specific verified company fact or buying signal observed at this URL",');
+  lines.push('          "confidence": "High|Medium|Low"');
+  lines.push('        }');
+  lines.push('      ]');
   lines.push('    }');
   lines.push('  ]');
   lines.push('}');
@@ -1999,19 +2044,68 @@ function executeAiDiscoveryCall_(options) {
   throw new Error('AI router not available for ' + provider);
 }
 
-function normalizeDiscoveryEsgMaturity_(rawVal, isEsg) {
-  const lower = String(rawVal || '').trim().toLowerCase();
+/**
+ * Normalizes non-dropdown company intelligence fields:
+ * - Returns 'N/A' when the dimension is disabled.
+ * - Returns 'Not found' when evidence is absent or placeholder text.
+ */
+function normalizeDiscoveryFactValue_(rawVal, isEnabled) {
+  if (isEnabled === false) return 'N/A';
+  const str = String(rawVal === null || rawVal === undefined ? '' : rawVal).replace(/\s+/g, ' ').trim();
+  if (!str) return 'Not found';
+
+  const stripped = str.toLowerCase().replace(/[.\s;:—–-]+$/g, '').trim();
+  const emptySentinels = {
+    '': true,
+    'n/a': true,
+    'na': true,
+    'none': true,
+    'null': true,
+    'undefined': true,
+    'unknown': true,
+    'tbd': true,
+    'tba': true,
+    'not available': true,
+    'not found': true,
+    'not specified': true,
+    'not disclosed': true,
+    'not reported': true,
+    'unavailable': true,
+    'no data': true,
+    'no evidence': true,
+    'no evidence found': true,
+    'none found': true,
+    'no public evidence': true,
+    'no public information': true,
+    'no publicly available information': true,
+    'no publicly available data': true
+  };
+  if (emptySentinels[stripped]) return 'Not found';
+  if (/^not\s+found(?:\b|[\s.:;-])/i.test(str)) return 'Not found';
+  if (/^n\/a(?:\s*\([^)]*\))?$/i.test(str)) return 'Not found';
+  return str;
+}
+
+/**
+ * Maps verified maturity signals strictly to allowed dropdown options on
+ * Company Intelligence Col J; outputs 'N/A' when disabled or evidence is absent.
+ */
+function normalizeDiscoveryEsgMaturity_(rawVal, isEnabled) {
+  if (isEnabled === false) return 'N/A';
+  const lower = String(rawVal === null || rawVal === undefined ? '' : rawVal).trim().toLowerCase();
+  if (!lower || lower === 'n/a' || lower === 'na' || lower === 'not found' || lower === 'unknown' || lower === 'none') {
+    return 'N/A';
+  }
   const allowed = ['Early Stage', 'Developing / Spreadsheet-reliant', 'Developing', 'Mature', 'Advanced', 'N/A'];
   for (let i = 0; i < allowed.length; i++) {
     if (allowed[i].toLowerCase() === lower) return allowed[i];
   }
-  if (!isEsg) return 'N/A';
   if (lower.indexOf('spreadsheet') >= 0) return 'Developing / Spreadsheet-reliant';
   if (lower.indexOf('early') >= 0) return 'Early Stage';
   if (lower.indexOf('develop') >= 0) return 'Developing';
   if (lower.indexOf('mature') >= 0) return 'Mature';
   if (lower.indexOf('advanc') >= 0) return 'Advanced';
-  return 'Developing / Spreadsheet-reliant';
+  return 'N/A';
 }
 
 function normalizeDiscoverySolutionFit_(rawVal, status, score) {
@@ -2130,8 +2224,9 @@ function buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, sear
 
 /**
  * Saves discovered companies into "Company Database", "Company Intelligence", and "Research Evidence"
- * with ISO-8601 timestamps, INCLUDE_* toggle support, deterministic headcount validation,
- * finite 0-100 scoring, grounded evidence gates, and Human Review Status = "Pending".
+ * with ISO-8601 timestamps, INCLUDE_* toggle support (zero boilerplate defaults),
+ * deterministic headcount validation, finite 0-100 scoring, grounded evidence gates,
+ * claim-level citations, and Human Review Status = "Pending".
  */
 function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, config, providerLabel, aiResponse, maxToAdd, suppressedDomains, b2bCandidates, searchContext, runtimeState) {
   let dbSheet = spreadsheet.getSheetByName('Company Database');
@@ -2222,7 +2317,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     ? searchQueries.join('; ')
     : (searchApiQueries.length > 0
       ? searchApiQueries.join('; ')
-      : (config.department + ' Target Discovery: ' + (config.industry || '') + ' ' + (config.country || '')));
+      : (config.department + ' Target Discovery: ' + (config.industry || '') + ' ' + (config.country || '')).trim());
 
   const rawMinScore = Number(config.minCompanyScore);
   const minCompanyScore = (Number.isFinite(rawMinScore) && config.minCompanyScore !== '' &&
@@ -2244,14 +2339,19 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   const dateStr = formatDiscoveryIsoDate_(now, spreadsheet);
   const isoTsStr = formatDiscoveryIsoTimestamp_(now, spreadsheet);
 
-  const esgSignalText = [
-    config.name,
-    config.campaignFocus,
-    config.searchKeywords,
-    config.customBusinessNeeds,
-    config.industry
-  ].join(' ').toLowerCase();
-  const isEsg = /\b(esg|scope\s*3|csrd|sustainability|emissions|ghg|clean\s*energy|cleantech|gri)\b/.test(esgSignalText);
+  function sanitizeHttpEvidenceUrl(rawUrl) {
+    const clean = String(rawUrl || '').trim().split('#')[0].replace(/\/+$/, '');
+    if (!clean || !/^https?:\/\//i.test(clean) || /\s|\.\.\.|[<>{}\[\]]/.test(clean)) return '';
+    const dom = extractDiscoveryDomainFromUrl_(clean);
+    if (!dom || isPlaceholderCompanyDomain_(dom)) return '';
+    return clean;
+  }
+
+  function normEvidenceUrlKey(url) {
+    return (typeof normalizeSourceUrl_ === 'function')
+      ? normalizeSourceUrl_(url)
+      : String(url || '').replace(/\/+$/, '').toLowerCase();
+  }
 
   discoveredCompanies.forEach(function(item) {
     if (addCap > 0 && addedCount >= addCap) return;
@@ -2297,22 +2397,57 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     const scoreInfo = parseDiscoveryOpportunityScore_(item);
     const score = scoreInfo.score;
 
-    const hq = String(item.headquarters || item.country || item.location || (matchedB2b && matchedB2b.headquarters) || config.country || '').trim();
-    const ind = String(item.industry || item.sector || (matchedB2b && matchedB2b.industry) || config.industry || '').trim();
-    const empSize = String((matchedB2b && matchedB2b.employeeSize) || item.companySize || item.employeeSize || item.company_size || item.size || config.size || '').trim();
-    const sourceUrl = String(item.sourceUrl || item.evidenceUrl || item.source_url || (matchedB2b && (matchedB2b.website || matchedB2b.linkedinUrl)) || website).trim();
+    const hqAi = normalizeDiscoveryFactValue_(item.headquarters || item.country || item.location, true);
+    const hqB2b = normalizeDiscoveryFactValue_(matchedB2b && matchedB2b.headquarters, true);
+    const hq = hqAi !== 'Not found' ? hqAi : hqB2b;
 
-    const normSourceUrl = sourceUrl
-      ? ((typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(sourceUrl) : sourceUrl.replace(/\/+$/, '').toLowerCase())
-      : '';
-    const sourceDom = extractDiscoveryDomainFromUrl_(sourceUrl);
+    const indAi = normalizeDiscoveryFactValue_(item.industry || item.sector, true);
+    const indB2b = normalizeDiscoveryFactValue_(matchedB2b && matchedB2b.industry, true);
+    const ind = indAi !== 'Not found' ? indAi : indB2b;
+
+    const empB2b = normalizeDiscoveryFactValue_(matchedB2b && matchedB2b.employeeSize, true);
+    const empAi = normalizeDiscoveryFactValue_(item.companySize || item.employeeSize || item.company_size || item.size, true);
+    const empSize = empB2b !== 'Not found' ? empB2b : empAi;
+
+    const rawEvidenceItems = Array.isArray(item.evidence) ? item.evidence : [];
+    const candidateUrls = [
+      item.sourceUrl,
+      item.evidenceUrl,
+      item.source_url
+    ].concat(rawEvidenceItems.map(function(ev) {
+      return (ev && typeof ev === 'object') ? (ev.url || ev.sourceUrl || '') : '';
+    })).concat([
+      matchedB2b ? (matchedB2b.website || matchedB2b.linkedinUrl) : '',
+      website
+    ]);
+
+    const evidenceUrlsList = [];
+    const seenEvUrlKeys = {};
+    candidateUrls.forEach(function(u) {
+      const cleanU = sanitizeHttpEvidenceUrl(u);
+      if (!cleanU) return;
+      const key = normEvidenceUrlKey(cleanU);
+      if (key && !seenEvUrlKeys[key]) {
+        seenEvUrlKeys[key] = true;
+        evidenceUrlsList.push(cleanU);
+      }
+    });
+
+    const sourceUrl = evidenceUrlsList[0] || '';
+    const normSourceUrl = sourceUrl ? normEvidenceUrlKey(sourceUrl) : '';
     const normCompStem = normalizeCompanyNameForDedup_(companyName);
 
-    const isExactUrlGrounded = Boolean(normSourceUrl && evidenceIndex.exactUrls[normSourceUrl]);
+    const isExactUrlGrounded = evidenceUrlsList.some(function(u) {
+      const nk = normEvidenceUrlKey(u);
+      return Boolean(nk && evidenceIndex.exactUrls[nk]);
+    });
     const isDomainGrounded = Boolean(
       matchedB2b ||
       (domain && evidenceIndex.domains[domain]) ||
-      (sourceDom && evidenceIndex.domains[sourceDom]) ||
+      evidenceUrlsList.some(function(u) {
+        const d = extractDiscoveryDomainFromUrl_(u);
+        return Boolean(d && evidenceIndex.domains[d]);
+      }) ||
       evidenceIndex.chunkTexts.some(function(txt) {
         return Boolean((domain && txt.indexOf(domain) >= 0) || (normCompStem.length >= 5 && txt.indexOf(normCompStem) >= 0));
       })
@@ -2382,11 +2517,24 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     });
 
     const fitLabel = normalizeDiscoverySolutionFit_(item.solutionFit, dbStatus, score);
-    const oppLabel = scoreInfo.valid ? (score >= 75 ? 'High' : (score >= 50 ? 'Medium' : 'Low')) : 'Low';
+    const oppAi = normalizeDiscoveryFactValue_(item.companyOpportunity, true);
+    const oppLabel = scoreInfo.valid ? (score >= 75 ? 'High' : (score >= 50 ? 'Medium' : 'Low')) : 'Not found';
+    const finalOpportunity = oppAi !== 'Not found' ? oppAi : oppLabel;
     const baseRationale = String(item.scoreRationale || '').trim();
     const finalRationale = (dbStatus === 'Needs Review')
       ? (rationaleFallback + (baseRationale ? (' (' + baseRationale + ')') : ''))
       : (baseRationale || rationaleFallback);
+
+    const esgObligationsEnabled = config.incEsgObligations !== false;
+    const esgMaturityEnabled = config.incEsgMaturity !== false;
+    const supplyChainEnabled = config.incSupplyChain !== false;
+    const scope3Enabled = config.incScope3 !== false;
+    const dataChallengesEnabled = config.incDataChallenges !== false;
+    const digitalEnabled = config.incDigital !== false;
+    const esgGovEnabled = config.incEsgGovernance !== false;
+    const triggersEnabled = config.incTriggers !== false;
+
+    const triggersVal = normalizeDiscoveryFactValue_(item.businessTriggers || item.triggers, triggersEnabled);
 
     if (!isDuplicateCompanyInCampaign_(companyName, domain, existingIntelRecords, campaignId)) {
       const intelRecord = {
@@ -2397,19 +2545,19 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
         'Country': hq,
         'Industry': ind,
         'Company Size': empSize,
-        'ESG Frameworks': config.incEsgObligations === false ? 'N/A' : (isEsg ? 'CSRD, CDP, GHG Protocol' : 'N/A (Enterprise Stack)'),
-        'Reporting Obligations': config.incEsgObligations === false ? 'N/A' : (isEsg ? 'Mandatory Tier 1 Scope 3 Reporting' : 'Standard Regulatory Compliance'),
-        'ESG Reporting Maturity': config.incEsgMaturity === false ? 'N/A' : normalizeDiscoveryEsgMaturity_(item.reportingMaturity, isEsg),
-        'Supply Chain Profile': config.incSupplyChain === false ? 'N/A' : 'Multi-tier supplier & infrastructure network',
-        'Scope 3 Exposure': config.incScope3 === false ? 'N/A' : (isEsg ? 'High (Supply Chain Emissions)' : 'N/A'),
-        'Sustainability Data Needs': config.incDataChallenges === false ? 'N/A' : (isEsg ? 'Automated vendor ESG data ingestion' : 'System observability & audit automation'),
-        'Digital Transformation Signals': config.incDigital === false ? 'N/A' : (item.digitalSignals || item.digitalTransformationSignals || item.businessSummary || 'Cloud infrastructure detected'),
-        'ESG Governance': config.incEsgGovernance === false ? 'N/A' : (isEsg ? 'Director of Sustainability' : 'VP of Engineering / Operations'),
-        'Business Triggers': config.incTriggers === false ? 'N/A' : (item.businessTriggers || item.triggers || item.businessSummary || String(config.customBusinessNeeds || '').slice(0, 150)),
+        'ESG Frameworks': normalizeDiscoveryFactValue_(item.esgFrameworks, esgObligationsEnabled),
+        'Reporting Obligations': normalizeDiscoveryFactValue_(item.reportingObligations, esgObligationsEnabled),
+        'ESG Reporting Maturity': normalizeDiscoveryEsgMaturity_(item.reportingMaturity || item.esgReportingMaturity, esgMaturityEnabled),
+        'Supply Chain Profile': normalizeDiscoveryFactValue_(item.supplyChainProfile, supplyChainEnabled),
+        'Scope 3 Exposure': normalizeDiscoveryFactValue_(item.scope3Exposure, scope3Enabled),
+        'Sustainability Data Needs': normalizeDiscoveryFactValue_(item.sustainabilityDataNeeds, dataChallengesEnabled),
+        'Digital Transformation Signals': normalizeDiscoveryFactValue_(item.digitalSignals || item.digitalTransformationSignals, digitalEnabled),
+        'ESG Governance': normalizeDiscoveryFactValue_(item.esgGovernance, esgGovEnabled),
+        'Business Triggers': triggersVal,
         'eValuater Solution Fit': fitLabel,
         'Company Opportunity Score': scoreInfo.valid ? score : '',
-        'Company Opportunity': item.companyOpportunity || oppLabel,
-        'Evidence URLs': sourceUrl,
+        'Company Opportunity': finalOpportunity,
+        'Evidence URLs': evidenceUrlsList.slice(0, 5).join('\n'),
         'Evidence Checked Date': dateStr,
         'Verification Status': intelVerificationStatus,
         'Human Review Status': intelHumanReviewStatus,
@@ -2426,22 +2574,66 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       });
     }
 
-    if (evidenceSheet && sourceUrl) {
-      const verificationScore = isExactUrlGrounded ? 'High' : (isDomainGrounded ? 'Medium' : 'Unknown');
-      const snippet = String(item.businessTriggers || item.solutionFit || item.businessSummary || (matchedB2b && matchedB2b.summary) || companyName).trim();
-      const queryUsedForUrl = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normSourceUrl]) || defaultSearchQuery;
+    if (evidenceSheet) {
+      let wroteEvidenceRows = 0;
+      const seenClaimKeys = {};
 
-      evidenceSheet.appendRow([
-        'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
-        campaignId,
-        companyName,
-        'Company',
-        queryUsedForUrl,
-        sourceUrl,
-        snippet,
-        verificationScore,
-        isoTsStr
-      ]);
+      rawEvidenceItems.slice(0, 5).forEach(function(ev) {
+        if (!ev || typeof ev !== 'object') return;
+        const evUrl = sanitizeHttpEvidenceUrl(ev.url || ev.sourceUrl || '') || sourceUrl;
+        if (!evUrl) return;
+        const evClaimRaw = normalizeDiscoveryFactValue_(ev.claim || ev.snippet || ev.signal || ev.extracted_information, true);
+        const evClaim = evClaimRaw !== 'Not found' ? evClaimRaw : companyName;
+        const evNormUrl = normEvidenceUrlKey(evUrl);
+        const claimKey = evNormUrl + '||' + evClaim.toLowerCase();
+        if (seenClaimKeys[claimKey]) return;
+        seenClaimKeys[claimKey] = true;
+
+        const evDom = extractDiscoveryDomainFromUrl_(evUrl);
+        const evExactGrounded = Boolean(evNormUrl && evidenceIndex.exactUrls[evNormUrl]);
+        const evDomainGrounded = Boolean(matchedB2b || (evDom && evidenceIndex.domains[evDom]));
+        const aiConfLow = String(ev.confidence || '').trim().toLowerCase();
+        const evScore = evExactGrounded
+          ? 'High'
+          : (evDomainGrounded
+            ? 'Medium'
+            : (aiConfLow === 'low' ? 'Low' : (aiConfLow === 'medium' ? 'Medium' : 'Unknown')));
+        const queryUsed = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[evNormUrl]) || defaultSearchQuery;
+
+        evidenceSheet.appendRow([
+          'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
+          campaignId,
+          companyName,
+          'Company',
+          queryUsed,
+          evUrl,
+          evClaim,
+          evScore,
+          isoTsStr
+        ]);
+        wroteEvidenceRows++;
+      });
+
+      if (wroteEvidenceRows === 0 && sourceUrl) {
+        const verificationScore = isExactUrlGrounded ? 'High' : (isDomainGrounded ? 'Medium' : 'Unknown');
+        const summaryFact = normalizeDiscoveryFactValue_(item.businessSummary || (matchedB2b && matchedB2b.summary), true);
+        const snippet = (triggersVal !== 'N/A' && triggersVal !== 'Not found')
+          ? triggersVal
+          : (summaryFact !== 'Not found' ? summaryFact : companyName);
+        const queryUsedForUrl = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normSourceUrl]) || defaultSearchQuery;
+
+        evidenceSheet.appendRow([
+          'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
+          campaignId,
+          companyName,
+          'Company',
+          queryUsedForUrl,
+          sourceUrl,
+          snippet,
+          verificationScore,
+          isoTsStr
+        ]);
+      }
     }
 
     addedCount++;
@@ -2675,9 +2867,9 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
     id: targetId,
     name: '',
     department: '',
-    industry: 'Freight & Logistics, Manufacturing',
-    country: 'United States & Canada',
-    size: '50 - 250 employees',
+    industry: '',
+    country: '',
+    size: '',
     companyLimit: 5,
     researchDepth: 'Deep Persona',
     evidencePeriodMonths: 12,

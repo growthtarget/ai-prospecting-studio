@@ -1847,12 +1847,12 @@ function applyWorkflowHeaderNotes_(ss) {
 
   const notesBySheet = {
     'Company Database': {
-      'Status': 'Agent 2 handoff gate: only "Qualified" rows enter Persona Mapper. "Needs Review" and "Disqualified" are skipped (all rows still count toward Discovery Limit).',
+      'Status': 'Agent 2 two-field handoff gate (part 1 of 2): rows must be "Qualified" here AND "Accepted" in Company Intelligence "Human Review Status" before entering Persona Mapper. "Needs Review" and "Disqualified" are skipped (all rows still count toward Discovery Limit).',
       'Persona Mapping Status': 'Auto-updated by Persona Mapper (YYYY-MM-DD | N Personas). Accounts with "0 Personas" are skipped for 30 days. Clear this cell to retry immediately.'
     },
     'Company Intelligence': {
-      'Verification Status': 'Evidence check: Verified (grounded in B2B DB, Search API, or AI citations), Unverified, Disqualified (below Min Score), Needs review.',
-      'Human Review Status': 'Starts as Pending until an operator approves/rejects via menu or dropdown. Synced bi-directionally with Company Database.'
+      'Verification Status': 'Evidence grounding check only (independent of Human Review Status): Verified (grounded in B2B DB, Search API, or AI citations), Unverified, Disqualified (below Min Score), Needs review. Not overwritten by human approval.',
+      'Human Review Status': 'Agent 2 two-field handoff gate (part 2 of 2): starts as "Pending" until an operator sets "Accepted" (or runs "Approve Selected Companies"). Synced bi-directionally with Company Database "Status" without altering "Verification Status". Both Company Database.Status = "Qualified" AND Human Review Status = "Accepted" are required for Persona Mapper.'
     },
     'Persona Leads': {
       'Signal Date': 'ISO date (YYYY-MM-DD). Compared against Evidence Period Months; signals older than the lookback window are downgraded.',

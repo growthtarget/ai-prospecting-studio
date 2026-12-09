@@ -17,7 +17,8 @@
  *      "Company Intelligence" (25 cols), "Persona Leads" (29 cols),
  *      "Research Evidence" (9 canonical cols), "Prospect Review Queue" (48 cols A:AV),
  *      "EmailEvents" (11 cols), and logs client-tagged token/credit usage to "API_Usage_Log".
- * 2. Creates Safe Gmail Drafts (via Pilot Acme Relay if configured, or local sandbox Gmail).
+ * 2. Creates Safe Gmail Drafts (via Pilot Acme Relay if configured, or local sandbox Gmail)
+ *    while enforcing the Option 2A Human Review Status = "Accepted" gate.
  * 3. Enforces real-time suppression rules and pins "Lists & Settings" client rows cleanly.
  * 4. Option A Full Wipe Purge: Removes all pilot records (PILOT-* and Pilot Acme)
  *    across all 15 tabs including EmailEvents, Email Deliverability, Dashboard Rollup,
@@ -143,7 +144,7 @@ function runPilotOnRealSheets() {
     writePilotPersonaLeads(ss, pilotPersonas);
     Logger.log('Step 9: Persona leads written to "Persona Leads".');
 
-    // Step 10: Security Audit, Auto-Approval & Gmail Draft Dispatch
+    // Step 10: Security Audit, Auto-Approval & Gmail Draft Dispatch (respecting Human Review Status = "Accepted")
     const processedQueue = processSecurityApprovalAndDrafts(pilotPersonas, enrichedCompanies, suppressionRules, PILOT_CONFIG);
     writePilotReviewQueue(ss, processedQueue);
     Logger.log('Step 10: Staged and processed leads in "Prospect Review Queue".');
@@ -578,7 +579,7 @@ function getPilotCompanyDatabaseRecords(config) {
       'Employee Size': '180 employees',
       'Discovery Method': 'Search Grounding (' + config.DEPARTMENT + ')',
       'Discovery Date': dateStr,
-      'Status': 'Enriched'
+      'Status': 'Qualified'
     },
     {
       'Company ID': 'PILOT-CO-002',
@@ -590,7 +591,7 @@ function getPilotCompanyDatabaseRecords(config) {
       'Employee Size': '140 employees',
       'Discovery Method': 'Search Grounding (' + config.DEPARTMENT + ')',
       'Discovery Date': dateStr,
-      'Status': 'Enriched'
+      'Status': 'Qualified'
     },
     {
       'Company ID': 'PILOT-CO-003',
@@ -602,7 +603,7 @@ function getPilotCompanyDatabaseRecords(config) {
       'Employee Size': '90 employees',
       'Discovery Method': 'Grounding Scan',
       'Discovery Date': dateStr,
-      'Status': 'Disqualified (Competitor)'
+      'Status': 'Disqualified'
     }
   ];
 }
@@ -917,6 +918,7 @@ function writePilotPersonaLeads(ss, personas) {
 /**
  * Checks if Pilot Acme has a live Client Gmail Relay configured; if so, routes sandbox drafts through it.
  * Otherwise safely creates sandbox test drafts in local Gmail with sender options so testing works without a separate Workspace.
+ * Enforces Option 2A gate (Human Review Status === "Accepted") alongside suppression checks.
  */
 function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressionRules, config) {
   const rolePrefixes = ['info@', 'support@', 'sales@', 'admin@', 'billing@', 'contact@', 'help@'];
@@ -926,8 +928,10 @@ function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressi
   const nowStr = now.toLocaleString();
 
   const companyScoreMap = {};
+  const companyHumanReviewMap = {};
   (enrichedCompanies || []).forEach(function(c) {
     companyScoreMap[c['Company ID']] = c['Company Opportunity Score'];
+    companyHumanReviewMap[c['Company ID']] = String(c['Human Review Status'] || '').trim().toLowerCase();
   });
 
   // Check optional Pilot Acme Gmail Relay configuration (sandbox only)
@@ -953,6 +957,8 @@ function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressi
     const domain = (p['Email Domain'] || '').trim().toLowerCase();
     const verificationStatus = String(p['Email Verification Status'] || '').trim().toLowerCase();
     const companyOppScore = companyScoreMap[p['Company ID']] || p['Persona Fit Score'];
+    const companyHumanReviewStatus = companyHumanReviewMap[p['Company ID']] || '';
+    const isCompanyHumanAccepted = (companyHumanReviewStatus === 'accepted');
 
     let suppressionCheck = 'Clear';
     let complianceStatus = 'Passed';
@@ -976,7 +982,12 @@ function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressi
       suppressionCheck = 'Blocked: Domain in Lists & Settings';
     }
 
-    if (complianceStatus === 'Passed' && (p['Persona Fit Score'] || 0) >= config.MIN_PERSONA_SCORE) {
+    if (complianceStatus === 'Passed' && !isCompanyHumanAccepted) {
+      approvalStatus = companyHumanReviewStatus === 'rejected' ? 'Rejected' : 'Pending Review';
+      sendStatus = 'Queued';
+      sendError = 'Blocked by Option 2A gate: Company Intelligence Human Review Status is "' +
+        (companyHumanReviewStatus || 'Pending') + '" (must be "Accepted").';
+    } else if (complianceStatus === 'Passed' && (p['Persona Fit Score'] || 0) >= config.MIN_PERSONA_SCORE) {
       approvalStatus = (verificationStatus === 'catch-all' || verificationStatus === 'risky') ? 'Needs Review' : 'Approved (Auto-Pilot)';
 
       if (approvalStatus === 'Approved (Auto-Pilot)' || verificationStatus === 'catch-all') {
@@ -1056,9 +1067,11 @@ function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressi
       'Draft Email': p['Draft Email'],
       'Email Body': p['Draft Email'],
       'Evidence URLs': p['Evidence URL'],
-      'Review Status': approvalStatus.startsWith('Approved') ? 'Approved' : (approvalStatus === 'Needs Review' ? 'Needs Review' : 'Rejected'),
+      'Review Status': approvalStatus.startsWith('Approved')
+        ? 'Approved'
+        : ((approvalStatus === 'Needs Review' || approvalStatus === 'Pending Review') ? 'Needs Review' : 'Rejected'),
       'Reviewer': 'Pilot Automated Runner',
-      'Reviewer Notes': draftNote ? (draftNote + (verificationStatus === 'catch-all' ? ' (Catch-All Warning)' : '')) : suppressionCheck,
+      'Reviewer Notes': draftNote ? (draftNote + (verificationStatus === 'catch-all' ? ' (Catch-All Warning)' : '')) : (sendError || suppressionCheck),
       'Reviewed At': nowStr,
       'Human Approval Status': approvalStatus,
       'Approved By': approvalStatus.startsWith('Approved') ? 'Pilot Sandbox' : '',
