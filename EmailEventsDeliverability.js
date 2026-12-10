@@ -7,10 +7,11 @@
  *
  * CAPABILITIES:
  * 1. Creates and formats the centralized "EmailEvents" data layer (11 columns)
- *    with strict validations and idempotent event deduplication.
- * 2. Creates and formats the "Email Deliverability" dashboard tab with Client
- *    and Campaign filter dropdowns, KPI tiles, rate formulas, comparison/error/
- *    daily-volume tables, and 3 native Google Sheets charts.
+ *    with unbounded column validations/formats and idempotent deduplication.
+ * 2. Creates, upgrades, and formats the "Email Deliverability" dashboard tab
+ *    with dynamic unbounded ranges (no 1000-row cap), maintained EmailEvents
+ *    last-row reference, Count Reconciliation (EmailEvents vs. Report KPIs &
+ *    Campaign Comparison table), Client/Campaign filters, and 3 native charts.
  * 3. Non-contending Sync Lease + Short Sheet-Write Lock + Bounded HTTP Timeouts:
  *    Claims a lightweight sync lease under a sub-second ScriptLock, runs all
  *    paginated Gmail, Client Relay (multi-page nextCursor), and Microsoft 365
@@ -25,8 +26,9 @@
  *    "Prospect Review Queue" strictly within matching Client / Owner scope.
  * 5. Quoted-Thread-Safe Opt-Out Parsing: Strips quoted threads and footers before
  *    evaluating reply text to eliminate false-positive unsubscribe triggers.
- * 6. Exposes queryEmailDeliverabilityMetrics(clientFilter, campaignFilter)
- *    and syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter).
+ * 6. Exposes queryEmailDeliverabilityMetrics(clientFilter, campaignFilter),
+ *    syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter), and
+ *    testDeliverabilityBeyondRow1000() (>1000-row test fixture & assertions).
  * ============================================================================
  */
 
@@ -45,6 +47,10 @@ const DELIVERABILITY_GMAIL_PAGE_SIZE = 25;
 const DELIVERABILITY_RELAY_MAX_PAGES_PER_SYNC = 10;
 const DELIVERABILITY_POLL_CURSOR_PREFIX = 'DELIVERABILITY_POLL_CURSOR_';
 const DELIVERABILITY_POLL_CURSOR_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+const DELIVERABILITY_TEST_CLIENT_ = 'Test Beyond 1000 Client';
+const DELIVERABILITY_TEST_CAMPAIGN_ = 'TEST-CMP-1000PLUS';
+const DELIVERABILITY_TEST_ID_PREFIX_ = 'TEST-1000PLUS-';
 
 const EMAIL_EVENTS_HEADERS = [
   'event_id',
@@ -395,7 +401,7 @@ function releaseDeliverabilitySyncLease_(ownerId) {
 
 /**
  * Setup entry point: Creates/refreshes "EmailEvents" and "Email Deliverability"
- * tabs, formulas, dropdown validations, and embedded charts.
+ * tabs, formulas, dropdown validations, reconciliation panel, and embedded charts.
  */
 function setupEmailDeliverabilityModule(ssOverride) {
   const ss = ssOverride || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -407,7 +413,7 @@ function setupEmailDeliverabilityModule(ssOverride) {
 
   try {
     ss.toast(
-      'EmailEvents and Email Deliverability dashboard tabs are ready!',
+      'EmailEvents and Email Deliverability dashboard tabs are ready (dynamic ranges + count reconciliation)!',
       '📊 Deliverability Module Ready',
       8
     );
@@ -415,22 +421,17 @@ function setupEmailDeliverabilityModule(ssOverride) {
 }
 
 /**
- * Navigates directly to the "Email Deliverability" dashboard tab (creating it if needed).
+ * Navigates directly to the "Email Deliverability" dashboard tab (creating or
+ * auto-upgrading legacy $1000-capped sheets automatically).
  */
 function openEmailDeliverabilitySheet() {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) return { success: false, message: 'Spreadsheet not accessible.' };
 
-  let dash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
-  if (!dash) {
-    setupEmailDeliverabilityModule(ss);
-    dash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
-  } else {
-    setupEmailEventsTab_(ss);
-    refreshDeliverabilityFilterDropdowns_(ss);
-  }
-
+  setupEmailEventsTab_(ss);
+  const dash = ensureDeliverabilityDashboardCurrent_(ss);
   if (dash) {
+    refreshDeliverabilityFilterDropdowns_(ss, '', '', { skipUpgradeCheck: true });
     ss.setActiveSheet(dash);
     return { success: true, message: 'Switched to Email Deliverability.' };
   }
@@ -439,7 +440,8 @@ function openEmailDeliverabilitySheet() {
 
 /**
  * Creates and formats the centralized "EmailEvents" sheet (11 canonical columns).
- * Preserves existing event rows cleanly.
+ * Uses unbounded column ranges (D2:D, F2:F, G2:G, I2:I, J2:J) so rows past 1000
+ * and 5000 always retain formatting and validations.
  */
 function setupEmailEventsTab_(ss) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -459,12 +461,12 @@ function setupEmailEventsTab_(ss) {
     .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
   sheet.setFrozenRows(1);
 
-  applyDeliverabilityDropdown_(sheet.getRange('D2:D5000'), ['Gmail', 'Microsoft 365'], false);
-  applyDeliverabilityDropdown_(sheet.getRange('F2:F5000'), ['Sent', 'Delivered', 'Bounced', 'Replied'], false);
-  applyDeliverabilityDropdown_(sheet.getRange('J2:J5000'), ['Hard', 'Soft'], false);
+  applyDeliverabilityDropdown_(sheet.getRange('D2:D'), ['Gmail', 'Microsoft 365'], false);
+  applyDeliverabilityDropdown_(sheet.getRange('F2:F'), ['Sent', 'Delivered', 'Bounced', 'Replied'], false);
+  applyDeliverabilityDropdown_(sheet.getRange('J2:J'), ['Hard', 'Soft'], false);
 
-  sheet.getRange('G2:G5000').setNumberFormat('yyyy-mm-dd hh:mm:ss');
-  sheet.getRange('I2:I5000').setNumberFormat('@');
+  sheet.getRange('G2:G').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  sheet.getRange('I2:I').setNumberFormat('@');
 
   sheet.setColumnWidth(1, 210);
   sheet.setColumnWidth(2, 140);
@@ -482,8 +484,51 @@ function setupEmailEventsTab_(ss) {
 }
 
 /**
- * Creates/refreshes the "Email Deliverability" Dashboard tab, all formulas,
- * dynamic Client & Campaign filter dropdowns, and 3 embedded charts.
+ * Checks whether "Email Deliverability" already uses the unbounded dynamic ranges,
+ * filtered latest-event timestamp, 3 charts, and Count Reconciliation panel;
+ * automatically upgrades legacy $1000-capped sheets while preserving B3/D3 filters.
+ */
+function ensureDeliverabilityDashboardCurrent_(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!spreadsheet) return null;
+
+  const dash = spreadsheet.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
+  if (!dash) {
+    return setupEmailDeliverabilityDashboardTab_(spreadsheet);
+  }
+
+  let needsUpgrade = false;
+  try {
+    const reconTitle = String(dash.getRange('A82').getValue() || '').trim().toUpperCase();
+    const reconFormula = String(dash.getRange('D89').getFormula() || '').trim();
+    const fA7 = String(dash.getRange('A7').getFormula() || '');
+    const fI1 = String(dash.getRange('I1').getFormula() || '');
+    const fB6 = String(dash.getRange('B6').getFormula() || '');
+    const fB11 = String(dash.getRange('B11').getFormula() || '');
+
+    if (reconTitle.indexOf('COUNT RECONCILIATION') < 0 || !reconFormula) {
+      needsUpgrade = true;
+    } else if (/1000\b/.test(fA7) || /1000\b/.test(fI1) || /1000\b/.test(fB6) || /1000\b/.test(fB11)) {
+      needsUpgrade = true;
+    } else if (fI1.indexOf('MAXIFS') < 0) {
+      needsUpgrade = true;
+    } else if (dash.getCharts().length < 3) {
+      needsUpgrade = true;
+    }
+  } catch (e) {
+    needsUpgrade = true;
+  }
+
+  if (needsUpgrade) {
+    return setupEmailDeliverabilityDashboardTab_(spreadsheet);
+  }
+  return dash;
+}
+
+/**
+ * Creates/refreshes the "Email Deliverability" Dashboard tab, all dynamic formulas
+ * (unbounded EmailEvents!...$2:$... ranges), dynamic Client & Campaign filter dropdowns,
+ * Count Reconciliation section (Rows 82-89), and 3 embedded charts.
  */
 function setupEmailDeliverabilityDashboardTab_(ss) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -502,15 +547,21 @@ function setupEmailDeliverabilityDashboardTab_(ss) {
     sheet.removeChart(existingCharts[i]);
   }
 
-  sheet.getRange('A1:J85').breakApart();
-  sheet.getRange('A1:J85').clearContent().clearFormat();
+  sheet.clearConditionalFormatRules();
+  sheet.getRange('A1:J95').breakApart();
+  sheet.getRange('A1:J95').clearContent().clearFormat();
 
-  // 1. Title Banner (Row 1)
+  // 1. Title Banner (Row 1) — Filter-aware Latest Event Timestamp across all rows in EmailEvents!G2:G
   sheet.getRange('A1:G1').merge();
   sheet.getRange('A1').setValue('📊 EMAIL PERFORMANCE & DELIVERABILITY DASHBOARD');
-  sheet.getRange('H1').setValue('Last Synced:');
+  sheet.getRange('H1').setValue('Latest Event:');
   sheet.getRange('I1:J1').merge();
-  sheet.getRange('I1').setFormula('=IFERROR(TEXT(MAX(EmailEvents!G2:G),"yyyy-mm-dd hh:mm"),"No Events Yet")');
+  sheet.getRange('I1').setFormula(
+    '=IF(AND($B$3="All Clients",$D$3="All Campaigns"),' +
+    'IF(COUNT(EmailEvents!G2:G)=0,"No Events Yet",TEXT(MAX(EmailEvents!G2:G),"yyyy-mm-dd hh:mm")),' +
+    'IFERROR(IF(MAXIFS(EmailEvents!G2:G,EmailEvents!B2:B,IF($B$3="All Clients","<>",$B$3),EmailEvents!C2:C,IF($D$3="All Campaigns","<>",$D$3))=0,"No Events Yet",' +
+    'TEXT(MAXIFS(EmailEvents!G2:G,EmailEvents!B2:B,IF($B$3="All Clients","<>",$B$3),EmailEvents!C2:C,IF($D$3="All Campaigns","<>",$D$3)),"yyyy-mm-dd hh:mm")),"No Events Yet"))'
+  );
   sheet.getRange('A1:J1')
     .setBackground('#174ea6')
     .setFontColor('#ffffff')
@@ -753,6 +804,90 @@ function setupEmailDeliverabilityDashboardTab_(ss) {
   sheet.getRange('B51:E80').setNumberFormat('0');
   sheet.getRange('A51:E80').setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
 
+  // 8. Section 4: Count Reconciliation (Rows 82-89 — EmailEvents vs. Report)
+  sheet.getRange('A82:J82').merge();
+  sheet.getRange('A82')
+    .setValue('COUNT RECONCILIATION (EMAILEVENTS VS. REPORT)')
+    .setFontWeight('bold')
+    .setFontColor('#ffffff')
+    .setBackground('#202124');
+
+  sheet.getRange('A83:C83').merge().setValue('Reconciliation Metric');
+  sheet.getRange('D83').setValue('Count / Row');
+  sheet.getRange('E83:J83').merge().setValue('Verification Details');
+  sheet.getRange('A83:J83')
+    .setFontWeight('bold')
+    .setFontColor('#174ea6')
+    .setBackground('#e8f0fe')
+    .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+
+  const reconRows = [
+    {
+      row: 84,
+      label: 'EmailEvents Last Populated Row',
+      valFormula: '=IFERROR(MAX(FILTER(ROW(EmailEvents!$A$2:$A),EmailEvents!$A$2:$A<>"")),1)',
+      noteFormula: '="Dynamic formulas scan EmailEvents row 2 through " & D84 & " (unbounded)"'
+    },
+    {
+      row: 85,
+      label: 'Total Events in EmailEvents (All Scopes)',
+      valFormula: '=COUNTIF(EmailEvents!$A$2:$A,"<>")',
+      noteFormula: '="All non-empty event rows across all clients & campaigns"'
+    },
+    {
+      row: 86,
+      label: 'Scoped Events in EmailEvents (Matching Filters)',
+      valFormula: '=IF(AND($B$3="All Clients",$D$3="All Campaigns"),COUNTIF(EmailEvents!$A$2:$A,"<>"),COUNTIFS(EmailEvents!$B$2:$B,IF($B$3="All Clients","<>",$B$3),EmailEvents!$C$2:$C,IF($D$3="All Campaigns","<>",$D$3),EmailEvents!$A$2:$A,"<>"))',
+      noteFormula: '="EmailEvents rows matching Client (" & $B$3 & ") & Campaign (" & $D$3 & ")"'
+    },
+    {
+      row: 87,
+      label: 'Report KPI Total (Sent + Delivered + Hard + Soft + Replied)',
+      valFormula: '=A7+C7+E7+G7+I7',
+      noteFormula: '="Delta vs Scoped EmailEvents: " & (D86-D87)'
+    },
+    {
+      row: 88,
+      label: 'Campaign Comparison Table Total (B15:F29)',
+      valFormula: '=SUM(B15:F29)',
+      noteFormula: '="Delta vs Report KPI Total: " & (D87-D88)'
+    },
+    {
+      row: 89,
+      label: 'Reconciliation Status',
+      valFormula: '=IF(AND(D86=D87,D87=D88),"RECONCILED","MISMATCH")',
+      noteFormula: '=IF(D89="RECONCILED","OK — All " & D86 & " scoped EmailEvents row(s) reflected in report (last row " & D84 & ").","WARNING — Scoped delta: " & (D86-D87) & " | Campaign table delta: " & (D87-D88) & " (check blank client/campaign/bounce_type or >15 campaigns).")'
+    }
+  ];
+
+  reconRows.forEach(function(item) {
+    sheet.getRange(item.row, 1, 1, 3).merge().setValue(item.label).setFontWeight('bold');
+    const valCell = sheet.getRange(item.row, 4);
+    valCell.setFormula(item.valFormula).setFontWeight('bold').setHorizontalAlignment('center');
+    if (item.row < 89) {
+      valCell.setNumberFormat('0');
+    }
+    sheet.getRange(item.row, 5, 1, 6).merge().setFormula(item.noteFormula);
+  });
+
+  sheet.getRange('A84:J89').setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
+
+  const reconPassRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenTextEqualTo('RECONCILED')
+    .setBackground('#e6f4ea')
+    .setFontColor('#137333')
+    .setBold(true)
+    .setRanges([sheet.getRange('D89')])
+    .build();
+  const reconFailRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenTextEqualTo('MISMATCH')
+    .setBackground('#fce8e6')
+    .setFontColor('#c5221f')
+    .setBold(true)
+    .setRanges([sheet.getRange('D89')])
+    .build();
+  sheet.setConditionalFormatRules([reconPassRule, reconFailRule]);
+
   sheet.setColumnWidth(1, 150);
   sheet.setColumnWidth(2, 145);
   sheet.setColumnWidth(3, 130);
@@ -766,7 +901,7 @@ function setupEmailDeliverabilityDashboardTab_(ss) {
   sheet.setColumnWidth(11, 24);
   sheet.setFrozenRows(3);
 
-  refreshDeliverabilityFilterDropdowns_(spreadsheet);
+  refreshDeliverabilityFilterDropdowns_(spreadsheet, '', '', { skipUpgradeCheck: true });
 
   const campChart = sheet.newChart()
     .asColumnChart()
@@ -813,13 +948,20 @@ function setupEmailDeliverabilityDashboardTab_(ss) {
 /**
  * Refreshes the Client Filter (B3) and Campaign Filter (D3) dropdowns on
  * "Email Deliverability" from existing Lists & Settings, Campaigns, and EmailEvents.
+ * Auto-upgrades legacy $1000-capped sheets unless options.skipUpgradeCheck is true.
  */
-function refreshDeliverabilityFilterDropdowns_(ss, extraClient, extraCampaign) {
+function refreshDeliverabilityFilterDropdowns_(ss, extraClient, extraCampaign, options) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!spreadsheet) return;
 
-  const dash = spreadsheet.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
+  const opts = options || {};
+  let dash = spreadsheet.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
   if (!dash) return;
+
+  if (!opts.skipUpgradeCheck) {
+    dash = ensureDeliverabilityDashboardCurrent_(spreadsheet);
+    if (!dash) return;
+  }
 
   const clientSet = {};
   const clients = ['All Clients'];
@@ -1056,7 +1198,7 @@ function normalizeDeliverabilityEventType_(rawType) {
 }
 
 /**
- * Identifies Pilot sandbox event rows so sandbox simulations never pollute live suppression lists.
+ * Identifies Pilot/test event rows so sandbox simulations never pollute live suppression lists.
  */
 function isPilotDeliverabilityEvent_(eventId, clientId, campaignId) {
   const eIdUp = String(eventId || '').trim().toUpperCase();
@@ -1064,8 +1206,11 @@ function isPilotDeliverabilityEvent_(eventId, clientId, campaignId) {
   const clientLow = String(clientId || '').trim().toLowerCase();
   return (
     eIdUp.indexOf('PILOT-') === 0 ||
+    eIdUp.indexOf(DELIVERABILITY_TEST_ID_PREFIX_) === 0 ||
     campUp.indexOf('PILOT-') === 0 ||
-    clientLow === 'pilot acme'
+    campUp === DELIVERABILITY_TEST_CAMPAIGN_ ||
+    clientLow === 'pilot acme' ||
+    clientLow === DELIVERABILITY_TEST_CLIENT_.toLowerCase()
   );
 }
 
@@ -1706,7 +1851,7 @@ function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
  * Phase 2: Performs all Gmail, Client Relay, and Microsoft 365 polling OUTSIDE ScriptLock
  *          using bounded timeoutSeconds, pagination, and a 250s runtime budget.
  * Phase 3: Re-acquires ScriptLock ONLY for deduplicated shared sheet writes, cursor updates,
- *          flush, and release.
+ *          dashboard upgrade/refresh, flush, and release.
  */
 function runEmailDeliverabilitySync_(silentMode, options) {
   let ui = null;
@@ -1750,7 +1895,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       inactiveClientsMap: inactiveClientsMap
     };
 
-    // Initialize deliverability sheets under short lock ONLY if missing/uninitialized
+    // Initialize or upgrade deliverability sheets under short lock
     const existingEventsSheet = ss.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
     const needsEventsInit = !existingEventsSheet || existingEventsSheet.getLastRow() === 0;
     const needsDashInit = !ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
@@ -3537,4 +3682,296 @@ function applyDeliverabilityDropdown_(range, items, allowInvalid) {
     .setAllowInvalid(allowInvalid === true)
     .build();
   range.setDataValidation(rule);
+}
+
+// ============================================================================
+// OVER-1000-ROW TEST FIXTURE & VERIFICATION SUITE
+// ============================================================================
+
+/**
+ * Generates deterministic EmailEvents fixture rows extending beyond row 1000.
+ * Rows after index 998 (spreadsheet rows > 1000) explicitly include Sent,
+ * Delivered, Hard Bounce, Soft Bounce, Replied, and the newest timestamp.
+ */
+function buildEmailEventsOver1000TestFixture_(clientName, campaignId, totalEventCount) {
+  const client = String(clientName || DELIVERABILITY_TEST_CLIENT_).trim();
+  const camp = String(campaignId || DELIVERABILITY_TEST_CAMPAIGN_).trim();
+  const count = Math.max(1010, Number(totalEventCount) || 1020);
+
+  const nowMs = Date.now();
+  const twoDaysAgoMs = nowMs - (48 * 60 * 60 * 1000);
+  const oneDayAgoMs = nowMs - (24 * 60 * 60 * 1000);
+  const earlierTodayMs = nowMs - (3 * 60 * 60 * 1000);
+  const newestDate = new Date(nowMs - 60000); // Newest timestamp lives on the final row (>1000)
+  newestDate.setSeconds(0, 0);
+
+  const rows = [];
+  let sent = 0;
+  let delivered = 0;
+  let hardBounces = 0;
+  let softBounces = 0;
+  let replied = 0;
+
+  for (let i = 0; i < count; i++) {
+    const seq = i + 1;
+    const isLastRow = (i === count - 1);
+    const isPost1000 = (i >= 999);
+    const mod = i % 10;
+
+    let eventType = 'Sent';
+    let bounceType = '';
+    let smtpCode = '250 2.0.0';
+    let reason = 'Over-1000 fixture send #' + seq;
+
+    if (isLastRow) {
+      eventType = 'Replied';
+      smtpCode = '';
+      reason = 'Over-1000 fixture newest reply #' + seq;
+    } else if (mod === 0 || mod === 1 || mod === 2 || mod === 3) {
+      eventType = 'Sent';
+    } else if (mod === 4 || mod === 5 || mod === 6) {
+      eventType = 'Delivered';
+      reason = 'Over-1000 fixture delivered #' + seq;
+    } else if (mod === 7) {
+      eventType = 'Bounced';
+      bounceType = 'Hard';
+      smtpCode = '550 5.1.1';
+      reason = '550 5.1.1 Over-1000 fixture hard bounce #' + seq;
+    } else if (mod === 8) {
+      eventType = 'Bounced';
+      bounceType = 'Soft';
+      smtpCode = '451 4.7.1';
+      reason = '451 4.7.1 Over-1000 fixture soft bounce #' + seq;
+    } else {
+      eventType = 'Replied';
+      smtpCode = '';
+      reason = 'Over-1000 fixture reply #' + seq;
+    }
+
+    let eventDate;
+    if (isLastRow) {
+      eventDate = newestDate;
+    } else if (isPost1000) {
+      eventDate = new Date(earlierTodayMs + ((i - 999) * 1000));
+    } else if (i >= 500) {
+      eventDate = new Date(oneDayAgoMs + ((i - 500) * 1000));
+    } else {
+      eventDate = new Date(twoDaysAgoMs + (i * 1000));
+    }
+
+    if (eventType === 'Sent') sent++;
+    else if (eventType === 'Delivered') delivered++;
+    else if (eventType === 'Bounced' && bounceType === 'Hard') hardBounces++;
+    else if (eventType === 'Bounced') softBounces++;
+    else if (eventType === 'Replied') replied++;
+
+    rows.push([
+      DELIVERABILITY_TEST_ID_PREFIX_ + ('0000' + seq).slice(-5),
+      client,
+      camp,
+      (i % 2 === 0) ? 'Gmail' : 'Microsoft 365',
+      '<test-msg-' + seq + '@fixture.example.com>',
+      eventType,
+      eventDate,
+      'fixture-' + seq + '@example.com',
+      smtpCode,
+      bounceType,
+      reason
+    ]);
+  }
+
+  return {
+    rows: rows,
+    expected: {
+      total: count,
+      sent: sent,
+      delivered: delivered,
+      hardBounces: hardBounces,
+      softBounces: softBounces,
+      replied: replied,
+      latestDate: newestDate
+    }
+  };
+}
+
+/**
+ * Seeds a 1,020-row fixture into "EmailEvents" and sets "Email Deliverability"
+ * filters to the test client/campaign so values beyond row 1000 can be inspected.
+ */
+function seedDeliverabilityOver1000Fixture(totalEventCount) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!ss) throw new Error('No active spreadsheet found.');
+
+  cleanupDeliverabilityOver1000Fixture();
+  const eventsSheet = setupEmailEventsTab_(ss);
+  const dash = ensureDeliverabilityDashboardCurrent_(ss);
+
+  const fixture = buildEmailEventsOver1000TestFixture_(
+    DELIVERABILITY_TEST_CLIENT_,
+    DELIVERABILITY_TEST_CAMPAIGN_,
+    totalEventCount || 1020
+  );
+
+  const startRow = eventsSheet.getLastRow() + 1;
+  eventsSheet.getRange(startRow, 7, fixture.rows.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  eventsSheet.getRange(startRow, 9, fixture.rows.length, 1).setNumberFormat('@');
+  eventsSheet.getRange(startRow, 1, fixture.rows.length, EMAIL_EVENTS_HEADERS.length).setValues(fixture.rows);
+
+  syncDeliverabilityTabFilters_(ss, DELIVERABILITY_TEST_CLIENT_, DELIVERABILITY_TEST_CAMPAIGN_);
+  SpreadsheetApp.flush();
+
+  return {
+    startRow: startRow,
+    endRow: startRow + fixture.rows.length - 1,
+    expected: fixture.expected,
+    dashboard: dash
+  };
+}
+
+/**
+ * Removes all rows added by seedDeliverabilityOver1000Fixture() and restores filters.
+ */
+function cleanupDeliverabilityOver1000Fixture(restoreClient, restoreCampaign) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!ss) return 0;
+
+  const eventsSheet = ss.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
+  let removed = 0;
+
+  if (eventsSheet && eventsSheet.getLastRow() > 1) {
+    const lastR = eventsSheet.getLastRow();
+    const rows = eventsSheet.getRange(2, 1, lastR - 1, EMAIL_EVENTS_HEADERS.length).getValues();
+    const kept = rows.filter(function(r) {
+      const eId = String(r[0] || '').trim().toUpperCase();
+      const cid = String(r[2] || '').trim().toUpperCase();
+      return eId.indexOf(DELIVERABILITY_TEST_ID_PREFIX_) !== 0 && cid !== DELIVERABILITY_TEST_CAMPAIGN_;
+    });
+
+    removed = rows.length - kept.length;
+    if (removed > 0) {
+      eventsSheet.getRange(2, 1, lastR - 1, EMAIL_EVENTS_HEADERS.length).clearContent();
+      if (kept.length > 0) {
+        eventsSheet.getRange(2, 1, kept.length, EMAIL_EVENTS_HEADERS.length).setValues(kept);
+      }
+      const trimStart = Math.max(1001, kept.length + 101);
+      const maxRows = eventsSheet.getMaxRows();
+      if (maxRows >= trimStart) {
+        eventsSheet.deleteRows(trimStart, maxRows - trimStart + 1);
+      }
+    }
+  }
+
+  const dash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
+  if (dash) {
+    const targetClient = String(restoreClient || 'All Clients').trim() || 'All Clients';
+    const targetCamp = String(restoreCampaign || 'All Campaigns').trim() || 'All Campaigns';
+    refreshDeliverabilityFilterDropdowns_(ss, targetClient, targetCamp);
+    dash.getRange('B3').setValue(targetClient);
+    dash.getRange('D3').setValue(targetCamp);
+  }
+  SpreadsheetApp.flush();
+  return removed;
+}
+
+/**
+ * Self-verifying test for >1000-row EmailEvents processing, dynamic KPI/chart
+ * ranges, latest-event timestamp, and Count Reconciliation.
+ * Pass keepFixture = true only if you want to leave the 1,020 test rows in the sheet.
+ */
+function testDeliverabilityBeyondRow1000(keepFixture) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!ss) throw new Error('No active spreadsheet found.');
+
+  const existingDash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
+  const prevClient = existingDash ? String(existingDash.getRange('B3').getValue() || 'All Clients').trim() : 'All Clients';
+  const prevCamp = existingDash ? String(existingDash.getRange('D3').getValue() || 'All Campaigns').trim() : 'All Campaigns';
+
+  function assertEq(label, actual, expectedVal) {
+    if (actual !== expectedVal) {
+      throw new Error('Deliverability >1000 test failed [' + label + ']: expected "' + expectedVal + '", got "' + actual + '".');
+    }
+  }
+
+  try {
+    const seeded = seedDeliverabilityOver1000Fixture(1020);
+    const dash = seeded.dashboard;
+    const exp = seeded.expected;
+    const tz = (typeof ss.getSpreadsheetTimeZone === 'function')
+      ? ss.getSpreadsheetTimeZone()
+      : Session.getScriptTimeZone();
+
+    const actualSent = Number(dash.getRange('A7').getValue());
+    const actualDelivered = Number(dash.getRange('C7').getValue());
+    const actualHard = Number(dash.getRange('E7').getValue());
+    const actualSoft = Number(dash.getRange('G7').getValue());
+    const actualReplied = Number(dash.getRange('I7').getValue());
+    const actualLatest = String(dash.getRange('I1').getDisplayValue() || '').trim();
+    const expectedLatest = Utilities.formatDate(exp.latestDate, tz, 'yyyy-MM-dd HH:mm');
+
+    assertEq('endRow > 1000', seeded.endRow > 1000, true);
+    assertEq('KPI Sent (A7)', actualSent, exp.sent);
+    assertEq('KPI Delivered (C7)', actualDelivered, exp.delivered);
+    assertEq('KPI Hard Bounces (E7)', actualHard, exp.hardBounces);
+    assertEq('KPI Soft Bounces (G7)', actualSoft, exp.softBounces);
+    assertEq('KPI Replied (I7)', actualReplied, exp.replied);
+    assertEq('Latest Event Timestamp (I1)', actualLatest, expectedLatest);
+
+    // Verify Campaign Comparison table & chart range (B15:F29) includes post-1000 rows
+    const campRowTotals = dash.getRange('B15:F15').getValues()[0];
+    assertEq('Campaign Sent (B15)', Number(campRowTotals[0]), exp.sent);
+    assertEq('Campaign Delivered (C15)', Number(campRowTotals[1]), exp.delivered);
+    assertEq('Campaign Hard (D15)', Number(campRowTotals[2]), exp.hardBounces);
+    assertEq('Campaign Soft (E15)', Number(campRowTotals[3]), exp.softBounces);
+    assertEq('Campaign Replied (F15)', Number(campRowTotals[4]), exp.replied);
+
+    // Verify SMTP Bounce Chart range (B33:B47) & Daily Volume Chart range (B51:E80)
+    const smtpSum = dash.getRange('B33:B47').getValues().reduce(function(acc, r) {
+      return acc + (Number(r[0]) || 0);
+    }, 0);
+    assertEq('SMTP Bounce Distribution Total (B33:B47)', smtpSum, exp.hardBounces + exp.softBounces);
+
+    const dailySums = dash.getRange('B51:E80').getValues().reduce(function(acc, r) {
+      acc.sent += Number(r[0]) || 0;
+      acc.delivered += Number(r[1]) || 0;
+      acc.bounced += Number(r[2]) || 0;
+      acc.replied += Number(r[3]) || 0;
+      return acc;
+    }, { sent: 0, delivered: 0, bounced: 0, replied: 0 });
+    assertEq('Daily Sent Total (B51:B80)', dailySums.sent, exp.sent);
+    assertEq('Daily Delivered Total (C51:C80)', dailySums.delivered, exp.delivered);
+    assertEq('Daily Bounced Total (D51:D80)', dailySums.bounced, exp.hardBounces + exp.softBounces);
+    assertEq('Daily Replied Total (E51:E80)', dailySums.replied, exp.replied);
+
+    // Verify Maintained Last Row & Count Reconciliation panel (Rows 84-89)
+    const reconLastRow = Number(dash.getRange('D84').getValue());
+    const reconScoped = Number(dash.getRange('D86').getValue());
+    const reconReportTotal = Number(dash.getRange('D87').getValue());
+    const reconCampTableTotal = Number(dash.getRange('D88').getValue());
+    const reconStatus = String(dash.getRange('D89').getValue() || '').trim();
+
+    assertEq('Reconciliation Last Row >= 1021', reconLastRow >= 1021, true);
+    assertEq('Reconciliation Scoped Events (D86)', reconScoped, exp.total);
+    assertEq('Reconciliation Report Total (D87)', reconReportTotal, exp.total);
+    assertEq('Reconciliation Campaign Total (D88)', reconCampTableTotal, exp.total);
+    assertEq('Reconciliation Status (D89)', reconStatus, 'RECONCILED');
+
+    // Verify sidebar query API matches the exact same totals
+    const apiMetrics = queryEmailDeliverabilityMetrics(DELIVERABILITY_TEST_CLIENT_, DELIVERABILITY_TEST_CAMPAIGN_);
+    assertEq('queryEmailDeliverabilityMetrics.sent', apiMetrics.sent, exp.sent);
+    assertEq('queryEmailDeliverabilityMetrics.delivered', apiMetrics.delivered, exp.delivered);
+    assertEq('queryEmailDeliverabilityMetrics.hardBounces', apiMetrics.hardBounces, exp.hardBounces);
+    assertEq('queryEmailDeliverabilityMetrics.softBounces', apiMetrics.softBounces, exp.softBounces);
+    assertEq('queryEmailDeliverabilityMetrics.replied', apiMetrics.replied, exp.replied);
+    assertEq('queryEmailDeliverabilityMetrics.lastEventAt', apiMetrics.lastEventAt, expectedLatest);
+
+    const passMsg = 'PASS: Verified ' + exp.total + ' EmailEvents rows (ending at row ' + reconLastRow +
+      ') across KPIs, Latest Event (' + actualLatest + '), 3 chart tables, Count Reconciliation (' +
+      reconStatus + '), and queryEmailDeliverabilityMetrics().';
+    Logger.log(passMsg);
+    return { success: true, message: passMsg, expected: exp };
+  } finally {
+    if (keepFixture !== true) {
+      cleanupDeliverabilityOver1000Fixture(prevClient, prevCamp);
+    }
+  }
 }
