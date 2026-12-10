@@ -1,128 +1,135 @@
 # AI PROSPECTING STUDIO + PERSONA MAPPER (v2.0)
-## Software Development & Architecture Brief
+## Project Brief & System Overview
 
 **Project:** AI Prospecting Studio + Persona Mapper  
-**Version:** 2.0 (Multi-Client Production, B2B Enrichment & Email Deliverability)  
+**Version:** 2.0 (Multi-Client Production, B2B Enrichment & Closed-Loop Email Deliverability)  
 **Repository:** [https://github.com/growthtarget/ai-prospecting-studio](https://github.com/growthtarget/ai-prospecting-studio)  
-**Stack:** Google Sheets (15 Synchronized Tabs) + Google Apps Script (`V8`) + Standalone `ClientGmailRelay.gs` (`v2.4`)  
-**Technical Implementation Reference:** `Master_File_Architecture_Map.md` *(for file-by-file module details, exact tab/column schemas, internal property keys, and unit pricing tables)*
+**Platform:** Google Sheets + Google Apps Script (`V8`) + Standalone `ClientGmailRelay.gs` (`v2.4`)  
+**Reference Guides:**
+* **`Master_File_Architecture_Map.md`** — Full module-by-module code map, all 15 Google Sheet tab/column schemas, Script Property keys, unit pricing, timeouts, and technical data-flow diagram.
+* **`ClientWorkspaceGmailRelay.md`** — Setup and upgrade instructions for connecting an external client's own Google Workspace mailbox (`v2.4`).
 
 ---
 
-## 1. Purpose & Core Working Principles
+## 1. What the Tool Does
 
-**AI Prospecting Studio + Persona Mapper (v2.0)** is an autonomous, multi-client B2B outbound prospecting, persona mapping, email verification, outreach dispatch, and deliverability tracking system built on Google Sheets and Google Apps Script.
+**AI Prospecting Studio + Persona Mapper (v2.0)** is an autonomous, multi-client B2B outbound prospecting, persona research, email verification, outreach dispatch, and deliverability tracking workspace built directly inside Google Sheets.
 
-It is engineered around six foundational working principles:
-
-1. **Truth-First Grounding (Anti-Hallucination):** Decision-makers, company profiles, and LinkedIn URLs must be backed by live Search API results, verified B2B database records, or grounded AI search citations. Unverified names, generic role placeholders, and fabricated URLs are discarded before outreach or enrichment spend occurs.
-2. **Non-Overlapping Capability-Adaptive Pipelines:** Search APIs, B2B databases, email verifiers, and AI models coordinate rather than duplicate work. When an upstream Search API or B2B lookup already returns live candidates/context, redundant AI web-search grounding is automatically switched off; when external search is absent or exhausted, AI grounding steps in automatically.
-3. **Zero Double-Verification & Cheapest-First Waterfall:** Contact discovery prioritizes `$0.00` domain-pattern memory and explicit B2B verification flags before paying for separate verification or higher-cost enrichment providers.
-4. **Fail-Closed Multi-Client Isolation:** Agency (`Growth Target`) and external clients (e.g., `eValuater`) are strictly isolated across API credentials, spend limits, mailbox dispatch, and native sheet filters—with zero cross-client fallback.
-5. **Bounded Execution & Atomic Concurrency:** Every external HTTP call, AI request, and batch job operates under strict timeouts and runtime cutoffs well inside Apps Script's `360s` limit. Shared spreadsheet writes and budget accounting use short lock checkpoints and leases so slow network operations never block concurrent jobs.
-6. **Graceful Degradation (Never Halt on Optional Tools):** Exhausted or unconfigured Search, B2B DB, or Email Verifier integrations circuit-break cleanly mid-run, alert the operator, and route around the gap without crashing the campaign.
+From a single sidebar Control Panel and spreadsheet menu, an agency team can manage multiple isolated client workspaces (`Growth Target` plus any number of external clients), discover qualified target accounts, review and approve companies, map real decision-makers with verified work emails, stage or send compliant outreach from the client's own mailbox or sequencer, and track deliveries, bounces, replies, and opt-outs automatically.
 
 ---
 
-## 2. Non-Negotiable Architecture Rules & Guardrails
+## 2. Core Design Principles
 
-* **Locked Schemas (Zero Schema Mutations):** `Campaign Configuration` (38 vertical parameters) and `Campaigns` (28 columns) are permanently locked. Extended campaign attributes (`searchProvider`, `searchEndpoint`, `b2bDbProvider`, `b2bDbEndpoint`, `senderEmail`, `replyToEmail`, `presetNeed`) live exclusively inside `Campaigns` Col AA (`Campaign Config JSON`). *(See `Master_File_Architecture_Map.md` for all 15 tab schemas.)*
-* **Strict Credential Security:**
-  * Raw API keys, relay secrets, and Microsoft Entra credentials reside **only** in server-side encrypted Apps Script **Script Properties**—never in Google Sheets cells, `UserProperties`, or client-side HTML.
-  * `Agent Settings` displays non-secret status indicators (`"Configured in Script Properties (Protected)"`), and all secret readers reject placeholder strings (`PASTE_`, `Configured in Script Properties`, `Protected`).
-  * **Access Governance:** Google Sheet **Editor** access must be restricted strictly to trusted agency administrators (because Editors can inspect Script Properties). Local `Growth Target` operations should run in a dedicated Chrome Profile signed in **only** with the agency Workspace account.
-* **Strict Data Validation Compliance:** Automated writes to dropdown-controlled columns (`Review Status`, `Send Status`, `Dispatch Mode`, `Client / Owner`, `Email Verification Status`, `ESG Reporting Maturity`, `eValuater Solution Fit`, `EmailEvents` enums, etc.) must strictly match predefined allowed values.
-* **Leased Concurrency & Lock Discipline:** Long-running outreach and deliverability polling jobs coordinate via expiring runtime leases outside `ScriptLock`. `ScriptLock` is acquired only for brief, atomic read/write checkpoints—never across sleeps or external `UrlFetchApp`/`GmailApp` calls.
-* **Intentional Hard-Stop Boundaries:** A pipeline halts **only** when (a) campaign or client ownership is unresolved/mismatched (fail-closed), (b) the client's **Primary AI key** is missing, or (c) the client's **`DAILY_SPEND_CAP_USD`** hard cap is reached.
+1. **Truth-First Grounding (Anti-Hallucination & Zero Boilerplate):** Companies, decision-makers, and LinkedIn profiles must be backed by live B2B records, Search API results, or grounded AI citations. Enabled research fields extract strictly company-specific facts (`'Not found'` when evidence is absent, `'N/A'` when a dimension is disabled)—never copying campaign targeting criteria or generic boilerplate into company records or outreach copy.
+2. **Two-Stage Human-in-the-Loop Control:** Automation pauses intentionally at two review checkpoints: operators accept qualified companies before Persona Mapping runs, and operators approve verified contacts in the queue before drafts or live emails are dispatched.
+3. **Non-Overlapping Capability Handoffs:** Search APIs, B2B databases, email verifiers, and AI models coordinate rather than duplicate work. When upstream Search APIs or B2B lookups already return live candidates/context, redundant AI web-search grounding is switched off automatically; when external search is absent or exhausted, AI grounding steps in automatically.
+4. **Cheapest-First Waterfall & Zero Double-Verification:** Contact discovery prioritizes `$0.00` workbook domain-pattern memory and existing B2B verification flags before paying for separate SMTP verification or higher-cost enrichment providers.
+5. **Fail-Closed Multi-Client Isolation:** Agency (`Growth Target`) and external clients are strictly isolated across API credentials, spend caps, suppression scopes, mailbox dispatch, and native sheet filters—with zero cross-client fallback.
+6. **Graceful Degradation & Bounded Execution:** Exhausted or unconfigured Search, B2B DB, or Email Verifier tools circuit-break cleanly mid-run, alert the operator, and continue via fallback without crashing the campaign. Runs use batch limits, runtime cutoffs, and short atomic locks so work pauses cleanly inside Google Apps Script limits.
 
 ---
 
-## 3. Agent Workflows
+## 3. How the Tool Functions with API Providers
 
-### Agent 1: Target Company Discovery (`CompanyDiscovery.js`)
-Agent 1 sources and qualifies ICP accounts matching target geographies, industries, employee headcount, lookback window (`6 / 12 / 24` months), keywords, and either ESG/Compliance drivers or manual Pain-Point Presets. **Agent 1 never performs Email Verification.**
+The system separates intelligence, enrichment, verification, and outreach across **five pluggable provider layers** configured per campaign in the Control Panel:
 
-* **Stage 0 — Pre-Flight & Suppression Gate:** Verifies fail-closed client ownership, checks O(1) budget capacity and the Primary AI key before spending external credits, loads active domain exclusions from `Lists & Settings`, and executes `$0.00` pre-run Search/B2B credit health checks.
-* **Stage 1 — Optional B2B Account Sourcing:** Queries `Apollo.io` (`$0.00` search), `Hunter.io` (`$0.00` discover), `People Data Labs` (with pre-fetch budget reservation), `Auto Waterfall`, or `Custom HTTPS`, filtering out existing campaign accounts and suppressed domains immediately.
-* **Stage 2 — Optional Search API Trigger & Gap Discovery:** Runs `1–2` Free-Tier-safe `site:` / keyword queries (never `@domain` search operators) to capture recent trigger URLs or fill ICP gaps.
-* **Stage 3 — Non-Overlapping AI Evaluation:** Invokes Primary AI (Gemini or OpenAI) once per batch with bounded runtime (`220s` ceiling) and safe JSON fence extraction. Automatically sets `enableWebSearch: false` if the Search API returned live results, or `enableWebSearch: true` as a fallback when Search is `None`, empty, or exhausted.
-* **Stage 4 — Persistence & Deduplication:** Merges B2B firmographics, enforces `Discovery Limit` and Scenario B campaign-scoped deduplication (plus parent/subsidiary checks), and writes validated records to `Company Database`, `Company Intelligence`, `Research Evidence`, and `Execution Logs`.
+| Provider Layer | Supported Options | How the System Uses It |
+| :--- | :--- | :--- |
+| **1. Primary AI** *(Required)* | **Google Gemini** (`Gemini 4` & `3.x` cascade), **OpenAI** (`gpt-4o`, `4.1`, `o`-series) | Evaluates and scores companies/personas, synthesizes triggers, drafts peer-to-peer outreach, and supplies Search Grounding / Web Search when no external Search API returned candidates. |
+| **2. Search API** *(Optional)* | **Serper.dev**, **SearchAPI.io**, **SerpApi**, **Custom HTTPS**, or **None (AI Grounding Only)** | Runs compact Google queries for company trigger evidence, LinkedIn profiles, leadership pages, and published `@domain` email clues—turning off redundant AI web search on hit. |
+| **3. B2B Database** *(Optional)* | **Apollo.io**, **Hunter.io**, **People Data Labs**, **Auto Waterfall (`Apollo -> Hunter -> PDL`)**, **Custom HTTPS**, or **None** | Sources real ICP companies (`Apollo` / `Hunter` `$0.00` search before `PDL`) and enriches decision-maker emails (trusting `Apollo verified` / `Hunter valid` without re-verifying). |
+| **4. Email Verifier** *(Optional)* | **ZeroBounce**, **MillionVerifier**, **NeverBounce**, **Custom HTTPS**, or **None** | Verifies pattern-matched or unverified emails once before outreach. Verified `invalid` addresses are auto-rejected and suppressed; without a verifier, unconfirmed guesses hold safely as `unverified`. |
+| **5. Email Dispatch & Tracking** | **Workspace Gmail** (`Drafts Only` / `Direct Send` — local or `ClientGmailRelay.gs v2.4`), **Microsoft 365** (`Drafts Only` / `Direct Send`), **Smartlead**, **Instantly**, **Custom Webhook** | Creates drafts or sends approved emails from the client's own mailbox/sequencer with CASL opt-out footers, then polls for manual draft sends, deliveries, bounces, and replies. |
 
-### Agent 2: Capability-Adaptive Persona Mapper (`PersonaMapper.js`)
-Agent 2 discovers human decision-makers, scores company/persona fit, and acquires verified work emails across a 5-stage funnel inside a `250s` batch cutoff (`15s` AI buffer):
+### Capability Adaptation Across Client Tool Stacks
+Every client can bring their own mix of tools—the workflow adapts automatically across all 8 combinations:
 
-* **Stage 0 — Capability & Budget Pre-Flight (`$0.00`):** Audits configured client keys (`AI`, `Search API`, `B2B DB`, `Email Verifier`), verifies ownership fail-closed, and validates daily USD budget headroom.
-* **Stage 1 — Multi-Source Candidate Discovery:**
-  * **Search API:** Runs Free-Tier-safe `site:linkedin.com/in` and `site:domain` queries (extracting published `@domain` clues from snippets).
-  * **B2B Discovery:** Uses `Apollo.io` `0`-credit search to detect title/`has_email` matches (unlocking top 1–2 profiles when no Search API is active), or `Hunter.io` domain search when Search is `None` and Apollo is absent.
-  * **Non-Overlapping AI Handoff:** Disables AI web search (`enableWebSearch: false`) whenever Stage 1 already found real named candidates; enables Gemini Search Grounding or OpenAI `web_search` when Stage 1 returned none, scoring both Gemini and OpenAI grounded citations as `'High'` evidence.
-* **Stage 2 — Anti-Hallucination & Pre-Spend Filtering (`$0.00`):** Drops placeholder role names, strips unverified/search/404 LinkedIn URLs, skips already-mapped companies, deduplicates across LinkedIn/email/`Name + Company`, blocks personal/role-based/suppressed emails, and rejects stale B2B employer mismatches before spending paid enrichment or verification credits.
-* **Stages 3 & 4 — Cost-Ordered Contact Waterfall:**
-  1. **Pre-Enriched Stage 1 B2B Match:** Reused at `$0` extra cost (skips Verifier if B2B-verified).
-  2. **Published Email or Domain-Pattern Memory (`$0.00`) + Active Verifier:** Checks learned domain formats from prior workbook leads first; if `valid`/`catch-all`/`risky`, **skips B2B DB**.
-  3. **Optional B2B Contact DB (`Apollo -> Hunter -> PDL` or `Custom HTTPS`):** Used only if Step 2 did not confirm a valid email. Explicitly verified matches (`Apollo verified` / `Hunter valid` or `accept_all`) **skip the Email Verifier**; unverified/PDL matches verify once if a Verifier is active, or hold safely as `risky` / `Needs Review`.
-  4. **Pattern Fallback + Verifier:** Tests 1 alternate corporate pattern on healthy-MX domains if the first pattern fails; verified `invalid` addresses are auto-rejected and auto-suppressed into `Lists & Settings`. Without a Verifier, unconfirmed guesses hold safely as `unverified` / `Needs Review` and are never auto-sent.
-* **Stage 5 — Persistence & Rescue:** Updates `Company Intelligence`, `Persona Leads`, `Prospect Review Queue`, and `Research Evidence`. Operators can also manually fix emails in the queue and run **`🔎 Verify Selected Prospect Emails`** to rescue and unblock valid rows across both `Prospect Review Queue` and `Persona Leads`.
-
-#### Capability Adaptation Matrix (All 8 Client Tool Stacks)
-
-| Client Tool Stack | Candidate Discovery (Stage 1) | Email Lookup & Verification (Stages 3–4) | Safeguard When Unverified |
+| Client Tool Stack | Candidate Discovery | Email Lookup & Verification | Built-In Safeguard |
 | :--- | :--- | :--- | :--- |
-| **1. Search + B2B + Verifier** | Search API + Apollo `0`-credit signal | Pattern Memory + Verifier on 2nd+ contacts; B2B DB on 1st (skips Verifier if B2B verified) | Verified `invalid` auto-rejected & suppressed |
-| **2. Search + Verifier** *(e.g., Growth Target)* | Search API (`enableWebSearch: false` on hit; AI fallback on empty) | Published / Pattern Memory + Verifier + 1-retry alternate pattern | Verified `invalid` auto-rejected |
-| **3. Search + B2B** *(No Verifier)* | Search API + AI (`enableWebSearch: false` on hit) | B2B DB (trusts `Apollo verified` / `Hunter valid`) | Non-verified held as `unverified` / `Needs Review` |
+| **1. Search + B2B + Verifier** | Search API + Apollo `0`-credit signal | Pattern Memory + Verifier on repeat contacts; B2B DB when needed (skips Verifier if B2B-verified) | Verified `invalid` auto-rejected & suppressed |
+| **2. Search + Verifier** *(e.g., Growth Target)* | Search API (AI grounding off on hit; AI fallback on empty) | Published / Pattern Memory + Verifier + 1-retry alternate pattern | Verified `invalid` auto-rejected |
+| **3. Search + B2B** *(No Verifier)* | Search API + AI (grounding off on hit) | B2B DB (trusts `Apollo verified` / `Hunter valid`) | Non-verified held as `unverified` / `Needs Review` |
 | **4. B2B + Verifier** *(No Search)* | Apollo `0`-cr / Hunter Domain Search / AI Grounding | B2B DB (skips Verifier if verified; verifies guessed/PDL once) | Pattern fallback checked via Verifier |
 | **5. Search Only** | Search API | Published email or Pattern Match | Held safely as `unverified` / `Needs Review` |
 | **6. B2B Only** | Apollo `0`-cr / Hunter Domain Search / AI Grounding | B2B DB (`Apollo verified` / `Hunter valid` ready; PDL/guessed held) | Unverified guesses never auto-approved |
-| **7. Verifier Only** | AI Search Grounding + `Research Evidence` | Pattern Memory + Verifier + 1-retry alternate pattern | Verified `invalid` auto-rejected |
-| **8. AI Only** *(Minimal / Sandbox)* | AI Search Grounding + `Research Evidence` | Pattern Memory / Pattern Match | Held safely as `unverified` / `Needs Review` |
+| **7. Verifier Only** | AI Search Grounding + Evidence | Pattern Memory + Verifier + 1-retry alternate pattern | Verified `invalid` auto-rejected |
+| **8. AI Only** *(Minimal / Sandbox)* | AI Search Grounding + Evidence | Pattern Memory / Pattern Match | Held safely as `unverified` / `Needs Review` |
+
+### Built-In Cost & Reliability Guardrails
+* **`$0.00` Connection & Budget Dry-Run Audit:** Before running a campaign, the Control Panel tests Budget, AI, Search API, B2B DB, Email Verifier, and Sender readiness read-only without spending AI or enrichment credits.
+* **Daily Spend Cap & Pre-Flight Holds:** Every client has a daily USD cap (`DAILY_SPEND_CAP_USD`), tracked via an O(1) daily spend ledger with atomic pre-flight budget reservations placed before paid requests.
+* **Out-of-Credits Auto-Bypass:** If a Search API, B2B DB, or Email Verifier hits `0` credits or HTTP `402`/quota exhaustion mid-run, the pipeline bypasses that tool for the rest of the run, logs a warning, emails a cooldown-protected alert, shows an amber banner in the Control Panel, and continues cleanly via fallback.
+* **Intentional Hard Stops Only:** A run halts only if (a) campaign/client ownership cannot be verified, (b) the client's Primary AI key is missing, or (c) the client's daily spend cap is reached.
+
+*(See `Master_File_Architecture_Map.md` for exact unit pricing, timeout ceilings, and reservation mechanics.)*
 
 ---
 
-## 4. Scoring & Qualification Model
+## 4. End-to-End Pipeline Workflow
 
-* **Company Opportunity Score (`0–100`):** Weighted across 6 configurable dimensions totaling `100%` (`ESG Reporting Relevance`, `Supply Chain Complexity`, `Sustainability Data Needs`, `Digital Transformation Relevance`, `Business Triggers`, and `Solution Fit`). Companies below `Min Company Score` (`80` default) or flagged `Disqualified - Direct Competitor` are excluded from outreach queuing.
-* **Persona Fit Score (`0–100`):** Fixed-weight evaluation (`25%` Decision Authority, `25%` Functional Relevance, `25%` Opportunity Connection, `15%` Recent Activity, `10%` Evidence Quality) filtered by `Minimum Persona Confidence` and `Min Persona Score` (`85` default).
-* **Outreach Priority Score (`0–100`) & Triage Tiers:** Blends configurable weights (defaults: `40%` Company Score + `35%` Persona Fit + `25%` Buying Signal) into **Tier 1 (`>= 80`)**, **Tier 2 (`60–79`)**, and **Tier 3 (`< 60`)**. Invalid, role-based, or suppressed contacts are auto-blocked from approval in `Prospect Review Queue`.
+### Step 1 — Agent 1: Target Company Discovery
+* **What it does:** Sources and scores ICP accounts matching target geography, industry, employee size, lookback window, keywords, and either ESG/Compliance toggles (`INCLUDE_*`) or manual Business Needs & Presets.
+* **How it works:**
+  1. Verifies client ownership, daily budget headroom, Primary AI key, domain suppressions, and `$0.00` Search/B2B credit health. *(Agent 1 never performs email verification.)*
+  2. Queries any configured B2B DB first, then runs compact Search API trigger queries, then invokes the Primary AI once per batch (batching safely up to `25` net-new companies per run without capping total campaign `Discovery Limit`).
+  3. Validates finite `0–100` scores, target headcount ranges, placeholder exclusions, and grounded evidence—logging claim-level citations to `Research Evidence`.
+  4. Writes qualified accounts as `Qualified` in `Company Database` while defaulting `Human Review Status` to `Pending` in `Company Intelligence` (keeping evidence `Verification Status` separate).
+
+### Step 2 — Human Company-Review Gate
+* **What it does:** Ensures an operator reviews Agent 1's discovered companies before Persona Mapping spends AI, Search, B2B, or Verifier credits on them.
+* **How it works:** Operators inspect newly discovered accounts in `Company Intelligence` or `Company Database` and set `Human Review Status = "Accepted"` (or select rows and click **🏢 Approve Selected Companies**). Agent 2 requires **both** `Company Database` `Status = "Qualified"` **and** `Company Intelligence` `Human Review Status = "Accepted"`, leaving `Verification Status` strictly for evidence grounding.
+
+### Step 3 — Agent 2: Persona Mapping & Cost-Ordered Email Waterfall
+* **What it does:** Finds real human decision-makers at accepted companies, scores company/persona/outreach priority (`Tier 1–3`), drafts personalized emails, and acquires verified work emails.
+* **How it works:**
+  1. Checks the two-field company gate and skips accounts still in a 30-day zero-persona cooldown.
+  2. Discovers real named executives via Search API, B2B Discovery, or grounded AI search—discarding generic role titles, unverified LinkedIn URLs, stale B2B employers, and duplicates.
+  3. Upgrades any `'Not found'` company intelligence cells when new verified facts are discovered, while strictly ignoring `'Not found'` / `'N/A'` fields when generating outreach hooks and email copy.
+  4. Resolves emails in cheapest-first order: pre-enriched Stage 1 B2B hit → `$0.00` Domain-Pattern Memory / published email + Verifier → B2B DB (`Apollo -> Hunter -> PDL`) → pattern fallback + 1-retry alternate pattern (or safe `unverified` hold). Verified `invalid` emails are auto-rejected and auto-suppressed.
+  5. Stages qualified leads in `Prospect Review Queue` with compliance provenance (`Jurisdiction` and `Lawful Basis / Provenance`). Operators can also edit bad emails directly in the queue and run **🔎 Verify Selected Prospect Emails** to rescue valid rows.
+
+### Step 4 — Human Lead Review & Safe Outreach Dispatch
+* **What it does:** Protects mailbox reputation by enforcing approval guardrails, fresh verification checks, duplicate-send locks, and client-scoped limits before creating drafts or sending live emails.
+* **How it works:**
+  1. **Guarded Approval:** Queue approval automatically blocks `invalid`, `unverified`/blank, suppressed, or role-based emails and asks for confirmation on `catch-all` / `risky` rows.
+  2. **90-Day Email Verification Gate:** Before dispatching, the sender checks that each approved row's email verification is still valid and within **90 days**—pausing unverified or expired rows safely without permanently suppressing them.
+  3. **Leased Dispatch & Ambiguous-Error Protection:** Runs under a batch lease and pre-dispatch in-flight reservation so overlapping runs cannot double-send. Definite pre-send rejections mark `Draft Failed`; ambiguous network/timeout/`5xx` errors leave `Send Status` untouched and write **`DO NOT AUTO-RETRY:`** so the mailbox is checked before retrying.
+  4. **Client-Scoped Sending & CASL Compliance:** Supports `Drafts Only` (recommended first) and `Direct Send` across local Google Workspace, external `ClientGmailRelay.gs` (`v2.4`), Microsoft 365 Graph, Smartlead, Instantly, and Custom Webhooks—enforcing per-client `DAILY_SEND_LIMIT` (`25`/day default), runtime suppression checks, and automatic CASL / B2B opt-out footer injection.
+
+### Step 5 — Closed-Loop Deliverability & Count Reconciliation
+* **What it does:** Keeps `EmailEvents`, suppression lists, the `Email Deliverability` tab, and Control Panel KPIs synchronized automatically via an hourly trigger and on-demand sidebar/menu syncs.
+* **How it works:**
+  1. Polls local Gmail, external `ClientGmailRelay.gs` (`v2.4`, paginated), and Microsoft 365 Graph outside shared locks to detect manually sent drafts, SMTP bounces (`Hard` / `Soft`), prospect replies, and 4-hour `Delivered` confirmations.
+  2. Auto-suppresses `Hard` bounces and quoted-thread-safe Opt-Out / Unsubscribe replies back into client-scoped suppression rules (`Lists & Settings`) and updates matching queue rows so suppressed contacts are never emailed again.
+  3. Calculates unbounded KPIs, campaign comparison tables, SMTP error breakdowns, and daily sending charts (automatically upgrading any legacy `1,000`-row-capped dashboard sheets) alongside a live **Count Reconciliation** panel verifying that `EmailEvents` matches reported totals (`RECONCILED` vs. `MISMATCH`).
 
 ---
 
-## 5. Resilience, AI Routing & Financial Controls
+## 5. Multi-Client Security & Governance
 
-* **Multi-Provider AI Routing & Bounded Timeouts:**
-  * Supports **Google Gemini** (`Gemini 4` & `3.x` cascade with `temperature` omitted on Gemini 4+) and **OpenAI** (`/v1/responses` across `gpt-4o`, `gpt-4.1`, `o1`/`o3`/`o4`, and `gpt-5` models).
-  * Reasoning/no-temperature OpenAI safety omits `temperature` on both `o`-series and `gpt-5*` reasoning models (except `gpt-5-chat*`).
-  * Guarded `/v1/responses` → Chat Completions fallback never triggers after timeouts, `HTTP 401/403/429`, quotas, or time-budget errors.
-  * All AI, Search, B2B, Verifier, Dispatch, and Deliverability HTTP calls enforce bounded `timeoutSeconds` and batch runtime cutoffs so runs exit cleanly before hitting Apps Script's `360s` limit. *(Exact timeout bounds and fallback rules are detailed in `Master_File_Architecture_Map.md`.)*
-* **Optional Service Out-of-Credits Auto-Bypass:** HTTP `402`/quota exhaustion or `0` balance on any Search, B2B DB, or Verifier service activates a run-level circuit breaker, logs `OUT_OF_CREDITS_BYPASS` / `SERVICE_BYPASSED`, dispatches a 6h-cooldown email alert, surfaces an amber warning banner in the Control Panel (`runDiscovery()`, `Persona Mapper`, and `syncDeliverabilityFromSidebar()`), and continues cleanly via fallback.
-* **O(1) Daily Spend Ledger & Atomic Pre-Flight Budget Holds:**
-  * `ApiTracker.js` maintains an O(1) per-client daily spend ledger (with automatic row-count/day-rollover rebuilds and a zero-drop Script Properties queue on lock contention), plus atomic pre-flight USD reservations placed before paid API calls and released cleanly on pre-fetch failures.
-  * Every call (including `Gemini Search Grounding` and `OpenAI Web Search` fees) logs to `API_Usage_Log` tagged `[Client: {Name}]` using 2026 token and unit pricing (`Config.js`).
-* **Pre-Save Validation & `$0.00` Dry-Run Audit:** The Control Panel validates endpoints/IDs before saving (`Custom HTTPS` verifier URLs, `Smartlead`/`Instantly` Campaign IDs, `Custom Webhook` URLs, M365 primary mailbox/UPN), displays a live Daily Spend meter, and provides **`🩺 Test Connections & Budget ($0.00 Dry-Run)`** to audit Budget, AI, Search, B2B, Verifier, and Sender without spending credits.
+* **Encrypted Server-Side Credentials Only:** API keys, relay secrets, Microsoft Entra credentials, and CASL mailing addresses reside strictly in Apps Script **Script Properties**—never in Google Sheet cells, `UserProperties`, or sidebar HTML. Status labels in `Agent Settings` show `"Configured in Script Properties (Protected)"`.
+* **External Client Separation:** External clients require prefixed `CLIENT_{NAME}_*` Script Properties (and standalone `ClientGmailRelay.gs` for Gmail) with zero fallback to `Growth Target` keys. *(See `ClientWorkspaceGmailRelay.md` and `Master_File_Architecture_Map.md` for exact property names.)*
+* **Access & Profile Hygiene:** Restrict Google Sheet **Editor** access strictly to trusted agency admins (since Sheet Editors can inspect Apps Script Script Properties). Operate `Growth Target` in a dedicated Chrome Profile signed in **only** with the agency Workspace account.
+* **Non-Destructive Client Archival:** Marking a client `Inactive` removes it from active Control Panel selectors while preserving historical campaign and deliverability analytics.
 
 ---
 
-## 6. Multi-Client Isolation, Safe Outreach Dispatch & Deliverability Loop
+## 6. Quick Operational Playbook & Verification Suites
 
-* **Client-First Workspace & True Archival:** Switching `CLIENT / OWNER` in the Control Panel cascades across `ACTIVE CAMPAIGN`, `Agent Settings`, `Campaigns`, `Dashboard` Rollup, and `Email Deliverability`. Setting a client `Inactive` in `Lists & Settings` archives it from active selectors while preserving historical metrics and `EmailEvents`.
-* **Safe Outreach Dispatch (`EmailSender.js`):**
-  * Supports `Drafts Only` (default safe review) and `Direct Send` across local Workspace `GmailApp` (`Growth Target`), external client Workspaces via standalone `ClientGmailRelay.gs` (`v2.4`), native Microsoft 365 Graph API (`ImmutableId`), and client-scoped Smartlead / Instantly / Custom Webhooks.
-  * Uses a leased batch runner + `75s` row dispatch budget + `260s` batch cutoff + pre-dispatch in-flight reservation so overlapping sends or crashes never double-send.
-  * Separates definite pre-send rejections (`Draft Failed`) from ambiguous network/post-send timeouts or `5xx` errors—preserving `Send Status`, writing **`DO NOT AUTO-RETRY:`** to `Send Error`, and storing a durable fallback guard.
-  * Enforces active campaign scoping, live runtime suppression re-checks, duplicate-send protection, per-client `DAILY_SEND_LIMIT` (`25`/day default), and automatic **CASL / B2B Opt-Out Footer** injection (`CASL_MAILING_ADDRESS` in Script Properties).
-* **Closed-Loop Deliverability & Auto-Suppression (`EmailEventsDeliverability.js`):**
-  * Logs `Sent` events outside lock contention and runs an hourly + scoped sidebar sync polling Gmail, `ClientGmailRelay.gs` (`v2.4` w/ `inReplyTo` & quote-stripped `bodySnippet`), and Microsoft 365 Graph (`ImmutableId`, `MS_SENDER_EMAIL` fallback, Exchange NDR parsing, `<Message-ID>` normalization, and multi-campaign attribution).
-  * Automatically records Draft-to-Sent promotions, Hard/Soft SMTP bounces, replies, and 4-hour delivery confirmations into `EmailEvents`, **auto-suppressing Hard Bounces and Quoted-Thread-Safe Opt-Out Replies** back into `Lists & Settings` and updating Tab 3 (`Email Deliverability`) charts and Control Panel Section 6.
+### Day-to-Day Operator Playbook
+1. **One-Time Setup:** Run `authorizeStudioPermissions` in Apps Script, enable **⏱️ Enable Hourly Deliverability Sync**, and run **❓ Check Spreadsheet Setup** to verify all 15 tabs are active.
+2. **Client Onboarding:** Add a client via **`[ + Add New Client... ]`** in the Control Panel and store their `CLIENT_{NAME}_*` credentials (plus `CASL_MAILING_ADDRESS`) in **Project Settings → Script Properties**.
+3. **Configure & `$0.00` Audit:** Select `Client / Owner` → `Campaign`, choose AI, Search, B2B DB, Verifier, and Sender (`Drafts Only` recommended first), click **💾 Save Campaign Settings**, and run **🩺 Test Connections & Budget ($0.00 Dry-Run)**.
+4. **Discover & Accept Companies:** Run **🔍 Step 1: Discover Companies**, review discovered companies in `Company Intelligence` / `Company Database`, and set **`Human Review Status = "Accepted"`** (or click **🏢 Approve Selected Companies**).
+5. **Map Personas & Triage Queue:** Run **👤 Step 2: Run Persona Mapper**, review staged leads in `Prospect Review Queue` (rescuing manually corrected emails with **🔎 Verify Selected Prospect Emails**), and approve verified contacts.
+6. **Dispatch & Monitor:** Stage drafts (**📝 Create Outreach Drafts (Safe Review)**) or send live (**✉️ Send Approved Outreach Emails**), and verify synced metrics and **`RECONCILED`** status in Control Panel Section 6 or the **`Email Deliverability`** tab.
 
-*(See `Master_File_Architecture_Map.md` and `ClientWorkspaceGmailRelay.md` for detailed relay protocols, M365 Graph rules, and chart/event layouts.)*
+### Built-In Testing & Verification Suites
+* **End-to-End Pilot Sandbox (`PilotSandboxRunner`):** Use **🧪 Run Authentic Pilot Pipeline** (`PILOT-CMP-001` under `"Pilot Acme"`) to exercise the full pipeline and deliverability charts safely, then run **🧹 Clean Up Pilot Test Data** to wipe all test rows with zero trace.
+* **Offline Grounding & Deduplication Checks (`ResearchChecks`):** Run `runOfflineSampleChecks()` to validate Gemini/OpenAI grounding parsing and campaign-scoped deduplication offline with `$0.00` API spend.
+* **Beyond-1,000-Row Deliverability Reconciliation Test (`EmailEventsDeliverability`):** Run `testDeliverabilityBeyondRow1000()` to seed `1,020` fixture events past row `1000`, verify unbounded KPI/chart formulas and `RECONCILED` status, and auto-clean the fixture afterward.
 
 ---
 
-## 7. Quick Operational Playbook
-
-1. **Initial Setup:** Run `authorizeStudioPermissions` once in Apps Script, enable **⏱️ Enable Hourly Deliverability Sync**, and verify **❓ Check Spreadsheet Setup** reports `15 of 15 Tabs Active`.
-2. **Client Onboarding & Security:** Add a client via `[ + Add New Client... ]`, store all required `[CLIENT_{NAME}_]*` keys and `CASL_MAILING_ADDRESS` strictly in **Project Settings -> Script Properties**, confirm `"Configured in Script Properties (Protected)"` badges in `Agent Settings`, and ensure Sheet **Editor** access is limited to trusted agency admins.
-3. **Configure & `$0.00` Audit:** Select `Client / Owner` -> `Campaign`, configure AI, Search, B2B DB, Verifier, and Sender (`Drafts Only` recommended first), click **`💾 Save Campaign Settings`**, and run **`🩺 Test Connections & Budget ($0.00 Dry-Run)`**.
-4. **Discover, Map & Triage:** Run **Step 1: Discover Companies** -> **Step 2: Run Persona Mapper**, then review/approve qualified leads in `Prospect Review Queue` (or rescue manually corrected emails via **🔎 Verify Selected Prospect Emails**).
-5. **Dispatch & Monitor:** Stage drafts (**📝 Create Outreach Drafts (Safe Review)**) or send approved emails (**✉️ Send Approved Outreach Emails**), and track live Delivery, Bounce, and Reply performance in **Control Panel Section 6** or Tab 3 (`Email Deliverability`).
-6. **End-to-End Sandbox Testing:** Use **🧪 Run Authentic Pilot Pipeline** and **🧹 Clean Up Pilot Test Data** to validate changes end-to-end without leaving test rows in production tabs.
+*For complete technical documentation—including all 15 tab schemas, module descriptions, exact Script Property keys, pricing rates, and system data-flow diagrams—refer to **`Master_File_Architecture_Map.md`**.*
