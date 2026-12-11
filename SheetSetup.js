@@ -1848,7 +1848,7 @@ function applyWorkflowHeaderNotes_(ss) {
   const notesBySheet = {
     'Company Database': {
       'Status': 'Agent 2 two-field handoff gate (part 1 of 2): rows must be "Qualified" here AND "Accepted" in Company Intelligence "Human Review Status" before entering Persona Mapper. "Needs Review" and "Disqualified" are skipped (all rows still count toward Discovery Limit).',
-      'Persona Mapping Status': 'Auto-updated by Persona Mapper (YYYY-MM-DD | N Personas or Failed Run). Completed searches with "0 Personas" are skipped for 30 days; "Failed Run" rows retry on the next run. Clear this cell to re-map anytime.'
+      'Persona Mapping Status': 'Auto-updated by Persona Mapper (YYYY-MM-DD | N Personas, 0 Personas, or Failed Run). First completed "0 Personas" run enters a 30-day cooldown, then retries once; if the post-cooldown retry still yields 0 personas, it marks "Stopped after retry" and stops permanently. "Failed Run" rows (errors or malformed/invalid AI responses) retry on the next run. Clear this cell to re-map anytime.'
     },
     'Company Intelligence': {
       'Verification Status': 'Evidence grounding check only (independent of score qualification and Human Review Status): Verified (grounded in B2B DB, Search API, or AI citations) or Needs review / Unverified. Not overwritten by score disqualification or human approval.',

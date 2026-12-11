@@ -132,7 +132,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
     return { success: false, message: 'No qualified companies found for campaign ' + activeId + ' in Company Database. Run Step 1 first (or approve Needs Review rows)!' };
   }
 
-  const cooldownState = { skippedCooldownCount: 0 };
+  const cooldownState = { skippedCooldownCount: 0, skippedStoppedCount: 0 };
   const unmappedCompanies = getPersonaMapperCompanies_(spreadsheet, activeId, settings, {
     skipAlreadyMapped: true,
     cooldownState: cooldownState
@@ -142,8 +142,15 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
 
   if (!unmappedCompanies.length) {
     properties.deleteProperty(cursorKey);
-    const cooldownSuffix = cooldownState.skippedCooldownCount > 0
-      ? (' (' + cooldownState.skippedCooldownCount + ' attempted 0-persona account(s) skipped under 30-day cooldown — clear "Persona Mapping Status" in Company Database to force retry).')
+    const skipParts = [];
+    if (cooldownState.skippedCooldownCount > 0) {
+      skipParts.push(cooldownState.skippedCooldownCount + ' attempted 0-persona account(s) skipped under 30-day cooldown');
+    }
+    if (cooldownState.skippedStoppedCount > 0) {
+      skipParts.push(cooldownState.skippedStoppedCount + ' account(s) permanently stopped after post-cooldown retry');
+    }
+    const cooldownSuffix = skipParts.length > 0
+      ? (' (' + skipParts.join('; ') + ' — clear "Persona Mapping Status" in Company Database to force retry).')
       : '';
     const pendingGateSuffix = reviewGateState.pendingReviewCount > 0
       ? (' Note: ' + reviewGateState.pendingReviewCount + ' additional qualified company record(s) are awaiting human approval (Human Review Status = "Pending"' +
@@ -215,7 +222,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
     'PERSONA_MAPPING_START',
     providerLabel + ' / ' + (settings['B2B DB Provider'] || 'None') + ' / ' + searchProv,
     'INFO',
-    '[' + clientName + '] Starting batch for ' + batchCompanies.length + ' unmapped accepted company record(s) (Pending review skipped: ' + reviewGateState.pendingReviewCount + ', Cooldown skipped: ' + cooldownState.skippedCooldownCount + ').'
+    '[' + clientName + '] Starting batch for ' + batchCompanies.length + ' unmapped accepted company record(s) (Pending review skipped: ' + reviewGateState.pendingReviewCount + ', Cooldown skipped: ' + cooldownState.skippedCooldownCount + ', Stopped after retry skipped: ' + cooldownState.skippedStoppedCount + ').'
   );
 
   let processed = 0, attemptedCount = 0, failedRunCount = 0, mappedPersonaCount = 0, skippedDuplicatePersonas = 0;
@@ -292,27 +299,31 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
         break;
       }
 
-      const isHardStop = (
-        aiErrMsg.indexOf('RUNAWAY LOOP ABORTED') >= 0 ||
-        lowErr.indexOf('daily_spend_cap') >= 0 ||
-        lowErr.indexOf('daily api spend') >= 0 ||
-        lowErr.indexOf('remaining daily budget') >= 0 ||
-        aiErrMsg.indexOf('Ownership mismatch') >= 0 ||
-        aiErrMsg.indexOf('Fail-closed') >= 0 ||
-        aiErrMsg.indexOf('Cannot resolve') >= 0 ||
-        aiErrMsg.indexOf('cannot be verified') >= 0 ||
-        aiErrMsg.indexOf('Missing client credential') >= 0 ||
-        aiErrMsg.indexOf('Missing local agency credential') >= 0 ||
-        aiErrMsg.indexOf('Strict client isolation') >= 0 ||
-        aiErrMsg.indexOf('HTTP 401') >= 0 ||
-        lowErr.indexOf('api_key_invalid') >= 0 ||
-        lowErr.indexOf('api key not valid') >= 0 ||
-        lowErr.indexOf('not configured') >= 0 ||
-        lowErr.indexOf('not found in project settings') >= 0 ||
-        lowErr.indexOf('universal callai() router is not defined') >= 0
-      );
-      if (isHardStop) {
+      const errClass = classifyPersonaAiBatchError_(aiErrMsg);
+      if (errClass.isHardStop) {
         throw aiErr;
+      }
+
+      if (errClass.isProviderBatchStop) {
+        failedRunCount++;
+        abortedByProviderError = true;
+        providerAbortNote = errClass.reasonNote || 'AI Provider Error';
+        updateCompanyDatabaseMappingStatus_(spreadsheet, activeId, companyId, companyName, 0, {
+          isFailedRun: true,
+          note: providerAbortNote
+        });
+        appendExecutionLogRow_(
+          spreadsheet,
+          activeId,
+          'PERSONA_COMPANY_FAILED',
+          companyName,
+          'ERROR',
+          '[' + clientName + '] Batch stopped on ' + providerAbortNote + ' — affected & remaining companies stay retryable: ' + aiErrMsg.slice(0, 320)
+        );
+        runtimeState.warnings.push('⛔ Batch stopped on ' + companyName + ' (' + providerAbortNote + ': ' + aiErrMsg.slice(0, 180) + '). Affected and remaining companies stay retryable.');
+        if (companyId) mappedTracker.companyIds[companyId.toLowerCase()] = true;
+        if (normCompName) mappedTracker.companyNames[normCompName] = true;
+        break;
       }
 
       failedRunCount++;
@@ -345,20 +356,44 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
       }
     }
 
-    const parsedPayload = (aiResponse && aiResponse.json && typeof aiResponse.json === 'object')
+    const rawJsonOrParsed = (aiResponse && aiResponse.json && typeof aiResponse.json === 'object')
       ? aiResponse.json
       : (aiResponse && aiResponse.text ? parsePersonaStandaloneJson_(aiResponse.text) : null);
-    const hasValidPersonasSchema = Boolean(
-      parsedPayload &&
-      typeof parsedPayload === 'object' &&
-      (Array.isArray(parsedPayload.personas) || (parsedPayload.persona && typeof parsedPayload.persona === 'object'))
-    );
+    const parsedPayload = (rawJsonOrParsed && typeof rawJsonOrParsed === 'object' && !Array.isArray(rawJsonOrParsed))
+      ? rawJsonOrParsed
+      : null;
+
+    let rawPersonasEntries = null;
+    let schemaFailureNote = 'Invalid AI Response';
+    let schemaFailureLogMsg = '[' + clientName + '] AI returned invalid or incomplete JSON — recorded as Failed Run (no 30-day cooldown).';
+    let schemaFailureWarnMsg = '⚠️ ' + companyName + ': Invalid AI response — marked Failed Run (no 30-day cooldown; retry anytime).';
+
+    if (parsedPayload) {
+      if (parsedPayload.personas !== undefined) {
+        if (Array.isArray(parsedPayload.personas)) {
+          rawPersonasEntries = parsedPayload.personas;
+        }
+      } else if (parsedPayload.persona && typeof parsedPayload.persona === 'object' && !Array.isArray(parsedPayload.persona)) {
+        rawPersonasEntries = [parsedPayload.persona];
+      }
+    }
+
+    let hasValidPersonasSchema = Array.isArray(rawPersonasEntries);
+    if (hasValidPersonasSchema && rawPersonasEntries.length > 0) {
+      const structurallyValidCount = rawPersonasEntries.filter(isStructurallyValidPersonaEntry_).length;
+      if (structurallyValidCount === 0) {
+        hasValidPersonasSchema = false;
+        schemaFailureNote = 'Malformed AI Personas';
+        schemaFailureLogMsg = '[' + clientName + '] AI returned ' + rawPersonasEntries.length + ' persona entry(ies) with none structurally valid — recorded as Failed Run (no 30-day cooldown).';
+        schemaFailureWarnMsg = '⚠️ ' + companyName + ': AI returned malformed persona entries (none structurally valid) — marked Failed Run (no 30-day cooldown; retry anytime).';
+      }
+    }
 
     if (!hasValidPersonasSchema) {
       failedRunCount++;
       updateCompanyDatabaseMappingStatus_(spreadsheet, activeId, companyId, companyName, 0, {
         isFailedRun: true,
-        note: 'Invalid AI Response'
+        note: schemaFailureNote
       });
       appendExecutionLogRow_(
         spreadsheet,
@@ -366,21 +401,19 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
         'PERSONA_COMPANY_FAILED',
         companyName,
         'WARN',
-        '[' + clientName + '] AI returned invalid or incomplete JSON — recorded as Failed Run (no 30-day cooldown).'
+        schemaFailureLogMsg
       );
-      runtimeState.warnings.push('⚠️ ' + companyName + ': Invalid AI response — marked Failed Run (no 30-day cooldown; retry anytime).');
+      runtimeState.warnings.push(schemaFailureWarnMsg);
       if (companyId) mappedTracker.companyIds[companyId.toLowerCase()] = true;
       if (normCompName) mappedTracker.companyNames[normCompName] = true;
       continue;
     }
 
     const result = parsedPayload;
+    const rawCompanyPayload = (result.company && typeof result.company === 'object' && !Array.isArray(result.company))
+      ? result.company
+      : {};
     const citations = aiResponse.citations || [];
-    const existingIntelScore = getExistingCompanyIntelligenceScore_(spreadsheet, activeId, companyId, companyName);
-    const companyScore = existingIntelScore || scoreCompanyOpportunity_(result.company || {}, settings);
-    const companyRecord = makeCompanyIntelligenceRecord_(company, result.company || {}, companyScore, citations, settings, spreadsheet);
-    upsertPreservingNonEmpty_(spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.companies), PERSONA_MAPPER_HEADERS_.companies, 'company', companyRecord);
-
     const grounding = (typeof extractGroundingMetadata_ === 'function' && aiResponse)
       ? extractGroundingMetadata_(aiResponse.raw || aiResponse)
       : { citationsByUrl: {}, searchQueries: [] };
@@ -395,22 +428,52 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
       });
     }
 
-    const personasList = Array.isArray(result.personas)
-      ? result.personas
-      : (result.persona && typeof result.persona === 'object' ? [result.persona] : []);
-
-    let mappedForThisCompany = 0;
-
-    personasList.forEach(function(rawPersona) {
-      if (!rawPersona || typeof rawPersona !== 'object') return;
+    const personasList = rawPersonasEntries;
+    const validCandidates = [];
+    for (let pIdx = 0; pIdx < personasList.length; pIdx++) {
+      const rawPersona = personasList[pIdx];
+      if (!rawPersona || typeof rawPersona !== 'object' || Array.isArray(rawPersona)) {
+        rejectedPlaceholderCount++;
+        continue;
+      }
       const cleanCheck = sanitizePersonaCandidate_(rawPersona, company, aiResponse, grounding, searchContext, b2bDiscovery);
       if (cleanCheck.strippedLinkedIn) strippedLinkedInCount++;
       if (!cleanCheck.valid) {
         rejectedPlaceholderCount++;
-        return;
+        continue;
       }
+      validCandidates.push(cleanCheck.persona);
+    }
 
-      const persona = cleanCheck.persona;
+    if (personasList.length > 0 && validCandidates.length === 0) {
+      failedRunCount++;
+      const failNote = groundingBypassedForCompany ? 'Search/Grounding Unavailable' : 'No Valid Persona Entries';
+      updateCompanyDatabaseMappingStatus_(spreadsheet, activeId, companyId, companyName, 0, {
+        isFailedRun: true,
+        note: failNote
+      });
+      appendExecutionLogRow_(
+        spreadsheet,
+        activeId,
+        'PERSONA_COMPANY_FAILED',
+        companyName,
+        'WARN',
+        '[' + clientName + '] AI returned ' + personasList.length + ' persona entry(ies) but 0 passed candidate validation — recorded as Failed Run (no 30-day cooldown).'
+      );
+      runtimeState.warnings.push('⚠️ ' + companyName + ': AI persona entries present but none valid — marked Failed Run (no 30-day cooldown; retry anytime).');
+      if (companyId) mappedTracker.companyIds[companyId.toLowerCase()] = true;
+      if (normCompName) mappedTracker.companyNames[normCompName] = true;
+      continue;
+    }
+
+    const existingIntelScore = getExistingCompanyIntelligenceScore_(spreadsheet, activeId, companyId, companyName);
+    const companyScore = existingIntelScore || scoreCompanyOpportunity_(rawCompanyPayload, settings);
+    const companyRecord = makeCompanyIntelligenceRecord_(company, rawCompanyPayload, companyScore, citations, settings, spreadsheet);
+    upsertPreservingNonEmpty_(spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.companies), PERSONA_MAPPER_HEADERS_.companies, 'company', companyRecord);
+
+    let mappedForThisCompany = 0;
+
+    validCandidates.forEach(function(persona) {
       const confidence = titleCaseSignal_(persona.confidence) || 'Medium';
       if (confidence === 'Low' || confidenceRank_(confidence) < minConfidenceRank) {
         skippedBelowScoreThresholdCount++;
@@ -482,8 +545,8 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
       mappedForThisCompany++;
     });
 
-    if (result.company && Array.isArray(result.company.evidence)) {
-      result.company.evidence.forEach(function(evItem) {
+    if (rawCompanyPayload && Array.isArray(rawCompanyPayload.evidence)) {
+      rawCompanyPayload.evidence.forEach(function(evItem) {
         if (evItem && evItem.url) {
           const cleanEvUrl = sanitizeHttpUrl_(evItem.url);
           if (cleanEvUrl) {
@@ -538,6 +601,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   if (failedRunCount > 0) notes.push(failedRunCount + ' failed run(s) eligible for immediate retry');
   if (reviewGateState.pendingReviewCount > 0) notes.push(reviewGateState.pendingReviewCount + ' awaiting human approval');
   if (cooldownState.skippedCooldownCount > 0) notes.push(cooldownState.skippedCooldownCount + ' skipped (30d 0-persona cooldown)');
+  if (cooldownState.skippedStoppedCount > 0) notes.push(cooldownState.skippedStoppedCount + ' skipped (stopped after retry)');
   if (searchCompaniesEnriched > 0 && searchLinkedInCandidatesFound > 0) notes.push(searchProv.split(' ')[0] + ' found ' + searchLinkedInCandidatesFound + ' LinkedIn candidate(s)');
   if (b2bDiscoveredCount > 0) notes.push(b2bDiscoveredCount + ' B2B DB candidate(s) discovered');
   if (b2bVerifiedMatchesCount > 0) notes.push(b2bVerifiedMatchesCount + ' matched via B2B DB');
@@ -1380,8 +1444,15 @@ function getPersonaMapperCompanies_(spreadsheet, campaignId, settings, options) 
     if (opts.skipAlreadyMapped) {
       if ((compId && mappedTracker.companyIds[compId.toLowerCase()]) || (normCompName && mappedTracker.companyNames[normCompName])) continue;
       const mappingStatus = String(row['Persona Mapping Status'] || '').trim();
-      if (isWithinZeroPersonaCooldown_(mappingStatus, cooldownDays)) {
-        if (opts.cooldownState) opts.cooldownState.skippedCooldownCount++;
+      const cooldownEval = evaluateZeroPersonaCooldownState_(mappingStatus, cooldownDays);
+      if (cooldownEval.skip) {
+        if (opts.cooldownState) {
+          if (cooldownEval.reason === 'stopped') {
+            opts.cooldownState.skippedStoppedCount = (opts.cooldownState.skippedStoppedCount || 0) + 1;
+          } else {
+            opts.cooldownState.skippedCooldownCount = (opts.cooldownState.skippedCooldownCount || 0) + 1;
+          }
+        }
         continue;
       }
     }
@@ -1602,15 +1673,27 @@ function getPersonaMapperCampaignId_(spreadsheet, ui) {
   return '';
 }
 
-function isWithinZeroPersonaCooldown_(mappingStatusVal, cooldownDays) {
+function evaluateZeroPersonaCooldownState_(mappingStatusVal, cooldownDays) {
   const raw = String(mappingStatusVal || '').trim();
-  if (!raw || !/\b0\s*personas?\b|\bno\s+qualifying\s+personas?\b/i.test(raw)) return false;
+  if (!raw || !/\b0\s*personas?\b|\bno\s+qualifying\s+personas?\b/i.test(raw)) {
+    return { skip: false, reason: '' };
+  }
+  if (/(stopped|max\s*retries)/i.test(raw)) {
+    return { skip: true, reason: 'stopped' };
+  }
   const dateMatch = raw.match(/(\d{4}-\d{2}-\d{2})/);
-  if (!dateMatch) return false;
+  if (!dateMatch) return { skip: false, reason: '' };
   const parsedMs = Date.parse(dateMatch[1] + 'T00:00:00Z');
-  if (isNaN(parsedMs)) return false;
+  if (isNaN(parsedMs)) return { skip: false, reason: '' };
   const days = Math.max(1, Number(cooldownDays) || PERSONA_ZERO_COOLDOWN_DAYS_);
-  return (Date.now() - parsedMs) < (days * 86400000);
+  if ((Date.now() - parsedMs) < (days * 86400000)) {
+    return { skip: true, reason: 'cooldown' };
+  }
+  return { skip: false, reason: '' };
+}
+
+function isWithinZeroPersonaCooldown_(mappingStatusVal, cooldownDays) {
+  return evaluateZeroPersonaCooldownState_(mappingStatusVal, cooldownDays).skip;
 }
 
 function updateCompanyDatabaseMappingStatus_(spreadsheet, campaignId, companyId, companyName, mappedCount, extraNoteOrOpts) {
@@ -1639,9 +1722,6 @@ function updateCompanyDatabaseMappingStatus_(spreadsheet, campaignId, companyId,
   const opts = (extraNoteOrOpts && typeof extraNoteOrOpts === 'object') ? extraNoteOrOpts : null;
   const isFailedRun = Boolean(opts && opts.isFailedRun);
   const noteStr = opts ? String(opts.note || '').trim() : String(extraNoteOrOpts || '').trim();
-  const label = isFailedRun
-    ? (dateIso + ' | Failed Run' + (noteStr ? (' (' + noteStr + ')') : ''))
-    : (dateIso + ' | ' + mappedCount + ' Persona' + (mappedCount === 1 ? '' : 's') + (noteStr ? (' (' + noteStr + ')') : ''));
 
   const rows = dbSheet.getRange(2, 1, dbSheet.getLastRow() - 1, lastCol).getValues();
   for (let r = 0; r < rows.length; r++) {
@@ -1649,6 +1729,26 @@ function updateCompanyDatabaseMappingStatus_(spreadsheet, campaignId, companyId,
     const rId = compIdCol >= 0 ? String(rows[r][compIdCol] || '').trim().toLowerCase() : '';
     const rName = compNameCol >= 0 ? normalizePersonaCompanyName_(rows[r][compNameCol] || '') : '';
     if ((targetCompId && rId && rId === targetCompId) || (targetCompName && rName && rName === targetCompName)) {
+      const existingStatus = String(rows[r][mapStatusCol] || '').trim();
+      const wasPriorCooldownOrRetry = Boolean(
+        existingStatus &&
+        (/(30d\s*cooldown|post-cooldown\s*retry|stopped|max\s*retries)/i.test(existingStatus) ||
+         /\b0\s*personas?\b|\bno\s+qualifying\s+personas?\b/i.test(existingStatus))
+      );
+
+      let label;
+      if (isFailedRun) {
+        if (wasPriorCooldownOrRetry) {
+          label = dateIso + ' | Failed Run (post-cooldown retry' + (noteStr ? (': ' + noteStr) : '') + ')';
+        } else {
+          label = dateIso + ' | Failed Run' + (noteStr ? (' (' + noteStr + ')') : '');
+        }
+      } else if (mappedCount === 0 && wasPriorCooldownOrRetry) {
+        label = dateIso + ' | 0 Personas (Stopped after retry)';
+      } else {
+        label = dateIso + ' | ' + mappedCount + ' Persona' + (mappedCount === 1 ? '' : 's') + (noteStr ? (' (' + noteStr + ')') : '');
+      }
+
       dbSheet.getRange(r + 2, mapStatusCol + 1).setValue(label);
       break;
     }
@@ -1989,6 +2089,16 @@ function recordCompanyGroundingEvidence_(spreadsheet, campaignId, company, evIte
     try { savePreparedPersonaEvidenceRows_(campaignId, [evidenceRow]); return; } catch (e) {}
   }
   evidenceSheet.appendRow(evidenceRow);
+}
+
+function isStructurallyValidPersonaEntry_(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (typeof entry.name !== 'string') return false;
+  const cleanName = entry.name.trim();
+  if (!cleanName) return false;
+  if (/^(unknown|tbd|n\/a|na|none|null|undefined|placeholder|anonymous)$/i.test(cleanName)) return false;
+  if (entry.title !== undefined && entry.title !== null && typeof entry.title !== 'string') return false;
+  return true;
 }
 
 function sanitizePersonaCandidate_(rawPersona, company, aiResponse, grounding, searchContext, b2bDiscovery) {
