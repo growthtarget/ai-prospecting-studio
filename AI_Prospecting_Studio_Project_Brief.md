@@ -73,8 +73,8 @@ Every client can bring their own mix of tools—the workflow adapts automaticall
 * **How it works:**
   1. Verifies client ownership, daily budget headroom, Primary AI key, domain suppressions, and `$0.00` Search/B2B credit health. *(Agent 1 never performs email verification.)*
   2. Queries any configured B2B DB first, then runs compact Search API trigger queries, then invokes the Primary AI once per batch (batching safely up to `25` net-new companies per run without capping total campaign `Discovery Limit`).
-  3. Validates finite `0–100` scores, target headcount ranges, placeholder exclusions, and grounded evidence—logging claim-level citations to `Research Evidence`.
-  4. Writes qualified accounts as `Qualified` in `Company Database` while defaulting `Human Review Status` to `Pending` in `Company Intelligence` (keeping evidence `Verification Status` separate).
+  3. Validates finite `0–100` scores, target headcount ranges, placeholder exclusions, and grounded evidence—logging citations to `Research Evidence`.
+  4. Keeps evidence/B2B verification strictly separate from score qualification: B2B-matched or search-grounded companies remain `Verified` in `Verification Status` even if disqualified by score (`Status = "Disqualified"` / `Human Review Status = "Rejected"`), while qualified accounts write `Status = "Qualified"` in `Company Database` and default `Human Review Status` to `Pending` in `Company Intelligence`.
 
 ### Step 2 — Human Company-Review Gate
 * **What it does:** Ensures an operator reviews Agent 1's discovered companies before Persona Mapping spends AI, Search, B2B, or Verifier credits on them.
@@ -83,11 +83,11 @@ Every client can bring their own mix of tools—the workflow adapts automaticall
 ### Step 3 — Agent 2: Persona Mapping & Cost-Ordered Email Waterfall
 * **What it does:** Finds real human decision-makers at accepted companies, scores company/persona/outreach priority (`Tier 1–3`), drafts personalized emails, and acquires verified work emails.
 * **How it works:**
-  1. Checks the two-field company gate and skips accounts still in a 30-day zero-persona cooldown.
+  1. Checks the two-field company gate and applies a 30-day cooldown only when a completed search genuinely finds no eligible people; provider errors or invalid AI responses are recorded as failed runs so they retry on the very next run.
   2. Discovers real named executives via Search API, B2B Discovery, or grounded AI search—discarding generic role titles, unverified LinkedIn URLs, stale B2B employers, and duplicates.
-  3. Upgrades any `'Not found'` company intelligence cells when new verified facts are discovered, while strictly ignoring `'Not found'` / `'N/A'` fields when generating outreach hooks and email copy.
+  3. Upgrades any `'Not found'` company intelligence cells when new verified facts are discovered, strictly ignores `'Not found'` / `'N/A'` fields when generating outreach copy, and uses a short, neutral product/service fallback message (without asserting unverified leadership or bottleneck claims) when AI does not return draft copy.
   4. Resolves emails in cheapest-first order: pre-enriched Stage 1 B2B hit → `$0.00` Domain-Pattern Memory / published email + Verifier → B2B DB (`Apollo -> Hunter -> PDL`) → pattern fallback + 1-retry alternate pattern (or safe `unverified` hold). Verified `invalid` emails are auto-rejected and auto-suppressed.
-  5. Stages qualified leads in `Prospect Review Queue` with compliance provenance (`Jurisdiction` and `Lawful Basis / Provenance`). Operators can also edit bad emails directly in the queue and run **🔎 Verify Selected Prospect Emails** to rescue valid rows.
+  5. Stages qualified leads in `Prospect Review Queue` with honest `Jurisdiction` (derived from known company country, or `'Unknown'` when missing) and source provenance (reflecting the actual web, B2B database, or domain-pattern discovery source rather than a blanket consent label). Operators can also edit bad emails directly in the queue and run **🔎 Verify Selected Prospect Emails** to rescue valid rows.
 
 ### Step 4 — Human Lead Review & Safe Outreach Dispatch
 * **What it does:** Protects mailbox reputation by enforcing approval guardrails, fresh verification checks, duplicate-send locks, and client-scoped limits before creating drafts or sending live emails.
