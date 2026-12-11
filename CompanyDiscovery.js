@@ -2455,41 +2455,38 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     const hasMatchingEvidence = Boolean(isExactUrlGrounded || isDomainGrounded);
     const sizeMatchesTarget = isCandidateSizeWithinTarget_(empSize, config.size);
 
+    // Verification Status reflects evidence/B2B grounding only — never overwritten by score qualification
+    const intelVerificationStatus = hasMatchingEvidence ? 'Verified' : 'Needs review';
+
     // Strict qualification & review gating
     let dbStatus = 'Needs Review';
-    let intelVerificationStatus = 'Needs review';
     let intelHumanReviewStatus = 'Pending';
     let rationaleFallback = '';
 
     if (!scoreInfo.valid) {
       dbStatus = 'Needs Review';
-      intelVerificationStatus = 'Needs review';
       intelHumanReviewStatus = 'Pending';
       rationaleFallback = 'Held in Needs Review: missing or invalid Company Opportunity Score (must be 0-100).';
       needsReviewCount++;
       if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (missing/invalid score)');
     } else if (score < minCompanyScore) {
       dbStatus = 'Disqualified';
-      intelVerificationStatus = 'Disqualified';
       intelHumanReviewStatus = 'Rejected';
       rationaleFallback = 'Score ' + score + '/100 below minimum threshold (' + minCompanyScore + ').';
     } else if (!hasMatchingEvidence) {
       dbStatus = 'Needs Review';
-      intelVerificationStatus = 'Needs review';
       intelHumanReviewStatus = 'Pending';
       rationaleFallback = 'Held in Needs Review: score ' + score + '/100 met threshold, but no matching B2B, Search, or AI citation evidence was found.';
       needsReviewCount++;
       if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (ungrounded evidence)');
     } else if (!sizeMatchesTarget) {
       dbStatus = 'Needs Review';
-      intelVerificationStatus = 'Verified';
       intelHumanReviewStatus = 'Pending';
       rationaleFallback = 'Held in Needs Review: company size ("' + empSize + '") is outside target range ("' + config.size + '").';
       needsReviewCount++;
       if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (size ' + empSize + ')');
     } else {
       dbStatus = 'Qualified';
-      intelVerificationStatus = 'Verified';
       intelHumanReviewStatus = 'Pending';
       rationaleFallback = 'Qualified based on ' + config.department + ' criteria via ' + providerLabel + '.';
     }

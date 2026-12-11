@@ -1848,10 +1848,10 @@ function applyWorkflowHeaderNotes_(ss) {
   const notesBySheet = {
     'Company Database': {
       'Status': 'Agent 2 two-field handoff gate (part 1 of 2): rows must be "Qualified" here AND "Accepted" in Company Intelligence "Human Review Status" before entering Persona Mapper. "Needs Review" and "Disqualified" are skipped (all rows still count toward Discovery Limit).',
-      'Persona Mapping Status': 'Auto-updated by Persona Mapper (YYYY-MM-DD | N Personas). Accounts with "0 Personas" are skipped for 30 days. Clear this cell to retry immediately.'
+      'Persona Mapping Status': 'Auto-updated by Persona Mapper (YYYY-MM-DD | N Personas or Failed Run). Completed searches with "0 Personas" are skipped for 30 days; "Failed Run" rows retry on the next run. Clear this cell to re-map anytime.'
     },
     'Company Intelligence': {
-      'Verification Status': 'Evidence grounding check only (independent of Human Review Status): Verified (grounded in B2B DB, Search API, or AI citations), Unverified, Disqualified (below Min Score), Needs review. Not overwritten by human approval.',
+      'Verification Status': 'Evidence grounding check only (independent of score qualification and Human Review Status): Verified (grounded in B2B DB, Search API, or AI citations) or Needs review / Unverified. Not overwritten by score disqualification or human approval.',
       'Human Review Status': 'Agent 2 two-field handoff gate (part 2 of 2): starts as "Pending" until an operator sets "Accepted" (or runs "Approve Selected Companies"). Synced bi-directionally with Company Database "Status" without altering "Verification Status". Both Company Database.Status = "Qualified" AND Human Review Status = "Accepted" are required for Persona Mapper.'
     },
     'Persona Leads': {
@@ -1872,8 +1872,8 @@ function applyWorkflowHeaderNotes_(ss) {
       'Human Approval Status': 'Blocks approval for invalid, suppressed, role-based, or "unverified" emails. Catch-all/risky rows require confirmation.',
       'Send Status': 'Outreach lifecycle: Queued -> Draft Created / Sent / Pushed to Sequencer / Suppressed - Not Sent / Draft Failed.',
       'Email Verification Date': 'ISO date (YYYY-MM-DD). Emails verified >90 days ago must be re-verified before sending.',
-      'Jurisdiction': 'Auto-derived regulatory jurisdiction (e.g., Canada (CASL), US (CAN-SPAM / CCPA), UK/EU (GDPR)).',
-      'Lawful Basis / Provenance': 'Auto-derived outreach basis and contact sourcing provenance (e.g., Public Web Source vs. B2B DB / Pattern Match).'
+      'Jurisdiction': 'Auto-derived from Company Country when known (e.g., Canada (CASL), USA (CAN-SPAM), UK (UK GDPR / PECR), EU (GDPR), or Unknown if missing).',
+      'Lawful Basis / Provenance': 'Contact sourcing provenance from email discovery (e.g., Public Web Source, B2B Database, Pattern Match, or Unknown / Not Found).'
     },
     'Lists & Settings': {
       'List name': 'Client - Account rows stay pinned at top. Suppression rows block matching domains/emails.',
