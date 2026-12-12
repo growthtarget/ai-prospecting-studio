@@ -216,6 +216,22 @@ function runPilotOnRealSheets() {
 /**
  * Validates that all 13 core project tabs plus EmailEvents & Email Deliverability exist in canonical layout.
  */
+function getPilotIsoTimestamp_(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone)
+    ? spreadsheet.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+  return Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+}
+
+function getPilotIsoDate_(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone)
+    ? spreadsheet.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+  return Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+}
+
 function validateRequiredTabs(ss) {
   const definitions = (typeof APP_CONFIG !== 'undefined' && Array.isArray(APP_CONFIG.sheetDefinitions))
     ? APP_CONFIG.sheetDefinitions
@@ -237,9 +253,39 @@ function validateRequiredTabs(ss) {
         sheet.appendRow(['Category', 'Setting Key', 'Value', 'Status / Description']);
       }
     } else if (name === PILOT_CONFIG.TABS.REVIEW_QUEUE) {
-      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 48) &&
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 50) &&
           typeof setupReviewQueueTabDropdowns === 'function') {
         setupReviewQueueTabDropdowns(ss);
+      } else {
+        const def = definitions.find(function(d) { return d.name === name; });
+        if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
+          sheet.appendRow(def.headers);
+        }
+      }
+    } else if (name === PILOT_CONFIG.TABS.PERSONA_SETTINGS) {
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 43) &&
+          typeof setupPersonaMapperSettingsTabDropdowns_ === 'function') {
+        setupPersonaMapperSettingsTabDropdowns_(ss);
+      } else {
+        const def = definitions.find(function(d) { return d.name === name; });
+        if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
+          sheet.appendRow(def.headers);
+        }
+      }
+    } else if (name === PILOT_CONFIG.TABS.COMPANY_DATABASE) {
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 11) &&
+          typeof setupCompanyDatabaseTab_ === 'function') {
+        setupCompanyDatabaseTab_(ss);
+      } else {
+        const def = definitions.find(function(d) { return d.name === name; });
+        if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
+          sheet.appendRow(def.headers);
+        }
+      }
+    } else if (name === PILOT_CONFIG.TABS.LISTS_SETTINGS) {
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 6) &&
+          typeof setupListsAndSettingsTabDropdowns === 'function') {
+        setupListsAndSettingsTabDropdowns(ss);
       } else {
         const def = definitions.find(function(d) { return d.name === name; });
         if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
@@ -419,18 +465,28 @@ function generatePersonaMapperSettingsRow(ss, config) {
     'Weight Business Triggers','Weight eValuater Solution Fit','Minimum Company Opportunity Score','Minimum Persona Confidence',
     'Minimum Email Priority Score','Human Approval Required','Auto Send Enabled','Email Priority Weight Company Score',
     'Email Priority Weight Persona Fit','Email Priority Weight Buying Signal','Notes','Max Companies Per Run',
-    'Email Verification Provider','Email Verification Endpoint','Email Sender Provider','Email Sender Endpoint'
+    'Email Verification Provider','Email Verification Endpoint','Email Sender Provider','Email Sender Endpoint',
+    'Search Provider','B2B DB Provider','Sender Email','Personas Per Company'
   ];
 
-  if (sheet.getLastRow() === 0 || sheet.getLastColumn() < headers.length) {
-    sheet.clear();
-    sheet.appendRow(headers);
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
     sheet.getRange(1, 1, 1, headers.length)
       .setFontWeight('bold')
       .setFontColor('#174ea6')
       .setBackground('#e8f0fe')
       .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
     sheet.setFrozenRows(1);
+  } else if (sheet.getLastColumn() < headers.length) {
+    if (typeof ensureTrailingHeaders_ === 'function') {
+      ensureTrailingHeaders_(sheet, headers);
+    } else {
+      const existingHdrs = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+      const missingHdrs = headers.filter(function(h) { return existingHdrs.indexOf(h) < 0; });
+      if (missingHdrs.length > 0) {
+        sheet.getRange(1, sheet.getLastColumn() + 1, 1, missingHdrs.length).setValues([missingHdrs]);
+      }
+    }
   }
 
   const data = sheet.getDataRange().getValues();
@@ -464,13 +520,18 @@ function generatePersonaMapperSettingsRow(ss, config) {
     'ZeroBounce',
     'https://api.zerobounce.net/v2/validate',
     'Workspace Gmail (Drafts Only)',
-    ''
+    '',
+    config.SEARCH_PROVIDER || 'None (AI Grounding Only)',
+    config.B2B_DB_PROVIDER || 'None',
+    config.SENDER_EMAIL || '',
+    2
   ];
 
   const targetRow = sheet.getLastRow() + 1;
   sheet.getRange(targetRow, 9).setNumberFormat('0');
   sheet.getRange(targetRow, 26, 1, 3).setNumberFormat('0');
   sheet.getRange(targetRow, 35).setNumberFormat('0');
+  sheet.getRange(targetRow, 43).setNumberFormat('0');
   sheet.getRange(targetRow, 1, 1, row.length).setValues([row]);
 }
 
@@ -478,7 +539,7 @@ function writePilotCampaign(ss, config) {
   const sheet = ss.getSheetByName(PILOT_CONFIG.TABS.CAMPAIGNS);
   if (!sheet) return;
 
-  const nowStr = new Date().toLocaleString();
+  const nowStr = getPilotIsoTimestamp_(ss);
 
   const campaignPayload = {
     id: config.CAMPAIGN_ID,
@@ -511,6 +572,8 @@ function writePilotCampaign(ss, config) {
     senderName: config.SENDER_NAME,
     senderTitle: config.SENDER_TITLE,
     senderCompany: config.SENDER_COMPANY,
+    humanApprovalRequired: true,
+    autoSendEnabled: false,
     senderEmail: config.SENDER_EMAIL || '',
     replyToEmail: config.REPLY_TO_EMAIL || config.SENDER_EMAIL || ''
   };
@@ -563,11 +626,12 @@ function writePilotCampaign(ss, config) {
   const targetRow = sheet.getLastRow() + 1;
   sheet.getRange(targetRow, 8).setNumberFormat('0');
   sheet.getRange(targetRow, 10, 1, 4).setNumberFormat('0');
+  sheet.getRange(targetRow, 28).setNumberFormat('yyyy-mm-dd hh:mm:ss');
   sheet.getRange(targetRow, 1, 1, master28Row.length).setValues([master28Row]);
 }
 
 function getPilotCompanyDatabaseRecords(config) {
-  const dateStr = new Date().toISOString().split('T')[0];
+  const dateStr = getPilotIsoDate_();
   return [
     {
       'Company ID': 'PILOT-CO-001',
@@ -632,9 +696,8 @@ function writePilotCompanyDatabase(ss, list) {
 }
 
 function getPilotCompaniesData(config) {
-  const now = new Date();
-  const dateStr = now.toISOString().split('T')[0];
-  const nowStr = now.toLocaleString();
+  const dateStr = getPilotIsoDate_();
+  const nowStr = getPilotIsoTimestamp_();
 
   return [
     {
@@ -730,7 +793,7 @@ function writePilotCompanyIntelligence(ss, companies) {
 }
 
 function getPilotResearchEvidence(config) {
-  const nowStr = new Date().toLocaleString();
+  const nowStr = getPilotIsoTimestamp_();
   return [
     {
       'Evidence ID': 'PILOT-EVD-001',
@@ -789,8 +852,8 @@ function writePilotResearchEvidence(ss, list) {
 
 function getPilotPersonasData(config) {
   const primaryNeed = config.CUSTOM_BUSINESS_NEEDS.split('\n')[0];
-  const nowStr = new Date().toLocaleString();
-  const dateStr = new Date().toISOString().split('T')[0];
+  const nowStr = getPilotIsoTimestamp_();
+  const dateStr = getPilotIsoDate_();
 
   return [
     {
@@ -923,15 +986,16 @@ function writePilotPersonaLeads(ss, personas) {
 function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressionRules, config) {
   const rolePrefixes = ['info@', 'support@', 'sales@', 'admin@', 'billing@', 'contact@', 'help@'];
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  const now = new Date();
-  const dateStr = now.toISOString().split('T')[0];
-  const nowStr = now.toLocaleString();
+  const dateStr = getPilotIsoDate_();
+  const nowStr = getPilotIsoTimestamp_();
 
   const companyScoreMap = {};
   const companyHumanReviewMap = {};
+  const companyCountryMap = {};
   (enrichedCompanies || []).forEach(function(c) {
     companyScoreMap[c['Company ID']] = c['Company Opportunity Score'];
     companyHumanReviewMap[c['Company ID']] = String(c['Human Review Status'] || '').trim().toLowerCase();
+    companyCountryMap[c['Company ID']] = String(c['Country'] || '').trim();
   });
 
   // Check optional Pilot Acme Gmail Relay configuration (sandbox only)
@@ -1083,7 +1147,7 @@ function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressi
       'Draft Created At': draftId ? nowStr : '',
       'Send Error': sendError,
       'Last Error': sendError,
-      'Country': 'United States',
+      'Country': companyCountryMap[p['Company ID']] || 'Unknown',
       'Industry': p['Industry'],
       'Company Opportunity': 'Operational / Compliance Automation',
       'Persona Type': p['Persona Type'],
@@ -1100,7 +1164,13 @@ function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressi
       'Compliance Status': complianceStatus,
       'Suppression Check': suppressionCheck,
       'Date Added': dateStr,
-      'Personalized Hook': p['Personalized Hook']
+      'Personalized Hook': p['Personalized Hook'],
+      'Jurisdiction': (companyCountryMap[p['Company ID']] || '').toLowerCase() === 'canada'
+        ? 'Canada (CASL)'
+        : ((companyCountryMap[p['Company ID']] || '').toLowerCase() === 'united states' ? 'USA (CAN-SPAM)' : 'Unknown'),
+      'Lawful Basis / Provenance': String(p['Email Discovery Method'] || '').toLowerCase().indexOf('pattern') >= 0
+        ? 'Pattern Match (Corporate Domain)'
+        : 'Public Web Source'
     };
   });
 }
@@ -1115,9 +1185,9 @@ function writePilotReviewQueue(ss, queueItems) {
 
 function logPilotExecution(ss, processedQueue) {
   const sheet = ss.getSheetByName(PILOT_CONFIG.TABS.LOGS);
-  if (!sheet) return;
+  if (!sheet || !processedQueue || processedQueue.length === 0) return;
 
-  const timestamp = new Date().toLocaleString();
+  const timestamp = getPilotIsoTimestamp_(ss);
   const logs = processedQueue.map(function(item) {
     return [
       timestamp,
@@ -1129,7 +1199,9 @@ function logPilotExecution(ss, processedQueue) {
     ];
   });
 
-  sheet.getRange(sheet.getLastRow() + 1, 1, logs.length, logs[0].length).setValues(logs);
+  const startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, logs.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  sheet.getRange(startRow, 1, logs.length, logs[0].length).setValues(logs);
 }
 
 /**
@@ -1150,7 +1222,7 @@ function updatePilotDashboard(ss, config, companiesCount, leadsCount, draftsCoun
     syncDashboardStandardLabels_(sheet);
   }
 
-  const now = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
+  const now = getPilotIsoTimestamp_(ss);
 
   let verifierStatus = 'Key Not Configured';
   if (typeof resolveClientScopedSecret_ === 'function') {
@@ -1262,6 +1334,12 @@ function updatePilotDashboard(ss, config, companiesCount, leadsCount, draftsCoun
   }
   sheet.getRange(targetRollupRow, 1, 1, 7).setValues([pilotRollupRow]);
 
+  if (typeof applyDashboardLiveFormulas_ === 'function') {
+    applyDashboardLiveFormulas_(sheet);
+  } else if (typeof applyDashboardLiveFormulasFallback_ === 'function') {
+    applyDashboardLiveFormulasFallback_(sheet);
+  }
+
   sheet.setColumnWidth(1, 260);
   sheet.setColumnWidth(2, 320);
   sheet.setColumnWidth(3, 180);
@@ -1275,8 +1353,8 @@ function ensureSuppressionRulesInSettings(ss) {
   if (!sheet) return;
   if (sheet.getLastRow() <= 1) {
     sheet.clear();
-    sheet.appendRow(['List name', 'Value', 'Active status']);
-    sheet.getRange(1, 1, 1, 3)
+    sheet.appendRow(['List name', 'Value', 'Active status', 'Client Scope', 'Reason / Source', 'Date Added']);
+    sheet.getRange(1, 1, 1, 6)
       .setFontWeight('bold')
       .setFontColor('#174ea6')
       .setBackground('#e8f0fe')
@@ -1303,20 +1381,23 @@ function ensureSuppressionRulesInSettings(ss) {
     }
   }
 
+  const dateIso = getPilotIsoDate_(ss);
+  const pilotScope = PILOT_CONFIG.DEPARTMENT;
+
   if (!hasGrowthTarget) {
-    sheet.appendRow(['Client - Account', 'Growth Target', 'Active']);
+    sheet.appendRow(['Client - Account', 'Growth Target', 'Active', '', 'Default Agency Account', dateIso]);
   }
   if (!hasPilotAcme) {
-    sheet.appendRow(['Client - Account', 'Pilot Acme', 'Active']);
+    sheet.appendRow(['Client - Account', pilotScope, 'Active', '', 'Pilot Sandbox Account', dateIso]);
   }
   if (!hasCompetitorRule) {
-    sheet.appendRow(['Suppression - Competitor Domain', 'competitor-esg.com', 'Active']);
+    sheet.appendRow(['Suppression - Competitor Domain', 'competitor-esg.com', 'Active', pilotScope, 'Pilot sandbox fixture', dateIso]);
   }
   if (!hasOptOutRule) {
-    sheet.appendRow(['Suppression - Opt-Out Email', 'optout-lead@novusmfg.com', 'Active']);
+    sheet.appendRow(['Suppression - Opt-Out Email', 'optout-lead@novusmfg.com', 'Active', pilotScope, 'Pilot sandbox fixture', dateIso]);
   }
   if (!hasInternalRule) {
-    sheet.appendRow(['Suppression - Internal Exclusion', 'internal-test@growthtarget.com', 'Active']);
+    sheet.appendRow(['Suppression - Internal Exclusion', 'internal-test@growthtarget.com', 'Active', pilotScope, 'Pilot sandbox fixture', dateIso]);
   }
 
   if (typeof sortListsAndSettingsTab_ === 'function') {
@@ -1830,7 +1911,7 @@ function cleanupPilotDataFromRealSheets() {
         syncDashboardStandardLabels_(dashSheet);
       }
 
-      const now = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MM/dd/yyyy HH:mm:ss');
+      const now = getPilotIsoTimestamp_(ss);
 
       dashSheet.getRange('A1').setValue('🎯 AI PROSPECTING STUDIO – MASTER DASHBOARD');
       dashSheet.getRange('B1').setValue('Campaign');
@@ -1859,7 +1940,7 @@ function cleanupPilotDataFromRealSheets() {
         ['Email Dispatch Channel', 'Workspace Gmail (Drafts Only)', 0, now],
         ['Primary AI Model Configured', 'Gemini gemini-3.8-flash + Search Grounding', 'Connected', now],
         ['Email Verifier Configured', 'ZeroBounce', 'Standby', now],
-        ['Search API Configured', 'None (AI Grounding Only)', 'Standby', now],
+        ['Search API Configured', 'None (AI Grounding Only)', 'AI Grounding Active', now],
         ['B2B Contact DB Configured', 'None', 'Optional', now]
       ];
 
@@ -1904,6 +1985,12 @@ function cleanupPilotDataFromRealSheets() {
           dashSheet.getLastRow() - rollupLayout.dataStartRow + 1,
           7
         ).clearContent();
+      }
+
+      if (typeof applyDashboardLiveFormulas_ === 'function') {
+        applyDashboardLiveFormulas_(dashSheet);
+      } else if (typeof applyDashboardLiveFormulasFallback_ === 'function') {
+        applyDashboardLiveFormulasFallback_(dashSheet);
       }
     }
 

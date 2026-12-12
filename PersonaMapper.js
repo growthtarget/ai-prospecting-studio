@@ -1936,14 +1936,9 @@ function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citatio
     ? ('Introduction — ' + senderCompany + ' & ' + cName)
     : ('Introduction for ' + cName);
 
-  const fallbackBodyParts = [
+  const fallbackBody = [
     'Hi ' + (firstName || 'there') + ',',
-    ''
-  ];
-  if (cleanHook) {
-    fallbackBodyParts.push(cleanHook, '');
-  }
-  fallbackBodyParts.push(
+    '',
     'I\'m reaching out from ' + senderCompany + ', where we help organizations simplify ' + serviceFocus + '.',
     '',
     'If this is relevant to your priorities at ' + cName + ', would you be open to a brief 7-minute intro call next week?',
@@ -1951,8 +1946,7 @@ function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citatio
     'Best regards,',
     senderName,
     senderTitle + ' | ' + senderCompany
-  );
-  const fallbackBody = fallbackBodyParts.join('\n');
+  ].join('\n');
 
   const rawCountry = String(emailInfo.country || company['Country'] || company['Headquarters'] || '').trim();
   const isMissingCountry = !rawCountry || /^(not found|unknown|n\/a|na|none)$/i.test(rawCountry);

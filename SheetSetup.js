@@ -1093,8 +1093,8 @@ function setupCampaignConfigurationTab(ss) {
       ['INCLUDE_ESG_GOVERNANCE', 'TRUE', 'Evaluate ESG board oversight'],
       ['INCLUDE_TRIGGERS', 'TRUE', 'Evaluate commercial buying triggers'],
       ['INCLUDE_EVALUATER', 'TRUE', 'Evaluate eValuater solution fit'],
-      ['HUMAN_APPROVAL_REQUIRED', 'TRUE', 'Requires human review in queue before sending'],
-      ['AUTO_SEND_ENABLED', 'FALSE', 'Auto-send emails immediately upon approval']
+      ['HUMAN_APPROVAL_REQUIRED', 'TRUE', 'Always enforced: requires Approved status in Prospect Review Queue before dispatch'],
+      ['AUTO_SEND_ENABLED', 'FALSE', 'Disabled (manual dispatch only — trigger Drafts/Send from Studio menu)']
     ];
 
     sheet.getRange(2, 1, configRows.length, 3).setValues(configRows);
@@ -1134,8 +1134,8 @@ function setupCampaignConfigurationTab(ss) {
     'INCLUDE_ESG_GOVERNANCE': ['TRUE', 'FALSE'],
     'INCLUDE_TRIGGERS': ['TRUE', 'FALSE'],
     'INCLUDE_EVALUATER': ['TRUE', 'FALSE'],
-    'HUMAN_APPROVAL_REQUIRED': ['TRUE', 'FALSE'],
-    'AUTO_SEND_ENABLED': ['TRUE', 'FALSE']
+    'HUMAN_APPROVAL_REQUIRED': ['TRUE'],
+    'AUTO_SEND_ENABLED': ['FALSE']
   };
 
   const flexibleRules = {
@@ -1161,6 +1161,13 @@ function setupCampaignConfigurationTab(ss) {
     const cellRange = sheet.getRange(r + 2, 2);
     if (integerKeys.indexOf(key) >= 0) {
       cellRange.setNumberFormat('0');
+    }
+    if (key === 'HUMAN_APPROVAL_REQUIRED') {
+      cellRange.setValue('TRUE');
+      sheet.getRange(r + 2, 3).setValue('Always enforced: requires Approved status in Prospect Review Queue before dispatch');
+    } else if (key === 'AUTO_SEND_ENABLED') {
+      cellRange.setValue('FALSE');
+      sheet.getRange(r + 2, 3).setValue('Disabled (manual dispatch only — trigger Drafts/Send from Studio menu)');
     }
     if (strictRules[key]) {
       applyDropdownToRange(cellRange, strictRules[key], false);
@@ -1862,6 +1869,8 @@ function applyWorkflowHeaderNotes_(ss) {
     'Persona Mapper Settings': {
       'Minimum Persona Confidence': 'Numeric 0-100 Persona Fit threshold (or High/Medium rank). Enforced before spending enrichment/verification credits.',
       'Minimum Email Priority Score': 'Numeric 0-100 Priority Score threshold required before staging a lead into Prospect Review Queue.',
+      'Human Approval Required': 'Legacy policy flag (locked TRUE): Approved status in Prospect Review Queue is always required before dispatch.',
+      'Auto Send Enabled': 'Legacy policy flag (locked FALSE): automatic sending is disabled — dispatch always runs manually from the Studio menu.',
       'Search Provider': 'Synced from Campaign Config JSON (Read/editable view of active Search API provider).',
       'B2B DB Provider': 'Synced from Campaign Config JSON (Read/editable view of active B2B Database provider).',
       'Sender Email': 'Synced from Campaign Config JSON (Custom From address for outreach dispatch).',

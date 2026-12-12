@@ -335,10 +335,7 @@
             <input type="text" id="weightEmailBuyingSignal" value="25%">
           </div>
         </div>
-        <div class="checkbox-grid" style="margin-top:6px;">
-          <label class="checkbox-item"><input type="checkbox" id="humanApprovalRequired" checked> Human Approval Required Before Dispatch</label>
-          <label class="checkbox-item"><input type="checkbox" id="autoSendEnabled"> Auto-Send Enabled (Dispatches when Approved)</label>
-        </div>
+        <div class="hint" style="margin-top:6px;">🔒 <strong>Dispatch Policy:</strong> Human approval in Prospect Review Queue and manual Draft/Send dispatch are always required.</div>
       </div>
     </div>
 
@@ -1514,8 +1511,6 @@
         document.getElementById('weightEmailCompanyScore').value = '40%';
         document.getElementById('weightEmailPersonaFit').value = '35%';
         document.getElementById('weightEmailBuyingSignal').value = '25%';
-        document.getElementById('humanApprovalRequired').checked = true;
-        document.getElementById('autoSendEnabled').checked = false;
 
         document.getElementById('aiProviderSelect').value = 'GEMINI';
         renderAiModelOptions_('GEMINI', 'gemini-3.8-flash');
@@ -1599,8 +1594,6 @@
         document.getElementById('weightEmailCompanyScore').value = formatWeightInput_(data.weightEmailCompanyScore, '40%');
         document.getElementById('weightEmailPersonaFit').value = formatWeightInput_(data.weightEmailPersonaFit, '35%');
         document.getElementById('weightEmailBuyingSignal').value = formatWeightInput_(data.weightEmailBuyingSignal, '25%');
-        document.getElementById('humanApprovalRequired').checked = data.humanApprovalRequired !== false;
-        document.getElementById('autoSendEnabled').checked = data.autoSendEnabled === true;
 
         const aiProv = String(data.aiProvider || 'GEMINI').toUpperCase().indexOf('OPENAI') >= 0 ? 'OPENAI' : 'GEMINI';
         document.getElementById('aiProviderSelect').value = aiProv;
@@ -2126,8 +2119,8 @@
           weightEmailCompanyScore: document.getElementById('weightEmailCompanyScore').value.trim() || '40%',
           weightEmailPersonaFit: document.getElementById('weightEmailPersonaFit').value.trim() || '35%',
           weightEmailBuyingSignal: document.getElementById('weightEmailBuyingSignal').value.trim() || '25%',
-          humanApprovalRequired: document.getElementById('humanApprovalRequired').checked,
-          autoSendEnabled: document.getElementById('autoSendEnabled').checked,
+          humanApprovalRequired: true,
+          autoSendEnabled: false,
 
           aiProvider: document.getElementById('aiProviderSelect').value,
           aiModel: getSelectedAiModel_(),

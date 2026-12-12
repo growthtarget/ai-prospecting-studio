@@ -1599,8 +1599,8 @@ function getSidebarInitialData() {
       c.minCompanyScore = Number(c.minCompanyScore || parseSafeCampaignNumeric_(pData[i][25])) || 80;
       c.minPersonaScore = Number(c.minPersonaScore || parseSafeCampaignNumeric_(pData[i][26])) || 85;
       c.minEmailPriorityScore = Number(c.minEmailPriorityScore || parseSafeCampaignNumeric_(pData[i][27])) || 80;
-      if (c.humanApprovalRequired === undefined && pData[i][28] !== '') c.humanApprovalRequired = String(pData[i][28]).toUpperCase() !== 'FALSE';
-      if (c.autoSendEnabled === undefined && pData[i][29] !== '') c.autoSendEnabled = String(pData[i][29]).toUpperCase() === 'TRUE';
+      c.humanApprovalRequired = true;
+      c.autoSendEnabled = false;
       if (!c.weightEmailCompanyScore && pData[i][30]) c.weightEmailCompanyScore = String(pData[i][30]);
       if (!c.weightEmailPersonaFit && pData[i][31]) c.weightEmailPersonaFit = String(pData[i][31]);
       if (!c.weightEmailBuyingSignal && pData[i][32]) c.weightEmailBuyingSignal = String(pData[i][32]);
@@ -1647,6 +1647,8 @@ function getSidebarInitialData() {
     if (!configsMap[cid].department) {
       configsMap[cid].department = resolveCampaignClientName_(cid, '', ss);
     }
+    configsMap[cid].humanApprovalRequired = true;
+    configsMap[cid].autoSendEnabled = false;
   }
 
   for (let cid in campaignsMap) {
@@ -1889,8 +1891,8 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
     ['INCLUDE_ESG_GOVERNANCE', payload.incEsgGovernance !== false ? 'TRUE' : 'FALSE', 'Evaluate ESG board oversight'],
     ['INCLUDE_TRIGGERS', payload.incTriggers !== false ? 'TRUE' : 'FALSE', 'Evaluate commercial buying triggers'],
     ['INCLUDE_EVALUATER', payload.incEvaluater !== false ? 'TRUE' : 'FALSE', 'Evaluate eValuater solution fit'],
-    ['HUMAN_APPROVAL_REQUIRED', payload.humanApprovalRequired !== false ? 'TRUE' : 'FALSE', 'Requires human review in queue before sending'],
-    ['AUTO_SEND_ENABLED', payload.autoSendEnabled === true ? 'TRUE' : 'FALSE', 'Auto-send emails immediately upon approval']
+    ['HUMAN_APPROVAL_REQUIRED', 'TRUE', 'Always enforced: requires Approved status in Prospect Review Queue before dispatch'],
+    ['AUTO_SEND_ENABLED', 'FALSE', 'Disabled (manual dispatch only — trigger Drafts/Send from Studio menu)']
   ];
 
   const currentConfigRows = configSheet.getLastRow();
@@ -1939,6 +1941,8 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
     const normalizedPayload = Object.assign({}, existingJson, payload, {
       id: campId,
       department: clientOwner,
+      humanApprovalRequired: true,
+      autoSendEnabled: false,
       searchProvider: searchProvider,
       searchEndpoint: searchEndpoint,
       b2bDbProvider: b2bDbProvider,
@@ -2016,8 +2020,8 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       Number(payload.minCompanyScore) || 80,
       Number(payload.minPersonaScore) || 85,
       Number(payload.minEmailPriorityScore) || 80,
-      payload.humanApprovalRequired !== false ? 'TRUE' : 'FALSE',
-      payload.autoSendEnabled === true ? 'TRUE' : 'FALSE',
+      'TRUE',
+      'FALSE',
       payload.weightEmailCompanyScore || '40%',
       payload.weightEmailPersonaFit || '35%',
       payload.weightEmailBuyingSignal || '25%',
