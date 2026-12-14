@@ -603,6 +603,37 @@ function splitTargetingList_(rawStr, splitAmpersand) {
   });
 }
 
+function normalizeDiscoveryCountriesForB2b_(rawCountry) {
+  const tokens = splitTargetingList_(rawCountry, true);
+  const out = [];
+  const seen = {};
+
+  tokens.forEach(function(item) {
+    let clean = String(item || '')
+      .replace(/\bonly\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return;
+    const low = clean.toLowerCase();
+    if (low === 'global' || low === 'any' || low === 'all' || low === 'worldwide' ||
+        low === 'europe' || low === 'eu' || low === 'north america') {
+      return;
+    }
+    if (low === 'us' || low === 'usa' || low === 'u.s.' || low === 'u.s.a.') {
+      clean = 'United States';
+    } else if (low === 'uk' || low === 'u.k.' || low === 'great britain') {
+      clean = 'United Kingdom';
+    }
+    const key = clean.toLowerCase();
+    if (!seen[key]) {
+      seen[key] = true;
+      out.push(clean);
+    }
+  });
+
+  return out;
+}
+
 function logDiscoveryB2bUsage_(campaignId, clientName, serviceName, op, httpStatus, units, outUnits, status, details, reservationId) {
   if (typeof logApiUsage_ === 'function') {
     logApiUsage_({
@@ -685,10 +716,10 @@ function normalizeDiscoveryB2bCandidate_(rawObj, providerName) {
   if (isPlaceholderCompanyName_(companyName) || isPlaceholderCompanyDomain_(domain)) return null;
 
   const website = /^https?:\/\//i.test(rawSite) ? rawSite : ('https://' + domain);
-  const empNum = Number(rawObj.estimated_num_employees || rawObj.employee_count || rawObj.employeeCount || 0);
+  const empNum = Number(rawObj.estimated_num_employees || rawObj.employee_count || rawObj.employeeCount || rawObj.employees_count || 0);
   const empSize = empNum > 0
     ? (empNum + ' employees')
-    : String(rawObj.size || rawObj.employeeSize || '').trim();
+    : String(rawObj.size || rawObj.employeeSize || rawObj.headcount || rawObj.employees || '').trim();
 
   let hq = String(rawObj.headquarters || '').trim();
   if (!hq) {
@@ -734,7 +765,7 @@ function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
     ? APP_CONFIG.apolloCompanySearchUrl
     : 'https://api.apollo.io/api/v1/mixed_companies/search';
 
-  const countries = splitTargetingList_(config.country, true);
+  const countries = normalizeDiscoveryCountriesForB2b_(config.country);
   const industries = splitTargetingList_(config.industry, false);
   const keywords = splitTargetingList_(config.searchKeywords, false);
   const empRange = parseEmployeeSizeRange_(config.size);
@@ -943,7 +974,7 @@ function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
     ? APP_CONFIG.pdlCompanySearchUrl
     : 'https://api.peopledatalabs.com/v5/company/search';
 
-  const countries = splitTargetingList_(config.country, true).map(function(c) { return c.toLowerCase(); });
+  const countries = normalizeDiscoveryCountriesForB2b_(config.country).map(function(c) { return c.toLowerCase(); });
   const industries = splitTargetingList_(config.industry, false);
   const keywords = splitTargetingList_(config.searchKeywords, false);
   const empRange = parseEmployeeSizeRange_(config.size);
@@ -1465,7 +1496,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
 
     // Stage 3: Primary AI Evaluation, Scoring & Gap-Filling
     const useAiWebSearch = !searchContext.hasResults;
-    const promptCandidateCount = existingCount > 0
+    const promptCandidateCount = (existingCount > 0 || b2bResult.candidates.length < batchTarget)
       ? Math.min(25, batchTarget + 2)
       : batchTarget;
 
@@ -1710,7 +1741,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
     stackParts.push(aiLabel);
     const discoveryMethodLabel = stackParts.join(' + ');
 
-    const promptCandidateCount = existingCount > 0
+    const promptCandidateCount = (existingCount > 0 || b2bResult.candidates.length < batchTarget)
       ? Math.min(25, batchTarget + 2)
       : batchTarget;
 
@@ -1951,7 +1982,7 @@ function buildCompanyDiscoveryPrompt_(config, limit, existingCompanies, remainin
 
   lines.push('DISCOVERY, EVIDENCE & FACT EXTRACTION RULES:');
   lines.push('1. Every returned company must be a REAL, established operating company matching the target geography, industry, AND headcount' + sizeTargetLabel + '. Never invent fictional company names, and NEVER output vague, generic, or placeholder descriptions (such as "...or similar", "division or similar...", "TBD", "N/A", "Unknown", "e.g.", or truncated names ending in "..."). Return only exact legal or operating company names.');
-  lines.push('2. Return official root website URLs (e.g. "https://companyname.com"). Never output example/template domains.');
+  lines.push('2. Return official root website URLs (e.g. "https://companydomain.com"). Never output example/template domains.');
   if (existingList.length > 0 && limit > targetNetNew) {
     lines.push('3. Return ' + limit + ' distinct net-new real companies ranked highest fit first (so at least ' + targetNetNew + ' unique company qualifies without overlapping the exclusion list).');
   } else {
@@ -2458,12 +2489,20 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
     // Verification Status reflects evidence/B2B grounding only — never overwritten by score qualification
     const intelVerificationStatus = hasMatchingEvidence ? 'Verified' : 'Needs review';
 
+    const isDirectCompetitor = (
+      normalizeDiscoverySolutionFit_(item.solutionFit, '', score) === 'Disqualified - Direct Competitor'
+    );
+
     // Strict qualification & review gating
     let dbStatus = 'Needs Review';
     let intelHumanReviewStatus = 'Pending';
     let rationaleFallback = '';
 
-    if (!scoreInfo.valid) {
+    if (isDirectCompetitor) {
+      dbStatus = 'Disqualified';
+      intelHumanReviewStatus = 'Rejected';
+      rationaleFallback = 'Disqualified: Direct Competitor.';
+    } else if (!scoreInfo.valid) {
       dbStatus = 'Needs Review';
       intelHumanReviewStatus = 'Pending';
       rationaleFallback = 'Held in Needs Review: missing or invalid Company Opportunity Score (must be 0-100).';

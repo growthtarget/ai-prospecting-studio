@@ -1814,10 +1814,12 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   const pLast = pSheet.getLastRow();
   let pFound = false;
   let existingSheetPersonasPerCo = 0;
+  let existingSheetMaxCoPerRun = 0;
 
   if (pLast > 1) {
     const pHdrs = pSheet.getRange(1, 1, 1, pSheet.getLastColumn()).getDisplayValues()[0].map(function(h) { return normalizeStudioKey(h); });
     const perCoIdx = pHdrs.indexOf('PERSONASPERCOMPANY');
+    const maxCoIdx = pHdrs.indexOf('MAXCOMPANIESPERRUN');
     const colA = pSheet.getRange(2, 1, pLast - 1, 1).getValues();
     for (let r = 0; r < colA.length; r++) {
       if (String(colA[r][0] || '').trim().toLowerCase() === campIdLower) {
@@ -1825,6 +1827,9 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
         pFound = true;
         if (perCoIdx >= 0) {
           existingSheetPersonasPerCo = parseSafeCampaignNumeric_(pSheet.getRange(pTargetRow, perCoIdx + 1).getValue());
+        }
+        if (maxCoIdx >= 0) {
+          existingSheetMaxCoPerRun = parseSafeCampaignNumeric_(pSheet.getRange(pTargetRow, maxCoIdx + 1).getValue());
         }
         break;
       }
@@ -1840,6 +1845,9 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
     parseSafeCampaignNumeric_(existingJson.personasPerCompany) ||
     existingSheetPersonasPerCo ||
     defaultPerCo
+  ));
+  const maxCompaniesPerRunVal = Math.max(1, Math.min(10,
+    existingSheetMaxCoPerRun || Math.min(5, Number(payload.limit) || 3)
   ));
 
   const registeredClients = getRegisteredClientsList_(ss);
@@ -2026,7 +2034,7 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       payload.weightEmailPersonaFit || '35%',
       payload.weightEmailBuyingSignal || '25%',
       payload.customBusinessNeeds || '',
-      Number(payload.limit) || 5,
+      maxCompaniesPerRunVal,
       payload.emailVerifier || 'ZeroBounce',
       payload.emailEndpoint || '',
       payload.emailSenderProvider || 'Workspace Gmail (Drafts Only)',
@@ -2725,6 +2733,17 @@ function executeMasterPersonaMapperSync() {
     { allowExplicitClientWhenUnregistered: true }
   );
 
+  function parseConfigBool(rawVal, fallbackBool) {
+    if (rawVal === undefined || rawVal === null || rawVal === '') {
+      return fallbackBool !== false;
+    }
+    if (typeof rawVal === 'boolean') return rawVal;
+    const s = String(rawVal).trim().toUpperCase();
+    if (s === 'FALSE' || s === 'NO' || s === '0' || s === 'DISABLED') return false;
+    if (s === 'TRUE' || s === 'YES' || s === '1' || s === 'ENABLED') return true;
+    return fallbackBool !== false;
+  }
+
   const payload = {
     id: cid,
     name: String(dict['CAMPAIGNNAME'] || dict['NAME'] || cid),
@@ -2741,7 +2760,26 @@ function executeMasterPersonaMapperSync() {
     titles: String(dict['TARGETTITLES'] || ''),
     campaignFocus: String(dict['CAMPAIGNFOCUS'] || ''),
     searchKeywords: String(dict['SEARCHKEYWORDS'] || ''),
+    presetNeed: savedExt.presetNeed || '',
     customBusinessNeeds: String(dict['CUSTOMBUSINESSNEEDS'] || ''),
+    incEsgObligations: parseConfigBool(dict['INCLUDEESGOBLIGATIONS'], savedExt.incEsgObligations),
+    incEsgMaturity: parseConfigBool(dict['INCLUDEESGMATURITY'], savedExt.incEsgMaturity),
+    incSupplyChain: parseConfigBool(dict['INCLUDESUPPLYCHAIN'], savedExt.incSupplyChain),
+    incScope3: parseConfigBool(dict['INCLUDESCOPE3'], savedExt.incScope3),
+    incDataChallenges: parseConfigBool(dict['INCLUDEDATACHALLENGES'], savedExt.incDataChallenges),
+    incDigital: parseConfigBool(dict['INCLUDEDIGITAL'], savedExt.incDigital),
+    incEsgGovernance: parseConfigBool(dict['INCLUDEESGGOVERNANCE'], savedExt.incEsgGovernance),
+    incTriggers: parseConfigBool(dict['INCLUDETRIGGERS'], savedExt.incTriggers),
+    incEvaluater: parseConfigBool(dict['INCLUDEEVALUATER'], savedExt.incEvaluater),
+    weightEsgReporting: savedExt.weightEsgReporting || '20%',
+    weightSupplyChain: savedExt.weightSupplyChain || '15%',
+    weightDataChallenges: savedExt.weightDataChallenges || '15%',
+    weightDigital: savedExt.weightDigital || '15%',
+    weightTriggers: savedExt.weightTriggers || '20%',
+    weightEvaluaterFit: savedExt.weightEvaluaterFit || '15%',
+    weightEmailCompanyScore: savedExt.weightEmailCompanyScore || '40%',
+    weightEmailPersonaFit: savedExt.weightEmailPersonaFit || '35%',
+    weightEmailBuyingSignal: savedExt.weightEmailBuyingSignal || '25%',
     aiProvider: String(dict['AIPROVIDER'] || dict['PRIMARYAIPROVIDER'] || 'GEMINI'),
     aiModel: String(dict['AIMODEL'] || 'gemini-3.8-flash'),
     searchProvider: savedExt.searchProvider || 'None (AI Grounding Only)',
