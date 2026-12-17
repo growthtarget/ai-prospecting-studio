@@ -275,7 +275,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
 
   let processed = 0, attemptedCount = 0, failedRunCount = 0, mappedPersonaCount = 0, skippedDuplicatePersonas = 0;
   let rejectedPlaceholderCount = 0, strippedLinkedInCount = 0, autoSuppressedInvalidCount = 0;
-  let skippedBelowScoreThresholdCount = 0;
+  let skippedBelowScoreThresholdCount = 0, cappedAboveLimitCount = 0;
   let patternRescueCount = 0, searchCompaniesEnriched = 0, searchLinkedInCandidatesFound = 0;
   let b2bVerifiedMatchesCount = 0, b2bDiscoveredCount = 0;
   let pausedForTimeBudget = false;
@@ -283,6 +283,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   let providerAbortNote = '';
   const batchDeadlineMs = Date.now() + PERSONA_BATCH_MAX_RUNTIME_MS_;
 
+  const maxPersonasPerCompany = Math.max(1, Math.min(5, Number(settings['Personas Per Company']) || 2));
   const minCompanyScore = Number(settings['Minimum Company Opportunity Score']) || 0;
   const rawPersonaThreshold = settings['Minimum Persona Confidence'];
   const numericPersonaMin = Number(rawPersonaThreshold);
@@ -525,9 +526,11 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
 
     let mappedForThisCompany = 0;
 
-    validCandidates.forEach(function(persona) {
+    const eligibleCandidates = [];
+    validCandidates.forEach(function(persona, cIdx) {
       const confidence = titleCaseSignal_(persona.confidence) || 'Medium';
-      if (confidence === 'Low' || confidenceRank_(confidence) < minConfidenceRank) {
+      const confRank = confidenceRank_(confidence);
+      if (confidence === 'Low' || confRank < minConfidenceRank) {
         skippedBelowScoreThresholdCount++;
         return;
       }
@@ -548,6 +551,12 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
         persona.buyingSignal = 'Emerging';
         persona._signalStaleHold = freshness.isVeryStale;
         persona._signalFreshnessNote = freshness.note;
+      } else if (freshness.isUndated) {
+        if (titleCaseSignal_(persona.buyingSignal) !== 'Emerging') {
+          persona.buyingSignal = 'Relevant';
+        }
+        persona._signalStaleHold = false;
+        persona._signalFreshnessNote = freshness.note;
       }
 
       const priorityScore = computePersonaPriorityScore_(companyScore.score, fitScore, persona.buyingSignal, settings);
@@ -560,6 +569,50 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
         skippedDuplicatePersonas++;
         return;
       }
+
+      eligibleCandidates.push({
+        persona: persona,
+        fitScore: fitScore,
+        priorityScore: priorityScore,
+        confRank: confRank,
+        origIdx: cIdx
+      });
+    });
+
+    eligibleCandidates.sort(function(a, b) {
+      if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;
+      if (b.priorityScore !== a.priorityScore) return b.priorityScore - a.priorityScore;
+      if (b.confRank !== a.confRank) return b.confRank - a.confRank;
+      return a.origIdx - b.origIdx;
+    });
+
+    const seenInBatchNames = {};
+    const seenInBatchLi = {};
+    const seenInBatchEmails = {};
+    const uniqueEligibleCandidates = [];
+    eligibleCandidates.forEach(function(item) {
+      const p = item.persona;
+      const nKey = normalizePersonaName_(p.name || '');
+      const liKey = normalizeLinkedInUrl_(p.linkedinUrl || '');
+      const emKey = String(p.businessEmail || p.email || '').trim().toLowerCase();
+      if ((nKey && seenInBatchNames[nKey]) || (liKey && seenInBatchLi[liKey]) || (emKey && seenInBatchEmails[emKey])) {
+        skippedDuplicatePersonas++;
+        return;
+      }
+      if (nKey) seenInBatchNames[nKey] = true;
+      if (liKey) seenInBatchLi[liKey] = true;
+      if (emKey) seenInBatchEmails[emKey] = true;
+      uniqueEligibleCandidates.push(item);
+    });
+
+    if (uniqueEligibleCandidates.length > maxPersonasPerCompany) {
+      cappedAboveLimitCount += (uniqueEligibleCandidates.length - maxPersonasPerCompany);
+    }
+    const cappedCandidates = uniqueEligibleCandidates.slice(0, maxPersonasPerCompany);
+
+    cappedCandidates.forEach(function(item) {
+      const persona = item.persona;
+      const fitScore = item.fitScore;
 
       const emailInfo = prepareEmailIntelligence_(
         persona, company, settings, spreadsheet, suppressionRules,
@@ -663,6 +716,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   if (patternRescueCount > 0) notes.push(patternRescueCount + ' email(s) rescued via alternate pattern');
   if (skippedDuplicatePersonas > 0) notes.push(skippedDuplicatePersonas + ' duplicate skipped');
   if (skippedBelowScoreThresholdCount > 0) notes.push(skippedBelowScoreThresholdCount + ' below score threshold skipped');
+  if (cappedAboveLimitCount > 0) notes.push(cappedAboveLimitCount + ' above per-company cap (' + maxPersonasPerCompany + ') skipped');
   if (rejectedPlaceholderCount > 0) notes.push(rejectedPlaceholderCount + ' generic placeholder(s) rejected');
   if (strippedLinkedInCount > 0) notes.push(strippedLinkedInCount + ' unverified LinkedIn link(s) cleared');
   if (autoSuppressedInvalidCount > 0) notes.push(autoSuppressedInvalidCount + ' invalid email(s) auto-rejected');
@@ -1653,20 +1707,48 @@ function getExistingCompanyIntelligenceScore_(spreadsheet, campaignId, companyId
 function evaluateSignalDateFreshness_(signalDateRaw, evidencePeriodMonths, ss) {
   const monthsLimit = Math.max(1, Number(evidencePeriodMonths) || 12);
   const rawStr = String(signalDateRaw || '').trim();
-  const todayIso = formatPersonaIsoDate_(new Date(), ss);
-  if (!rawStr) return { isoDate: todayIso, isOutsideLookback: false, isVeryStale: false, ageMonths: 0, note: '' };
+  const isMissingSentinel = !rawStr || /^(?:unknown|not found|n\/a|na|none|null|undefined|tbd|tba|undated|unavailable)$/i.test(rawStr);
+  if (isMissingSentinel) {
+    return {
+      isoDate: 'Unknown',
+      isUndated: true,
+      isOutsideLookback: false,
+      isVeryStale: false,
+      ageMonths: null,
+      note: 'Missing signal date — assigned neutral Relevant status.'
+    };
+  }
 
   let parsed = null;
+  let explicitIso = '';
   if (signalDateRaw instanceof Date && !isNaN(signalDateRaw.getTime())) {
     parsed = signalDateRaw;
   } else {
     const isoMatch = rawStr.match(/(\d{4}-\d{2}-\d{2})/);
-    const tryDate = isoMatch ? new Date(isoMatch[1] + 'T00:00:00Z') : new Date(rawStr);
-    if (!isNaN(tryDate.getTime())) parsed = tryDate;
+    if (isoMatch) {
+      const tryIso = new Date(isoMatch[1] + 'T12:00:00Z');
+      if (!isNaN(tryIso.getTime())) {
+        parsed = tryIso;
+        explicitIso = isoMatch[1];
+      }
+    } else if (/\b(19|20)\d{2}\b/.test(rawStr)) {
+      const tryDate = new Date(rawStr);
+      if (!isNaN(tryDate.getTime())) parsed = tryDate;
+    }
   }
-  if (!parsed) return { isoDate: rawStr, isOutsideLookback: false, isVeryStale: false, ageMonths: 0, note: '' };
 
-  const isoDate = formatPersonaIsoDate_(parsed, ss);
+  if (!parsed) {
+    return {
+      isoDate: 'Unknown',
+      isUndated: true,
+      isOutsideLookback: false,
+      isVeryStale: false,
+      ageMonths: null,
+      note: 'Invalid/unparseable signal date — assigned neutral Relevant status.'
+    };
+  }
+
+  const isoDate = explicitIso || formatPersonaIsoDate_(parsed, ss);
   const ageDays = (Date.now() - parsed.getTime()) / 86400000;
   const ageMonths = Math.max(0, Math.round(ageDays / 30.4375));
   const isOutsideLookback = ageMonths > monthsLimit;
@@ -1675,7 +1757,14 @@ function evaluateSignalDateFreshness_(signalDateRaw, evidencePeriodMonths, ss) {
   let note = '';
   if (isVeryStale) note = 'Stale signal (' + isoDate + ', ~' + ageMonths + 'm old vs ' + monthsLimit + 'm lookback) — verify current trigger before outreach.';
   else if (isOutsideLookback) note = 'Older signal (' + isoDate + ', ~' + ageMonths + 'm old > ' + monthsLimit + 'm lookback) — downgraded to Emerging.';
-  return { isoDate: isoDate, isOutsideLookback: isOutsideLookback, isVeryStale: isVeryStale, ageMonths: ageMonths, note: note };
+  return {
+    isoDate: isoDate,
+    isUndated: false,
+    isOutsideLookback: isOutsideLookback,
+    isVeryStale: isVeryStale,
+    ageMonths: ageMonths,
+    note: note
+  };
 }
 
 function computePersonaPriorityScore_(companyScoreVal, fitScore, buyingSignal, settings) {
@@ -1922,7 +2011,7 @@ function makePersonaRecord_(company, persona, fitScore, emailInfo, settings, per
     'Persona Type': matchedType,
     'LinkedIn URL': persona.linkedinUrl || '',
     'Signal': persona.signal || '',
-    'Signal Date': persona.signalDate || formatPersonaIsoDate_(new Date(), spreadsheet),
+    'Signal Date': persona.signalDate || 'Unknown',
     'Evidence URL': persona.evidenceUrl || persona.linkedinUrl || '',
     'Buying Signal': titleCaseSignal_(persona.buyingSignal) || 'Active',
     'Verification Status': verificationStatus,
@@ -2403,7 +2492,7 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
     '',
     'Return ONLY valid JSON:',
     '{"company":{"country":"Verified City, Country or Not found","industry":"Verified Industry or Not found","companySize":"Verified headcount or Not found","esgFrameworks":"' + enabledOrNa(incEsgObligations, 'Verified frameworks or Not found') + '","reportingObligations":"' + enabledOrNa(incEsgObligations, 'Verified obligations or Not found') + '","reportingMaturity":"' + (incEsgMaturity ? 'Early Stage|Developing / Spreadsheet-reliant|Developing|Mature|Advanced|N/A' : 'N/A') + '","supplyChainProfile":"' + enabledOrNa(incSupplyChain, 'Verified supply chain profile or Not found') + '","scope3Exposure":"' + enabledOrNa(incScope3, 'Verified Scope 3 exposure or Not found') + '","sustainabilityDataNeeds":"' + enabledOrNa(incDataChallenges, 'Verified data challenges or Not found') + '","digitalTransformationSignals":"' + enabledOrNa(incDigital, 'Verified digital signals or Not found') + '","esgGovernance":"' + enabledOrNa(incEsgGovernance, 'Verified ESG governance or Not found') + '","businessTriggers":"' + enabledOrNa(incTriggers, 'Verified company triggers or Not found') + '","solutionFit":"High|Medium|Low|Disqualified - Direct Competitor"' + dimensionsClause + ',"evidence":[{"url":"","claim":"","confidence":"High|Medium|Low"}]},',
-    '"personas":[{"name":"Real First Last","title":"Exact Title","personaType":"Economic Buyer|Key Decision Maker|Technical Evaluator","linkedinUrl":"","signal":"","signalDate":"YYYY-MM-DD","evidenceUrl":"","buyingSignal":"Active|Relevant|Emerging","verificationStatus":"Verified","confidence":"High|Medium|Low","fitDimensions":{"decisionAuthority":85,"functionalRelevance":90,"opportunityConnection":85,"recentActivity":80,"evidenceQuality":85},"personalizedHook":"","draftSubject":"","draftEmail":"","businessEmail":"","emailDomain":"","emailSourceUrl":"","emailDiscoveryMethod":"Published|Public biography|Pattern Match|Not Found","emailIdentityConfidence":"High|Medium|Low"}]}'
+    '"personas":[{"name":"Real First Last","title":"Exact Title","personaType":"Economic Buyer|Key Decision Maker|Technical Evaluator","linkedinUrl":"","signal":"","signalDate":"YYYY-MM-DD or Unknown","evidenceUrl":"","buyingSignal":"Active|Relevant|Emerging","verificationStatus":"Verified","confidence":"High|Medium|Low","fitDimensions":{"decisionAuthority":85,"functionalRelevance":90,"opportunityConnection":85,"recentActivity":80,"evidenceQuality":85},"personalizedHook":"","draftSubject":"","draftEmail":"","businessEmail":"","emailDomain":"","emailSourceUrl":"","emailDiscoveryMethod":"Published|Public biography|Pattern Match|Not Found","emailIdentityConfidence":"High|Medium|Low"}]}'
   );
   return parts.join('\n');
 }

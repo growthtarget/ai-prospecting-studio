@@ -790,7 +790,7 @@ function fetchB2bStage1Discovery_(company, settings, spreadsheet, b2bPlan, searc
   const clientName = (settings && settings['Department']) || '';
   if (!clientName) return empty;
 
-  const maxPersonas = Math.max(1, Math.min(3, Number(settings && settings['Personas Per Company']) || 2));
+  const maxPersonas = Math.max(1, Math.min(5, Number(settings && settings['Personas Per Company']) || 2));
   const hasSearchResults = Boolean(searchContext && searchContext.linkedinResults && searchContext.linkedinResults.length > 0);
   const apolloEntry = b2bPlan.providers.find(function(p) { return p.name === 'Apollo.io'; });
   const hunterEntry = b2bPlan.providers.find(function(p) { return p.name === 'Hunter.io'; });
@@ -839,10 +839,12 @@ function fetchB2bStage1Discovery_(company, settings, spreadsheet, b2bPlan, searc
     if (domRes && domRes.contacts && domRes.contacts.length > 0) {
       const promptLines = ['Verified Corporate Contacts from Hunter.io Domain Search:'];
       if (domRes.pattern) promptLines.push('• Verified Domain Pattern: ' + domRes.pattern + '@' + companyDomain);
-      domRes.contacts.slice(0, 5).forEach(function(c) {
+      domRes.contacts.forEach(function(c, idx) {
         cachePreEnriched(c);
-        empty.candidates.push(c);
-        promptLines.push('• ' + c.fullName + (c.title ? (' | Title: ' + c.title) : '') + (c.linkedinUrl ? (' | LinkedIn: ' + c.linkedinUrl) : '') + (c.email ? (' | Email: ' + c.email) : ''));
+        if (idx < maxPersonas) {
+          empty.candidates.push(c);
+          promptLines.push('• ' + c.fullName + (c.title ? (' | Title: ' + c.title) : '') + (c.linkedinUrl ? (' | LinkedIn: ' + c.linkedinUrl) : '') + (c.email ? (' | Email: ' + c.email) : ''));
+        }
       });
       empty.promptSection = promptLines.join('\n');
     }

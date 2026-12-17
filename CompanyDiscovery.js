@@ -594,6 +594,166 @@ function isCandidateSizeWithinTarget_(candidateEmpStr, targetSizeStr) {
   return true;
 }
 
+function isDiscoveryMissingFact_(val) {
+  const s = String(val || '').trim().toLowerCase().replace(/[.\s;:—–-]+$/g, '');
+  return !s || s === 'not found' || s === 'unknown' || s === 'n/a' || s === 'na' ||
+    s === 'none' || s === 'tbd' || s === 'tba' || s === 'null' || s === 'unavailable';
+}
+
+function isCandidateCountryWithinTarget_(candidateCountryStr, targetCountryStr) {
+  const targetRaw = String(targetCountryStr || '').trim();
+  if (!targetRaw || /^(?:any|all|global|worldwide)$/i.test(targetRaw)) return true;
+  if (isDiscoveryMissingFact_(candidateCountryStr)) return true;
+
+  const candRaw = String(candidateCountryStr || '').trim();
+  const candPad = ' ' + candRaw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
+
+  const targetTokens = splitTargetingList_(targetRaw, true);
+  if (!targetTokens.length) return true;
+
+  const europeanCountries = [
+    'united kingdom', 'uk', 'great britain', 'england', 'scotland', 'wales', 'northern ireland',
+    'germany', 'deutschland', 'france', 'netherlands', 'holland', 'sweden', 'norway', 'denmark',
+    'finland', 'switzerland', 'spain', 'italy', 'portugal', 'belgium', 'austria', 'ireland',
+    'poland', 'czech', 'czechia', 'luxembourg', 'greece', 'hungary', 'romania', 'iceland',
+    'estonia', 'latvia', 'lithuania', 'slovakia', 'slovenia', 'croatia', 'bulgaria'
+  ];
+
+  const hasCanadaHint = /\b(?:canada|canadian|alberta|british columbia|manitoba|new brunswick|newfoundland|nova scotia|ontario|prince edward island|quebec|saskatchewan|toronto|vancouver|montreal|calgary|ottawa|edmonton|winnipeg|halifax)\b/.test(candPad);
+  const hasUsHint = /\b(?:united states|usa|u s a|california|texas|new york|florida|illinois|massachusetts|washington|colorado|georgia|north carolina|pennsylvania|ohio|michigan|virginia|arizona|new jersey|minnesota|oregon|tennessee|utah)\b/.test(candPad);
+
+  function matchesUs() {
+    if (hasUsHint || candPad.indexOf(' u s ') >= 0 || candPad.indexOf(' us ') >= 0) return true;
+    const stateMatch = candRaw.match(/,\s*(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)(?:\b|,|$)/);
+    if (!stateMatch) return false;
+    const code = stateMatch[1];
+    if (code === 'CA' && hasCanadaHint) return false;
+    if (code === 'DE' && /\b(?:germany|deutschland)\b/.test(candPad)) return false;
+    if (code === 'IN' && /\bindia\b/.test(candPad)) return false;
+    return true;
+  }
+
+  function matchesCanada() {
+    if (candPad.indexOf(' canada ') >= 0 || candPad.indexOf(' canadian ') >= 0) return true;
+    if (!hasUsHint && /\b(?:alberta|british columbia|manitoba|new brunswick|newfoundland|nova scotia|ontario|prince edward island|quebec|saskatchewan)\b/.test(candPad)) {
+      return true;
+    }
+    return /,\s*(?:AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT)(?:\b|,|$)/.test(candRaw);
+  }
+
+  function matchesUk() {
+    if (/\b(?:united kingdom|uk|u k|great britain|england|scotland|wales|northern ireland)\b/.test(candPad)) {
+      return true;
+    }
+    return candPad.indexOf(' london ') >= 0 && !hasCanadaHint;
+  }
+
+  for (let i = 0; i < targetTokens.length; i++) {
+    const cleanTok = String(targetTokens[i] || '').replace(/\bonly\b/gi, '').replace(/\s+/g, ' ').trim();
+    if (!cleanTok) continue;
+    const tokLow = cleanTok.toLowerCase();
+
+    if (tokLow === 'global' || tokLow === 'any' || tokLow === 'all' || tokLow === 'worldwide') return true;
+    if (tokLow === 'united states' || tokLow === 'usa' || tokLow === 'us' || tokLow === 'u.s.' || tokLow === 'u.s.a.' || tokLow === 'united states of america') {
+      if (matchesUs()) return true;
+      continue;
+    }
+    if (tokLow === 'canada') {
+      if (matchesCanada()) return true;
+      continue;
+    }
+    if (tokLow === 'north america') {
+      if (matchesUs() || matchesCanada() || candPad.indexOf(' mexico ') >= 0 || candPad.indexOf(' north america ') >= 0) return true;
+      continue;
+    }
+    if (tokLow === 'united kingdom' || tokLow === 'uk' || tokLow === 'u.k.' || tokLow === 'great britain') {
+      if (matchesUk()) return true;
+      continue;
+    }
+    if (tokLow === 'europe' || tokLow === 'eu' || tokLow === 'european union') {
+      if (candPad.indexOf(' europe ') >= 0 || candPad.indexOf(' european union ') >= 0 || candPad.indexOf(' eu ') >= 0 || matchesUk()) return true;
+      for (let e = 0; e < europeanCountries.length; e++) {
+        if (candPad.indexOf(' ' + europeanCountries[e] + ' ') >= 0) return true;
+      }
+      continue;
+    }
+
+    const normTok = tokLow.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (normTok && candPad.indexOf(' ' + normTok + ' ') >= 0) return true;
+  }
+
+  return false;
+}
+
+function isCandidateIndustryWithinTarget_(candidateIndustryStr, targetIndustryStr) {
+  const targetRaw = String(targetIndustryStr || '').trim();
+  if (!targetRaw || /^(?:any|all)$/i.test(targetRaw)) return true;
+  if (isDiscoveryMissingFact_(candidateIndustryStr)) return true;
+
+  const candPad = ' ' + String(candidateIndustryStr || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
+  const targetPad = ' ' + targetRaw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
+
+  const sectorGroups = [
+    {
+      triggers: ['energy', 'cleantech', 'clean tech', 'utilities', 'utility', 'oil', 'gas', 'renewable', 'power', 'solar', 'wind', 'hydrogen', 'mining'],
+      matches: ['energy', 'cleantech', 'clean tech', 'utility', 'utilities', 'oil', 'gas', 'petroleum', 'power', 'renewable', 'renewables', 'solar', 'wind', 'hydro', 'hydrogen', 'geothermal', 'nuclear', 'grid', 'electric', 'electricity', 'environmental', 'environment', 'sustainability', 'carbon', 'pipeline', 'fuel', 'battery', 'storage', 'mining', 'metals', 'resources']
+    },
+    {
+      triggers: ['freight', 'logistics', 'supply chain', 'transportation', 'transport', 'industrial equipment', 'shipping', 'warehousing'],
+      matches: ['freight', 'logistics', 'supply chain', 'transportation', 'transport', 'trucking', 'rail', 'railroad', 'maritime', 'shipping', 'warehousing', 'warehouse', 'distribution', 'cargo', 'fleet', 'delivery', 'courier', 'aviation', 'aerospace', 'machinery', 'industrial', 'equipment', 'manufacturing', 'packaging', 'import', 'export', 'wholesale']
+    },
+    {
+      triggers: ['manufacturing', 'industrial', 'biotech', 'biotechnology', 'pharma', 'pharmaceutical'],
+      matches: ['manufacturing', 'manufacturer', 'industrial', 'machinery', 'engineering', 'biotech', 'biotechnology', 'pharma', 'pharmaceutical', 'pharmaceuticals', 'life sciences', 'medical', 'healthcare', 'automotive', 'aerospace', 'defense', 'chemical', 'chemicals', 'plastics', 'metals', 'steel', 'semiconductor', 'semiconductors', 'electronics', 'electrical', 'hardware', 'food production', 'textiles', 'building materials', 'construction', 'packaging', 'automation', 'paper', 'forest products']
+    },
+    {
+      triggers: ['financial', 'finance', 'fintech', 'banking', 'bank', 'insurance', 'saas', 'software'],
+      matches: ['financial', 'finance', 'fintech', 'bank', 'banking', 'insurance', 'insurtech', 'investment', 'capital markets', 'wealth', 'asset management', 'credit', 'lending', 'payments', 'payment', 'accounting', 'venture', 'private equity', 'software', 'saas', 'information technology', 'computer software', 'internet', 'cloud']
+    },
+    {
+      triggers: ['retail', 'consumer', 'ecommerce', 'e commerce', 'apparel', 'hospitality'],
+      matches: ['retail', 'consumer', 'e commerce', 'ecommerce', 'apparel', 'fashion', 'food', 'beverage', 'beverages', 'grocery', 'supermarket', 'wholesale', 'merchandise', 'luxury', 'hospitality', 'sporting goods', 'home', 'cosmetics', 'beauty', 'furniture', 'restaurants']
+    }
+  ];
+
+  for (let g = 0; g < sectorGroups.length; g++) {
+    const grp = sectorGroups[g];
+    const hasTrigger = grp.triggers.some(function(tr) {
+      return targetPad.indexOf(' ' + tr + ' ') >= 0;
+    });
+    if (hasTrigger) {
+      const hasMatch = grp.matches.some(function(m) {
+        return candPad.indexOf(' ' + m + ' ') >= 0;
+      });
+      if (hasMatch) return true;
+    }
+  }
+
+  const stopWords = {
+    'and': true, 'the': true, 'for': true, 'with': true, 'only': true,
+    'sector': true, 'sectors': true, 'industry': true, 'industries': true,
+    'service': true, 'services': true, 'company': true, 'companies': true,
+    'goods': true, 'equipment': true, 'products': true, 'solutions': true
+  };
+  const targetWords = targetPad.trim().split(' ').filter(function(w) {
+    return w.length >= 4 && !stopWords[w];
+  });
+  const candWords = candPad.trim().split(' ').filter(Boolean);
+
+  for (let i = 0; i < targetWords.length; i++) {
+    const tw = targetWords[i];
+    if (candPad.indexOf(' ' + tw + ' ') >= 0) return true;
+    if (tw.length >= 5) {
+      const tStem = tw.slice(0, 5);
+      for (let j = 0; j < candWords.length; j++) {
+        if (candWords[j].length >= 5 && candWords[j].indexOf(tStem) === 0) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 function splitTargetingList_(rawStr, splitAmpersand) {
   const raw = String(rawStr || '').trim();
   if (!raw) return [];
@@ -2177,79 +2337,193 @@ function parseDiscoveryOpportunityScore_(item) {
   return { valid: false, score: null };
 }
 
-function buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, searchContext) {
-  const exactUrls = {};
-  const domains = {};
-  const chunkTexts = [];
+function normalizeDiscoveryEvidenceUrlKey_(url) {
+  const clean = String(url || '').trim().split('#')[0];
+  if (!clean) return '';
+  const base = (typeof normalizeSourceUrl_ === 'function')
+    ? normalizeSourceUrl_(clean)
+    : clean.replace(/\/+$/, '');
+  return String(base || '').trim().toLowerCase();
+}
 
-  function addUrl(rawUrl) {
-    const clean = String(rawUrl || '').trim();
-    if (!clean || !/^https?:\/\//i.test(clean)) return;
-    const norm = (typeof normalizeSourceUrl_ === 'function')
-      ? normalizeSourceUrl_(clean)
-      : clean.replace(/\/+$/, '').toLowerCase();
-    if (norm) exactUrls[norm] = true;
-    const dom = extractDiscoveryDomainFromUrl_(clean);
-    if (dom && dom.indexOf('vertexaisearch.cloud.google.com') < 0) {
-      domains[dom] = true;
+function isSameOrSubdomainForEvidence_(candidateDom, targetDom) {
+  const cand = extractDiscoveryDomainFromUrl_(candidateDom);
+  const target = extractDiscoveryDomainFromUrl_(targetDom);
+  if (!cand || !target || cand.indexOf('.') < 0 || target.indexOf('.') < 0) return false;
+  if (cand === target) return true;
+  if (cand.length > target.length && cand.slice(-target.length - 1) === ('.' + target)) return true;
+  if (target.length > cand.length && target.slice(-cand.length - 1) === ('.' + cand)) return true;
+  return false;
+}
+
+function doesDiscoveryEvidenceMatchCompany_(entry, companyName, companyDomain) {
+  if (!entry || typeof entry !== 'object') return false;
+  const targetDom = extractDiscoveryDomainFromUrl_(companyDomain);
+
+  if (targetDom && entry.domain && isSameOrSubdomainForEvidence_(entry.domain, targetDom)) {
+    return true;
+  }
+
+  const rawHaystack = (
+    String(entry.title || '') + ' ' +
+    String(entry.snippet || '') + ' ' +
+    String(entry.url || '')
+  ).toLowerCase();
+  if (!rawHaystack.trim()) return false;
+
+  if (targetDom && targetDom.length >= 4) {
+    const escapedDom = targetDom.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const domRegex = new RegExp('(^|[^a-z0-9-])' + escapedDom + '($|[^a-z0-9-])', 'i');
+    if (domRegex.test(rawHaystack)) {
+      return true;
     }
+  }
+
+  const normHaystack = ' ' + rawHaystack.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
+  const genericSingleWords = {
+    'energy': true, 'power': true, 'solar': true, 'water': true, 'solutions': true,
+    'services': true, 'group': true, 'systems': true, 'partners': true, 'capital': true,
+    'industries': true, 'industrial': true, 'logistics': true, 'manufacturing': true,
+    'consulting': true, 'holdings': true, 'ventures': true, 'resources': true,
+    'technologies': true, 'technology': true, 'enterprises': true, 'management': true
+  };
+
+  const variants = getCompanyNameVariantsForDedup_(companyName);
+  for (let i = 0; i < variants.length; i++) {
+    const v = String(variants[i] || '').trim();
+    if (!v || v.length < 4) continue;
+    const words = v.split(' ').filter(Boolean);
+    if (words.length === 1 && (isGenericCompanyPrefixWord_(v) || genericSingleWords[v])) {
+      continue;
+    }
+    if (normHaystack.indexOf(' ' + v + ' ') >= 0) {
+      return true;
+    }
+    if (words.length >= 3) {
+      const twoWordPrefix = words.slice(0, 2).join(' ');
+      if (twoWordPrefix.length >= 8 &&
+          !(isGenericCompanyPrefixWord_(words[0]) && genericSingleWords[words[1]]) &&
+          normHaystack.indexOf(' ' + twoWordPrefix + ' ') >= 0) {
+        return true;
+      }
+    }
+  }
+
+  if (targetDom) {
+    const brandStem = extractDomainBrandStem_(targetDom);
+    if (brandStem &&
+        brandStem.length >= 5 &&
+        !isGenericCompanyPrefixWord_(brandStem) &&
+        !genericSingleWords[brandStem] &&
+        normHaystack.indexOf(' ' + brandStem + ' ') >= 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function buildDiscoveryEvidenceIndex_(aiResponse, grounding, b2bCandidates, searchContext) {
+  const entries = [];
+  const byUrl = {};
+
+  function addEntry(rawUrl, title, snippet, sourceType, queryUsed) {
+    const cleanUrl = String(rawUrl || '').trim();
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) return;
+    const normUrl = normalizeDiscoveryEvidenceUrlKey_(cleanUrl);
+    if (!normUrl) return;
+
+    const rawDom = extractDiscoveryDomainFromUrl_(cleanUrl);
+    const isRedirect = Boolean(rawDom && rawDom.indexOf('vertexaisearch.cloud.google.com') >= 0);
+    const domain = isRedirect ? '' : rawDom;
+    const cleanTitle = String(title || '').trim();
+    const cleanSnippet = String(snippet || '').trim();
+    const cleanQuery = String(queryUsed || '').trim();
+
+    if (byUrl[normUrl]) {
+      const existing = byUrl[normUrl];
+      if (cleanTitle && existing.title.toLowerCase().indexOf(cleanTitle.toLowerCase()) < 0) {
+        existing.title = existing.title ? (existing.title + ' | ' + cleanTitle) : cleanTitle;
+      }
+      if (cleanSnippet && existing.snippet.toLowerCase().indexOf(cleanSnippet.toLowerCase()) < 0) {
+        existing.snippet = existing.snippet ? (existing.snippet + ' | ' + cleanSnippet) : cleanSnippet;
+      }
+      if (cleanQuery && !existing.queryUsed) {
+        existing.queryUsed = cleanQuery;
+      }
+      return;
+    }
+
+    const entry = {
+      url: cleanUrl,
+      normUrl: normUrl,
+      domain: domain,
+      isRedirect: isRedirect,
+      title: cleanTitle,
+      snippet: cleanSnippet,
+      sourceType: sourceType || 'web',
+      queryUsed: cleanQuery
+    };
+    byUrl[normUrl] = entry;
+    entries.push(entry);
+  }
+
+  if (searchContext && Array.isArray(searchContext.results)) {
+    searchContext.results.forEach(function(r) {
+      if (!r || !r.link) return;
+      addEntry(r.link, r.title, r.snippet, 'search', r.queryUsed);
+    });
   }
 
   if (searchContext && searchContext.verifiedUrls) {
     Object.keys(searchContext.verifiedUrls).forEach(function(u) {
-      exactUrls[u] = true;
-      const dom = extractDiscoveryDomainFromUrl_(u);
-      if (dom) domains[dom] = true;
-    });
-  }
-  if (searchContext && Array.isArray(searchContext.results)) {
-    searchContext.results.forEach(function(r) {
-      if (!r) return;
-      if (r.link) addUrl(r.link);
-      const combo = (String(r.title || '') + ' ' + String(r.snippet || '')).toLowerCase();
-      if (combo.trim()) chunkTexts.push(combo);
+      addEntry(u, '', '', 'search', searchContext.verifiedUrls[u]);
     });
   }
 
   if (grounding && grounding.citationsByUrl) {
     Object.keys(grounding.citationsByUrl).forEach(function(u) {
-      exactUrls[u] = true;
-      const dom = extractDiscoveryDomainFromUrl_(u);
-      if (dom && dom.indexOf('vertexaisearch.cloud.google.com') < 0) {
-        domains[dom] = true;
+      const c = grounding.citationsByUrl[u];
+      const cUrl = (c && typeof c === 'object' && c.url) ? c.url : u;
+      const cTitle = (c && typeof c === 'object' && c.title) ? c.title : '';
+      addEntry(cUrl, cTitle, '', 'ai', '');
+    });
+  }
+
+  if (aiResponse && Array.isArray(aiResponse.citations)) {
+    aiResponse.citations.forEach(function(c) {
+      if (typeof c === 'string') {
+        addEntry(c, '', '', 'ai', '');
+      } else if (c && typeof c === 'object') {
+        addEntry(c.url || c.uri, c.title || '', c.snippet || '', 'ai', '');
       }
     });
   }
-  if (aiResponse && Array.isArray(aiResponse.citations)) {
-    aiResponse.citations.forEach(function(u) { addUrl(u); });
-  }
 
   const raw = aiResponse && aiResponse.raw ? aiResponse.raw : null;
-  const chunks = (raw && raw.candidates && raw.candidates[0] && raw.candidates[0].groundingMetadata &&
-    Array.isArray(raw.candidates[0].groundingMetadata.groundingChunks))
-    ? raw.candidates[0].groundingMetadata.groundingChunks
-    : [];
-  chunks.forEach(function(chunk) {
-    if (!chunk || !chunk.web) return;
-    if (chunk.web.uri) addUrl(chunk.web.uri);
-    const titleLow = String(chunk.web.title || '').trim().toLowerCase();
-    if (titleLow) chunkTexts.push(titleLow);
+  const gm = (raw && raw.candidates && raw.candidates[0]) ? raw.candidates[0].groundingMetadata : null;
+  const supports = (gm && Array.isArray(gm.groundingSupports)) ? gm.groundingSupports : [];
+  const supportTextsByChunkIdx = {};
+  supports.forEach(function(sup) {
+    if (!sup || !sup.segment || !sup.segment.text || !Array.isArray(sup.groundingChunkIndices)) return;
+    const segText = String(sup.segment.text || '').trim();
+    if (!segText) return;
+    sup.groundingChunkIndices.forEach(function(idx) {
+      if (!supportTextsByChunkIdx[idx]) supportTextsByChunkIdx[idx] = [];
+      supportTextsByChunkIdx[idx].push(segText);
+    });
   });
 
-  (b2bCandidates || []).forEach(function(c) {
-    if (!c) return;
-    if (c.website) addUrl(c.website);
-    if (c.linkedinUrl) addUrl(c.linkedinUrl);
-    if (c.domain) {
-      const b2bDom = extractDiscoveryDomainFromUrl_(c.domain);
-      if (b2bDom) domains[b2bDom] = true;
-    }
+  const chunks = (gm && Array.isArray(gm.groundingChunks)) ? gm.groundingChunks : [];
+  chunks.forEach(function(chunk, idx) {
+    if (!chunk || !chunk.web) return;
+    const segSnippet = Array.isArray(supportTextsByChunkIdx[idx]) ? supportTextsByChunkIdx[idx].join(' ') : '';
+    addEntry(chunk.web.uri, chunk.web.title || '', segSnippet, 'ai', '');
   });
 
   return {
-    exactUrls: exactUrls,
-    domains: domains,
-    chunkTexts: chunkTexts
+    entries: entries,
+    byUrl: byUrl
   };
 }
 
@@ -2379,9 +2653,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   }
 
   function normEvidenceUrlKey(url) {
-    return (typeof normalizeSourceUrl_ === 'function')
-      ? normalizeSourceUrl_(url)
-      : String(url || '').replace(/\/+$/, '').toLowerCase();
+    return normalizeDiscoveryEvidenceUrlKey_(url);
   }
 
   discoveredCompanies.forEach(function(item) {
@@ -2466,25 +2738,49 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
 
     const sourceUrl = evidenceUrlsList[0] || '';
     const normSourceUrl = sourceUrl ? normEvidenceUrlKey(sourceUrl) : '';
-    const normCompStem = normalizeCompanyNameForDedup_(companyName);
 
-    const isExactUrlGrounded = evidenceUrlsList.some(function(u) {
-      const nk = normEvidenceUrlKey(u);
-      return Boolean(nk && evidenceIndex.exactUrls[nk]);
+    const b2bExactUrlMap = {};
+    if (matchedB2b) {
+      [matchedB2b.website, matchedB2b.linkedinUrl, matchedB2b.domain ? ('https://' + matchedB2b.domain) : ''].forEach(function(bUrl) {
+        const bKey = normEvidenceUrlKey(bUrl);
+        if (bKey) b2bExactUrlMap[bKey] = true;
+      });
+    }
+
+    const matchedCompanyEntries = evidenceIndex.entries.filter(function(entry) {
+      return doesDiscoveryEvidenceMatchCompany_(entry, companyName, domain);
     });
-    const isDomainGrounded = Boolean(
+
+    const matchedEvidenceUrlEntries = [];
+    evidenceUrlsList.forEach(function(u) {
+      const nk = normEvidenceUrlKey(u);
+      if (!nk) return;
+      const entry = evidenceIndex.byUrl[nk];
+      if (entry && doesDiscoveryEvidenceMatchCompany_(entry, companyName, domain)) {
+        matchedEvidenceUrlEntries.push(entry);
+        return;
+      }
+      const uDom = extractDiscoveryDomainFromUrl_(u);
+      if (uDom && domain && isSameOrSubdomainForEvidence_(uDom, domain) && matchedCompanyEntries.length > 0) {
+        matchedEvidenceUrlEntries.push(matchedCompanyEntries[0]);
+      }
+    });
+
+    const sourceUrlDom = sourceUrl ? extractDiscoveryDomainFromUrl_(sourceUrl) : '';
+    const sourceUrlIsOwnDomain = Boolean(sourceUrlDom && domain && isSameOrSubdomainForEvidence_(sourceUrlDom, domain));
+    const hasMatchedRedirectGrounding = matchedCompanyEntries.some(function(entry) {
+      return Boolean(entry.isRedirect);
+    });
+
+    const hasMatchingEvidence = Boolean(
       matchedB2b ||
-      (domain && evidenceIndex.domains[domain]) ||
-      evidenceUrlsList.some(function(u) {
-        const d = extractDiscoveryDomainFromUrl_(u);
-        return Boolean(d && evidenceIndex.domains[d]);
-      }) ||
-      evidenceIndex.chunkTexts.some(function(txt) {
-        return Boolean((domain && txt.indexOf(domain) >= 0) || (normCompStem.length >= 5 && txt.indexOf(normCompStem) >= 0));
-      })
+      matchedEvidenceUrlEntries.length > 0 ||
+      hasMatchedRedirectGrounding ||
+      (matchedCompanyEntries.length > 0 && (!sourceUrl || sourceUrlIsOwnDomain))
     );
-    const hasMatchingEvidence = Boolean(isExactUrlGrounded || isDomainGrounded);
     const sizeMatchesTarget = isCandidateSizeWithinTarget_(empSize, config.size);
+    const countryMatchesTarget = isCandidateCountryWithinTarget_(hq, config.country);
+    const industryMatchesTarget = isCandidateIndustryWithinTarget_(ind, config.industry);
 
     // Verification Status reflects evidence/B2B grounding only — never overwritten by score qualification
     const intelVerificationStatus = hasMatchingEvidence ? 'Verified' : 'Needs review';
@@ -2524,6 +2820,18 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       rationaleFallback = 'Held in Needs Review: company size ("' + empSize + '") is outside target range ("' + config.size + '").';
       needsReviewCount++;
       if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (size ' + empSize + ')');
+    } else if (!countryMatchesTarget) {
+      dbStatus = 'Needs Review';
+      intelHumanReviewStatus = 'Pending';
+      rationaleFallback = 'Held in Needs Review: company geography ("' + hq + '") does not match target ("' + config.country + '").';
+      needsReviewCount++;
+      if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (country ' + hq + ')');
+    } else if (!industryMatchesTarget) {
+      dbStatus = 'Needs Review';
+      intelHumanReviewStatus = 'Pending';
+      rationaleFallback = 'Held in Needs Review: company industry ("' + ind + '") does not match target ("' + config.industry + '").';
+      needsReviewCount++;
+      if (needsReviewSamples.length < 3) needsReviewSamples.push(companyName + ' (industry ' + ind + ')');
     } else {
       dbStatus = 'Qualified';
       intelHumanReviewStatus = 'Pending';
@@ -2626,15 +2934,28 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
         seenClaimKeys[claimKey] = true;
 
         const evDom = extractDiscoveryDomainFromUrl_(evUrl);
-        const evExactGrounded = Boolean(evNormUrl && evidenceIndex.exactUrls[evNormUrl]);
-        const evDomainGrounded = Boolean(matchedB2b || (evDom && evidenceIndex.domains[evDom]));
+        const evEntry = evNormUrl ? evidenceIndex.byUrl[evNormUrl] : null;
+        const evIsB2bUrl = Boolean(matchedB2b && evNormUrl && b2bExactUrlMap[evNormUrl]);
+        const evIsMatchedEntryUrl = Boolean(evEntry && doesDiscoveryEvidenceMatchCompany_(evEntry, companyName, domain));
+        const evExactGrounded = Boolean(evIsMatchedEntryUrl || evIsB2bUrl);
+
+        const evIsOwnDomain = Boolean(evDom && domain && isSameOrSubdomainForEvidence_(evDom, domain));
+        const evDomainGrounded = Boolean(
+          (evIsOwnDomain && (matchedB2b || matchedCompanyEntries.length > 0)) ||
+          (evDom && matchedCompanyEntries.some(function(entry) {
+            return Boolean(entry.domain && isSameOrSubdomainForEvidence_(entry.domain, evDom));
+          }))
+        );
         const aiConfLow = String(ev.confidence || '').trim().toLowerCase();
         const evScore = evExactGrounded
           ? 'High'
           : (evDomainGrounded
             ? 'Medium'
-            : (aiConfLow === 'low' ? 'Low' : (aiConfLow === 'medium' ? 'Medium' : 'Unknown')));
-        const queryUsed = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[evNormUrl]) || defaultSearchQuery;
+            : (aiConfLow === 'low' ? 'Low' : 'Unknown'));
+        const rawEvQueryKey = (typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(evUrl) : evUrl;
+        const queryUsed = (evEntry && evEntry.queryUsed) ||
+          (searchContext && searchContext.verifiedUrls && (searchContext.verifiedUrls[evNormUrl] || searchContext.verifiedUrls[rawEvQueryKey])) ||
+          defaultSearchQuery;
 
         evidenceSheet.appendRow([
           'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
@@ -2651,12 +2972,20 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       });
 
       if (wroteEvidenceRows === 0 && sourceUrl) {
-        const verificationScore = isExactUrlGrounded ? 'High' : (isDomainGrounded ? 'Medium' : 'Unknown');
+        const srcEntry = normSourceUrl ? evidenceIndex.byUrl[normSourceUrl] : null;
+        const isSourceExactGrounded = Boolean(
+          (srcEntry && doesDiscoveryEvidenceMatchCompany_(srcEntry, companyName, domain)) ||
+          (matchedB2b && normSourceUrl && b2bExactUrlMap[normSourceUrl])
+        );
+        const verificationScore = isSourceExactGrounded ? 'High' : (hasMatchingEvidence ? 'Medium' : 'Unknown');
         const summaryFact = normalizeDiscoveryFactValue_(item.businessSummary || (matchedB2b && matchedB2b.summary), true);
         const snippet = (triggersVal !== 'N/A' && triggersVal !== 'Not found')
           ? triggersVal
           : (summaryFact !== 'Not found' ? summaryFact : companyName);
-        const queryUsedForUrl = (searchContext && searchContext.verifiedUrls && searchContext.verifiedUrls[normSourceUrl]) || defaultSearchQuery;
+        const rawSrcQueryKey = (typeof normalizeSourceUrl_ === 'function') ? normalizeSourceUrl_(sourceUrl) : sourceUrl;
+        const queryUsedForUrl = (srcEntry && srcEntry.queryUsed) ||
+          (searchContext && searchContext.verifiedUrls && (searchContext.verifiedUrls[normSourceUrl] || searchContext.verifiedUrls[rawSrcQueryKey])) ||
+          defaultSearchQuery;
 
         evidenceSheet.appendRow([
           'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
@@ -2699,7 +3028,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   }
 
   if (needsReviewCount > 0) {
-    const reviewWarn = needsReviewCount + ' discovered company record(s) held in "Needs Review" (missing score, out-of-range size, or ungrounded evidence): ' +
+    const reviewWarn = needsReviewCount + ' discovered company record(s) held in "Needs Review" (missing score, out-of-range size, geography/industry mismatch, or ungrounded evidence): ' +
       needsReviewSamples.join('; ') + '. Review in "Company Database" before Step 2.';
     if (runtimeState) {
       handleDiscoveryServiceBypass_(runtimeState, 'Company Discovery', config.department, campaignId, reviewWarn, false, 'COMPANY_NEEDS_REVIEW');
