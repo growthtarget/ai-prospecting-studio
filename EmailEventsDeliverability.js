@@ -503,12 +503,16 @@ function ensureDeliverabilityDashboardCurrent_(ss) {
     const reconFormula = String(dash.getRange('D89').getFormula() || '').trim();
     const fA7 = String(dash.getRange('A7').getFormula() || '');
     const fI1 = String(dash.getRange('I1').getFormula() || '');
-    const fB6 = String(dash.getRange('B6').getFormula() || '');
-    const fB11 = String(dash.getRange('B11').getFormula() || '');
+    const fA15 = String(dash.getRange('A15').getFormula() || '');
+    const fB15 = String(dash.getRange('B15').getFormula() || '');
+    const fA33 = String(dash.getRange('A33').getFormula() || '');
+    const fA51 = String(dash.getRange('A51').getFormula() || '');
+    const fB51 = String(dash.getRange('B51').getFormula() || '');
 
     if (reconTitle.indexOf('COUNT RECONCILIATION') < 0 || !reconFormula) {
       needsUpgrade = true;
-    } else if (/1000\b/.test(fA7) || /1000\b/.test(fI1) || /1000\b/.test(fB6) || /1000\b/.test(fB11)) {
+    } else if (/1000\b/.test(fA7) || /1000\b/.test(fI1) || /1000\b/.test(fA15) ||
+        /1000\b/.test(fB15) || /1000\b/.test(fA33) || /1000\b/.test(fA51) || /1000\b/.test(fB51)) {
       needsUpgrade = true;
     } else if (fI1.indexOf('MAXIFS') < 0) {
       needsUpgrade = true;
