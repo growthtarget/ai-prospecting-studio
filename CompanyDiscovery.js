@@ -1604,7 +1604,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       ? Math.max(1, Math.floor(parsedLimit))
       : 5;
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
-    const existingCount = existingCompanies.length;
+    const existingCount = countActiveDiscoveryCompanies_(existingCompanies);
     const remainingNeeded = Math.max(0, companyLimit - existingCount);
 
     if (remainingNeeded === 0) {
@@ -1613,7 +1613,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
         count: 0,
         alreadyAtLimit: true,
         message: 'No new companies added: Campaign ' + config.id + ' already has ' + existingCount +
-          ' discovered company record(s), meeting your Discovery Limit of ' + companyLimit +
+          ' active company record(s) (Qualified or Needs Review), meeting your Discovery Limit of ' + companyLimit +
           '. Increase Discovery Limit above ' + existingCount + ' in the Control Panel to discover more.'
       };
     }
@@ -1656,7 +1656,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
 
     // Stage 3: Primary AI Evaluation, Scoring & Gap-Filling
     const useAiWebSearch = !searchContext.hasResults;
-    const promptCandidateCount = (existingCount > 0 || b2bResult.candidates.length < batchTarget)
+    const promptCandidateCount = (existingCompanies.length > 0 || b2bResult.candidates.length < batchTarget)
       ? Math.min(25, batchTarget + 2)
       : batchTarget;
 
@@ -1732,6 +1732,9 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     );
     updateCampaignDiscoveryCounts_(spreadsheet, config.id);
 
+    const activeTotalAfterRun = addedCount > 0
+      ? countActiveDiscoveryCompanies_(getExistingCampaignCompanies_(spreadsheet, config.id))
+      : existingCount;
     const modelNote = (aiResponse && aiResponse.modelUsed && aiResponse.modelUsed !== model)
       ? (' (AI fallback model: ' + aiResponse.modelUsed + ')')
       : '';
@@ -1741,8 +1744,8 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       'COMPANY_DISCOVERY_COMPLETE',
       discoveryMethodLabel,
       addedCount > 0 ? 'SUCCESS' : 'WARN',
-      '[' + config.department + '] Added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
-      (existingCount + addedCount) + '/' + companyLimit + ')' + modelNote + '.'
+      '[' + config.department + '] Added ' + addedCount + ' net-new company record(s) (Active campaign total: ' +
+      activeTotalAfterRun + '/' + companyLimit + ')' + modelNote + '.'
     );
 
     if (typeof updateDashboardForActiveCampaign === 'function' &&
@@ -1765,7 +1768,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       };
     }
 
-    const stillRemainingAfterRun = Math.max(0, companyLimit - (existingCount + addedCount));
+    const stillRemainingAfterRun = Math.max(0, companyLimit - activeTotalAfterRun);
     const nextBatchHint = stillRemainingAfterRun > 0
       ? (' (' + stillRemainingAfterRun + ' more needed to reach your Discovery Limit of ' + companyLimit + ' — click Discover again for the next batch.)')
       : '';
@@ -1775,8 +1778,8 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
       count: addedCount,
       hasWarnings: hasWarnings,
       warnings: runtimeState.warnings,
-      message: 'Discovered ' + addedCount + ' net-new company record(s) (Campaign total: ' +
-        (existingCount + addedCount) + ' / ' + companyLimit + ') using ' + discoveryMethodLabel +
+      message: 'Discovered ' + addedCount + ' net-new company record(s) (Active campaign total: ' +
+        activeTotalAfterRun + ' / ' + companyLimit + ') using ' + discoveryMethodLabel +
         ' for ' + config.department + '! Populated in "Company Database", "Company Intelligence", and "Research Evidence".' +
         nextBatchHint + warningSuffix
     };
@@ -1834,12 +1837,12 @@ function runCompanyDiscoveryForSelectedCampaign() {
       ? Math.max(1, Math.floor(parsedLimit))
       : 5;
     const existingCompanies = getExistingCampaignCompanies_(spreadsheet, config.id);
-    const existingCount = existingCompanies.length;
+    const existingCount = countActiveDiscoveryCompanies_(existingCompanies);
     const remainingNeeded = Math.max(0, companyLimit - existingCount);
 
     if (remainingNeeded === 0) {
       const limitMsg = 'Campaign ' + config.id + ' already has ' + existingCount +
-        ' discovered company record(s), meeting your Discovery Limit of ' + companyLimit + '.\n\n' +
+        ' active company record(s) (Qualified or Needs Review), meeting your Discovery Limit of ' + companyLimit + '.\n\n' +
         'To discover more companies, increase Discovery Limit above ' + existingCount +
         ' in the Campaign Control Panel (or remove unwanted/duplicate rows first).';
       if (ui) ui.alert('Discovery Limit Reached', limitMsg, ui.ButtonSet.OK);
@@ -1901,7 +1904,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
     stackParts.push(aiLabel);
     const discoveryMethodLabel = stackParts.join(' + ');
 
-    const promptCandidateCount = (existingCount > 0 || b2bResult.candidates.length < batchTarget)
+    const promptCandidateCount = (existingCompanies.length > 0 || b2bResult.candidates.length < batchTarget)
       ? Math.min(25, batchTarget + 2)
       : batchTarget;
 
@@ -1967,6 +1970,9 @@ function runCompanyDiscoveryForSelectedCampaign() {
     );
     updateCampaignDiscoveryCounts_(spreadsheet, config.id);
 
+    const activeTotalAfterRun = addedCount > 0
+      ? countActiveDiscoveryCompanies_(getExistingCampaignCompanies_(spreadsheet, config.id))
+      : existingCount;
     const modelNote = (aiResponse && aiResponse.modelUsed && aiResponse.modelUsed !== model)
       ? (' (AI fallback model: ' + aiResponse.modelUsed + ')')
       : '';
@@ -1976,8 +1982,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
       'COMPANY_DISCOVERY_COMPLETE',
       discoveryMethodLabel,
       addedCount > 0 ? 'SUCCESS' : 'WARN',
-      '[' + config.department + '] Added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
-      (existingCount + addedCount) + '/' + companyLimit + ')' + modelNote + '.'
+      '[' + config.department + '] Added ' + addedCount + ' net-new company record(s) (Active campaign total: ' +
+      activeTotalAfterRun + '/' + companyLimit + ')' + modelNote + '.'
     );
 
     if (typeof updateDashboardForActiveCampaign === 'function' &&
@@ -1986,7 +1992,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
       updateDashboardForActiveCampaign(config.id);
     }
 
-    const stillRemainingAfterRun = Math.max(0, companyLimit - (existingCount + addedCount));
+    const stillRemainingAfterRun = Math.max(0, companyLimit - activeTotalAfterRun);
     const nextBatchNote = stillRemainingAfterRun > 0
       ? ('\n' + stillRemainingAfterRun + ' more needed to reach your Discovery Limit of ' + companyLimit + ' — run Discover again for the next batch.')
       : '';
@@ -2001,8 +2007,8 @@ function runCompanyDiscoveryForSelectedCampaign() {
       } else {
         ui.alert(
           'Company Discovery Complete',
-          'Discovered and added ' + addedCount + ' net-new company record(s) (Campaign total: ' +
-          (existingCount + addedCount) + ' / ' + companyLimit + ') to "Company Database", "Company Intelligence", and "Research Evidence" using ' +
+          'Discovered and added ' + addedCount + ' net-new company record(s) (Active campaign total: ' +
+          activeTotalAfterRun + ' / ' + companyLimit + ') to "Company Database", "Company Intelligence", and "Research Evidence" using ' +
           discoveryMethodLabel + ' for ' + config.department + '.' + nextBatchNote + '\n\n' +
           'Next Step: Review discovered companies in "Company Intelligence" / "Company Database" (set Human Review Status = "Accepted" or click "Approve Selected Companies"), then run "2. Run Persona Mapper" to find decision-makers and draft outreach.' + warningSuffix,
           ui.ButtonSet.OK
@@ -2640,6 +2646,9 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
   let needsReviewCount = 0;
   const placeholderSamples = [];
   const needsReviewSamples = [];
+  const dbRowsToAppend = [];
+  const intelRowsToAppend = [];
+  const evidenceRowsToAppend = [];
   const now = new Date();
   const dateStr = formatDiscoveryIsoDate_(now, spreadsheet);
   const isoTsStr = formatDiscoveryIsoTimestamp_(now, spreadsheet);
@@ -2851,7 +2860,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
       'Status': dbStatus,
       'Persona Mapping Status': ''
     };
-    dbSheet.appendRow(buildDiscoveryRowFromHeaders_(dbHeaders, dbRecord));
+    dbRowsToAppend.push(buildDiscoveryRowFromHeaders_(dbHeaders, dbRecord));
 
     existingDbRecords.push({
       'Campaign ID': campaignId,
@@ -2908,7 +2917,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
         'Last Enriched At': isoTsStr,
         'Company Score Rationale': finalRationale
       };
-      intelSheet.appendRow(buildDiscoveryRowFromHeaders_(intelHeaders, intelRecord));
+      intelRowsToAppend.push(buildDiscoveryRowFromHeaders_(intelHeaders, intelRecord));
 
       existingIntelRecords.push({
         'Campaign ID': campaignId,
@@ -2957,7 +2966,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
           (searchContext && searchContext.verifiedUrls && (searchContext.verifiedUrls[evNormUrl] || searchContext.verifiedUrls[rawEvQueryKey])) ||
           defaultSearchQuery;
 
-        evidenceSheet.appendRow([
+        evidenceRowsToAppend.push([
           'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
           campaignId,
           companyName,
@@ -2987,7 +2996,7 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
           (searchContext && searchContext.verifiedUrls && (searchContext.verifiedUrls[normSourceUrl] || searchContext.verifiedUrls[rawSrcQueryKey])) ||
           defaultSearchQuery;
 
-        evidenceSheet.appendRow([
+        evidenceRowsToAppend.push([
           'EVD-' + Utilities.getUuid().slice(0, 6).toUpperCase(),
           campaignId,
           companyName,
@@ -3003,6 +3012,34 @@ function saveDiscoveredCompanies_(spreadsheet, campaignId, discoveredCompanies, 
 
     addedCount++;
   });
+
+  if (dbRowsToAppend.length > 0) {
+    const dbStartRow = dbSheet.getLastRow() + 1;
+    const dbDateCol = dbHeaders.indexOf('Discovery Date');
+    if (dbDateCol >= 0) {
+      dbSheet.getRange(dbStartRow, dbDateCol + 1, dbRowsToAppend.length, 1).setNumberFormat('yyyy-mm-dd');
+    }
+    dbSheet.getRange(dbStartRow, 1, dbRowsToAppend.length, dbHeaders.length).setValues(dbRowsToAppend);
+  }
+
+  if (intelRowsToAppend.length > 0) {
+    const intelStartRow = intelSheet.getLastRow() + 1;
+    const evDateCol = intelHeaders.indexOf('Evidence Checked Date');
+    const enrichedAtCol = intelHeaders.indexOf('Last Enriched At');
+    if (evDateCol >= 0) {
+      intelSheet.getRange(intelStartRow, evDateCol + 1, intelRowsToAppend.length, 1).setNumberFormat('yyyy-mm-dd');
+    }
+    if (enrichedAtCol >= 0) {
+      intelSheet.getRange(intelStartRow, enrichedAtCol + 1, intelRowsToAppend.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    }
+    intelSheet.getRange(intelStartRow, 1, intelRowsToAppend.length, intelHeaders.length).setValues(intelRowsToAppend);
+  }
+
+  if (evidenceSheet && evidenceRowsToAppend.length > 0) {
+    const evStartRow = evidenceSheet.getLastRow() + 1;
+    evidenceSheet.getRange(evStartRow, 9, evidenceRowsToAppend.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    evidenceSheet.getRange(evStartRow, 1, evidenceRowsToAppend.length, canonicalEvidenceHeaders.length).setValues(evidenceRowsToAppend);
+  }
 
   if (suppressedSkippedCount > 0) {
     logDiscoveryExecutionEvent_(
@@ -3053,7 +3090,7 @@ function getExistingCampaignCompanies_(spreadsheet, campaignId) {
 
   const targetCamp = String(campaignId || '').trim();
   const records = getDiscoverySheetRecords_(dbSheet);
-  const seenKeys = {};
+  const indexByKey = {};
   const list = [];
 
   records.forEach(function(row) {
@@ -3064,18 +3101,33 @@ function getExistingCampaignCompanies_(spreadsheet, campaignId) {
     const domain = extractDiscoveryDomainFromUrl_(row['Domain'] || row['Website'] || '');
     if (!companyName && !domain) return;
 
+    const status = String(row['Status'] || row['Qualification result'] || row['Qualification Result'] || '').trim();
     const dedupKey = normalizeCompanyNameForDedup_(companyName) + '|' + domain;
-    if (seenKeys[dedupKey]) return;
-    seenKeys[dedupKey] = true;
+    if (indexByKey[dedupKey] !== undefined) {
+      const existingIdx = indexByKey[dedupKey];
+      if (String(list[existingIdx].status || '').toLowerCase() === 'disqualified' &&
+          status.toLowerCase() !== 'disqualified') {
+        list[existingIdx].status = status;
+      }
+      return;
+    }
 
+    indexByKey[dedupKey] = list.length;
     list.push({
       companyId: String(row['Company ID'] || '').trim(),
       companyName: companyName,
-      domain: domain
+      domain: domain,
+      status: status
     });
   });
 
   return list;
+}
+
+function countActiveDiscoveryCompanies_(existingCompanies) {
+  return (existingCompanies || []).filter(function(item) {
+    return String((item && item.status) || '').trim().toLowerCase() !== 'disqualified';
+  }).length;
 }
 
 function isDuplicateCompanyInCampaign_(companyName, domain, existingRecords, campaignId) {
