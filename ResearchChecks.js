@@ -201,11 +201,11 @@ function runOfflineSampleChecks() {
 
   if (typeof isDuplicatePersonaInCampaign_ === 'function') {
     const sampleTracker = {
-      linkedinUrls: { 'linkedin.com/in/michele-harradence': true },
+      linkedInUrls: { 'https://www.linkedin.com/in/michele-harradence': true },
       emails: { 'sarah.jenkins@carbonsolutionsgroup.com': true },
-      nameCompanyKeys: {
-        'sarah jenkins|id:cmp-064b23': true,
-        'sarah jenkins|name:carbon solutions': true
+      nameAndCompany: {
+        'sarahjenkins|id:cmp-064b23': true,
+        'sarahjenkins::carbonsolutionsgroupcanada': true
       }
     };
     assert(
@@ -234,7 +234,163 @@ function runOfflineSampleChecks() {
     );
   }
 
-  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8 (10-col), Tab 9 (9-col), and Campaign Deduplication.';
+  // 7. Test New Safeguards: Evidence Binding, Geography/Industry Gates, Signal Dates, Candidate Validation & Bypasses
+  if (typeof buildDiscoveryEvidenceIndex_ === 'function' && typeof doesDiscoveryEvidenceMatchCompany_ === 'function') {
+    const mockAiResp = {
+      raw: {
+        candidates: [{
+          groundingMetadata: {
+            groundingChunks: [{
+              web: {
+                uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/mock123',
+                title: 'Acme Energy Inc. | Reuters'
+              }
+            }]
+          }
+        }]
+      },
+      citations: ['https://www.linkedin.com/company/acme-energy']
+    };
+    const mockSearchCtx = {
+      results: [
+        {
+          link: 'https://reuters.com/business/acme-energy-scope3',
+          title: 'Acme Energy launches Scope 3 audit',
+          snippet: 'Acme Energy Inc. expands clean supply chain reporting.',
+          queryUsed: 'Acme Energy ESG'
+        },
+        {
+          link: 'https://acmeenergy.com/sustainability',
+          title: 'Sustainability',
+          snippet: 'Annual ESG report',
+          queryUsed: 'site:acmeenergy.com'
+        }
+      ],
+      verifiedUrls: {
+        'https://reuters.com/business/acme-energy-scope3': 'Acme Energy ESG',
+        'https://acmeenergy.com/sustainability': 'site:acmeenergy.com'
+      }
+    };
+    const evIdx = buildDiscoveryEvidenceIndex_(mockAiResp, { citationsByUrl: {} }, [], mockSearchCtx);
+    const acmeMatches = evIdx.entries.filter(function(e) {
+      return doesDiscoveryEvidenceMatchCompany_(e, 'Acme Energy Inc.', 'acmeenergy.com');
+    });
+    const bogusMatches = evIdx.entries.filter(function(e) {
+      return doesDiscoveryEvidenceMatchCompany_(e, 'Bogus Corp', 'boguscorp.com');
+    });
+    assert(acmeMatches.length === 4, 'all 4 Acme Energy Search/LinkedIn/Gemini redirect entries bind specifically to Acme Energy');
+    assert(bogusMatches.length === 0, 'unrelated Bogus Corp receives zero matches from Acme batch evidence');
+  }
+
+  if (typeof isCandidateCountryWithinTarget_ === 'function' && typeof isCandidateIndustryWithinTarget_ === 'function') {
+    assert(isCandidateCountryWithinTarget_('Not found', 'United States Only') === true, 'Option B allows missing country');
+    assert(isCandidateCountryWithinTarget_('Houston, TX', 'United States Only') === true, 'US state abbreviation matches United States Only');
+    assert(isCandidateCountryWithinTarget_('Toronto, ON, CA', 'United States Only') === false, 'Toronto, ON, CA does not falsely match United States Only');
+    assert(isCandidateCountryWithinTarget_('Ontario, California, United States', 'Canada Only') === false, 'Ontario, California does not falsely match Canada Only');
+    assert(isCandidateCountryWithinTarget_('Stockholm, Sweden', 'United Kingdom & Europe') === true, 'Sweden matches United Kingdom & Europe');
+    assert(isCandidateCountryWithinTarget_('London, ON, Canada', 'United Kingdom & Europe') === false, 'London, Ontario does not falsely match United Kingdom & Europe');
+
+    assert(isCandidateIndustryWithinTarget_('Not found', 'Energy, CleanTech & Utilities') === true, 'Option B allows missing industry');
+    assert(isCandidateIndustryWithinTarget_('Oil & Energy', 'Energy, CleanTech & Utilities') === true, 'Oil & Energy matches Energy, CleanTech & Utilities');
+    assert(isCandidateIndustryWithinTarget_('Computer Software', 'Energy, CleanTech & Utilities') === false, 'Computer Software conflicts with Energy, CleanTech & Utilities');
+    assert(isCandidateIndustryWithinTarget_('Mechanical or Industrial Engineering', 'Manufacturing, Industrial, BioTech') === true, 'Industrial Engineering matches Manufacturing preset');
+  }
+
+  if (typeof evaluateSignalDateFreshness_ === 'function' && typeof computePersonaPriorityScore_ === 'function') {
+    const emptyDateRes = evaluateSignalDateFreshness_('', 12);
+    assert(emptyDateRes.isoDate === 'Unknown' && emptyDateRes.isUndated === true && emptyDateRes.isOutsideLookback === false, 'blank signal date returns Unknown & isUndated');
+    const sentinelDateRes = evaluateSignalDateFreshness_('Not found', 12);
+    assert(sentinelDateRes.isoDate === 'Unknown' && sentinelDateRes.isUndated === true, 'Not found signal date returns Unknown & isUndated');
+    const invalidDateRes = evaluateSignalDateFreshness_('Recent', 12);
+    assert(invalidDateRes.isoDate === 'Unknown' && invalidDateRes.isUndated === true, 'unparseable signal date returns Unknown & isUndated');
+
+    const recentIso = Utilities.formatDate(new Date(Date.now() - 30 * 86400000), 'UTC', 'yyyy-MM-dd');
+    const recentDateRes = evaluateSignalDateFreshness_(recentIso, 12);
+    assert(recentDateRes.isoDate === recentIso && recentDateRes.isUndated === false && recentDateRes.isOutsideLookback === false, 'recent dated signal passes lookback');
+
+    const staleIso = Utilities.formatDate(new Date(Date.now() - 550 * 86400000), 'UTC', 'yyyy-MM-dd');
+    const staleDateRes = evaluateSignalDateFreshness_(staleIso, 12);
+    assert(staleDateRes.isoDate === staleIso && staleDateRes.isUndated === false && staleDateRes.isOutsideLookback === true, 'expired dated signal flags isOutsideLookback');
+
+    const pWeights = {
+      'Email Priority Weight Company Score': 40,
+      'Email Priority Weight Persona Fit': 35,
+      'Email Priority Weight Buying Signal': 25
+    };
+    const pActive = computePersonaPriorityScore_(85, 88, 'Active', pWeights);
+    const pRelevant = computePersonaPriorityScore_(85, 88, 'Relevant', pWeights);
+    const pEmerging = computePersonaPriorityScore_(85, 88, 'Emerging', pWeights);
+    assert(pActive === 90 && pRelevant === 82 && pEmerging === 75, 'Active (90) > neutral Relevant (82) > expired Emerging (75)');
+  }
+
+  if (typeof isStructurallyValidPersonaEntry_ === 'function' && typeof sanitizePersonaCandidate_ === 'function' && typeof scorePersonaFit_ === 'function') {
+    assert(isStructurallyValidPersonaEntry_({}) === false, 'empty persona object rejected');
+    assert(isStructurallyValidPersonaEntry_({ name: 'Unknown' }) === false, 'Unknown persona rejected');
+    assert(isStructurallyValidPersonaEntry_({ name: 'Alice Martin', title: 'VP Procurement' }) === true, 'named persona accepted structurally');
+
+    const badCand = sanitizePersonaCandidate_({ name: 'VP Procurement', title: 'VP Procurement' }, { 'Company Name': 'Acme Corp' }, {}, {}, null, null);
+    assert(badCand.valid === false, 'title placeholder rejected as persona name');
+
+    const unverifiedLiCand = sanitizePersonaCandidate_(
+      { name: 'Alice Martin', title: 'VP Procurement', linkedinUrl: 'https://www.linkedin.com/in/alice-martin-fake' },
+      { 'Company Name': 'Acme Corp' },
+      { usedSearchGrounding: false, citations: [] },
+      { citationsByUrl: {} },
+      null,
+      null
+    );
+    assert(unverifiedLiCand.valid === true && unverifiedLiCand.strippedLinkedIn === true && unverifiedLiCand.persona.linkedinUrl === '', 'unverified guessed LinkedIn URL is stripped');
+
+    const fitVal = scorePersonaFit_({
+      decisionAuthority: 90,
+      functionalRelevance: 90,
+      opportunityConnection: 85,
+      recentActivity: 80,
+      evidenceQuality: 85
+    });
+    assert(fitVal === 87, 'scorePersonaFit_ computes expected weighted persona fit score');
+  }
+
+  if (typeof classifyPersonaAiBatchError_ === 'function') {
+    const authStop = classifyPersonaAiBatchError_('HTTP 401: INVALID_API_KEY');
+    assert(authStop.isHardStop === true && authStop.isProviderBatchStop === false, '401 auth failure is hard stop');
+
+    const capStop = classifyPersonaAiBatchError_('RUNAWAY LOOP ABORTED: Daily cap reached');
+    assert(capStop.isHardStop === true, 'budget cap error is hard stop');
+
+    const permBatchStop = classifyPersonaAiBatchError_('Gemini API Error (403 PERMISSION_DENIED)');
+    assert(permBatchStop.isHardStop === false && permBatchStop.isProviderBatchStop === true, '403 permission error stops batch cleanly');
+
+    const quotaBatchStop = classifyPersonaAiBatchError_('HTTP 429: insufficient_quota / credit_balance_exhausted');
+    assert(quotaBatchStop.isHardStop === false && quotaBatchStop.isProviderBatchStop === true, '429 quota error stops batch cleanly');
+
+    const transientErr = classifyPersonaAiBatchError_('Gemini API timeout after 45s');
+    assert(transientErr.isHardStop === false && transientErr.isProviderBatchStop === false, 'transient timeout marks company failed without stopping batch');
+  }
+
+  if (typeof isDiscoveryCreditExhaustedResponse_ === 'function' && typeof handleDiscoveryServiceBypass_ === 'function') {
+    assert(isDiscoveryCreditExhaustedResponse_(402, 'Payment Required', '') === true, 'Discovery detects HTTP 402 credit exhaustion');
+    assert(isDiscoveryCreditExhaustedResponse_(429, '0 credits remaining', '') === true, 'Discovery detects 0 credits remaining');
+    assert(isDiscoveryCreditExhaustedResponse_(500, 'Internal Server Error', '') === false, 'Discovery does not misclassify HTTP 500 as credit exhaustion');
+
+    const mockDiscState = { spreadsheet: null, warnings: [], warnedServices: {} };
+    handleDiscoveryServiceBypass_(mockDiscState, 'Serper.dev', 'Growth Target', 'CMP-007', 'Timeout bypassed', false);
+    handleDiscoveryServiceBypass_(mockDiscState, 'Serper.dev', 'Growth Target', 'CMP-007', 'Timeout bypassed', false);
+    assert(mockDiscState.warnings.length === 1, 'Discovery bypass deduplicates repeated warnings');
+  }
+
+  if (typeof isCreditExhaustedResponse_ === 'function' && typeof handleServiceBypassWarning_ === 'function') {
+    assert(isCreditExhaustedResponse_(402, 'Payment Required', '') === true, 'Enrichment detects HTTP 402 credit exhaustion');
+    assert(isCreditExhaustedResponse_(429, 'quota exceeded', '') === true, 'Enrichment detects quota exceeded');
+    assert(isCreditExhaustedResponse_(500, 'Internal Server Error', '') === false, 'Enrichment does not misclassify HTTP 500 as credit exhaustion');
+
+    const mockPersState = { spreadsheet: null, warnings: [], warnedServices: {} };
+    handleServiceBypassWarning_(mockPersState, 'ZeroBounce', 'Growth Target', 'CMP-007', 'Auth failed', false);
+    handleServiceBypassWarning_(mockPersState, 'ZeroBounce', 'Growth Target', 'CMP-007', 'Auth failed', false);
+    assert(mockPersState.warnings.length === 1, 'PersonaMapper bypass deduplicates repeated warnings');
+  }
+
+  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation & Provider Bypasses.';
   console.log(result);
   return result;
 }

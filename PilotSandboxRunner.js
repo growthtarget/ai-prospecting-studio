@@ -8,14 +8,14 @@
  * CAPABILITIES:
  * 1. Generates & Synchronizes ALL 15 Project Tabs for the Pilot Run (Client: "Pilot Acme"):
  *    - Cold-start safe: Automatically seeds canonical headers across all 13 core tabs
- *      plus EmailEvents & Email Deliverability (including Queue AT:AV tracking cols).
+ *      plus EmailEvents & Email Deliverability (including Queue AT:AX tracking & provenance cols).
  *    - Updates "Campaign Configuration" strictly preserving the locked 38 parameters.
- *    - Generates 39-column row in "Persona Mapper Settings" for PILOT-CMP-001.
+ *    - Generates 43-column row in "Persona Mapper Settings" for PILOT-CMP-001.
  *    - Populates "Dashboard" with the complete 13-row KPI table (Rows 4-16 including
  *      Search API Configured & B2B Contact DB Configured) and Row 17/18/19+ Rollup.
- *    - Populates "Campaigns" (28 master cols w/ Col AA JSON), "Company Database" (Col J Campaign ID),
+ *    - Populates "Campaigns" (28 master cols w/ Col AA JSON), "Company Database" (11 cols incl. Col J/K),
  *      "Company Intelligence" (25 cols), "Persona Leads" (29 cols),
- *      "Research Evidence" (9 canonical cols), "Prospect Review Queue" (48 cols A:AV),
+ *      "Research Evidence" (9 canonical cols), "Prospect Review Queue" (50 cols A:AX),
  *      "EmailEvents" (11 cols), and logs client-tagged token/credit usage to "API_Usage_Log".
  * 2. Creates Safe Gmail Drafts (via Pilot Acme Relay if configured, or local sandbox Gmail)
  *    while enforcing the Option 2A Human Review Status = "Accepted" gate.
@@ -116,7 +116,7 @@ function runPilotOnRealSheets() {
     updateCampaignConfigurationTab(ss, PILOT_CONFIG);
     Logger.log('Step 3: "Campaign Configuration" updated for client ' + PILOT_CONFIG.DEPARTMENT + ' with Company Limit: ' + PILOT_CONFIG.COMPANY_LIMIT);
 
-    // Step 4: Generate 39-column settings row in "Persona Mapper Settings"
+    // Step 4: Generate 43-column settings row in "Persona Mapper Settings"
     generatePersonaMapperSettingsRow(ss, PILOT_CONFIG);
     Logger.log('Step 4: "Persona Mapper Settings" generated for ' + PILOT_CONFIG.CAMPAIGN_ID);
 
@@ -776,7 +776,7 @@ function getPilotCompaniesData(config) {
       'Company Opportunity': 'Competitor Organization - Do Not Contact',
       'Evidence URLs': 'https://competitor-esg.com',
       'Evidence Checked Date': dateStr,
-      'Verification Status': 'Disqualified',
+      'Verification Status': 'Verified',
       'Human Review Status': 'Rejected',
       'Last Enriched At': nowStr,
       'Company Score Rationale': 'Disqualified: Domain listed on competitor suppression list.'
@@ -870,7 +870,7 @@ function getPilotPersonasData(config) {
       'Signal': 'Spoke on challenges managing ' + primaryNeed + ' across growing cloud infrastructure.',
       'Signal Date': '2026-02-15',
       'Evidence URL': 'https://linkedin.com/in/marcus-vance-pilot',
-      'Buying Signal': 'Frustration with manual evidence collection pulling engineers from core sprints.',
+      'Buying Signal': 'Active',
       'Verification Status': 'Verified',
       'Confidence': 'High',
       'Persona Fit Score': 95,
@@ -909,7 +909,7 @@ function getPilotPersonasData(config) {
       'Signal': 'Post on balancing sprint release velocity with Tier-1 vendor compliance obligations.',
       'Signal Date': '2026-02-10',
       'Evidence URL': 'https://linkedin.com/in/elena-rostova-pilot',
-      'Buying Signal': 'Procurement and audit drag delaying release cycles.',
+      'Buying Signal': 'Relevant',
       'Verification Status': 'Verified',
       'Confidence': 'High',
       'Persona Fit Score': 91,
@@ -948,7 +948,7 @@ function getPilotPersonasData(config) {
       'Signal': 'Competitor leadership match.',
       'Signal Date': '2026-02-01',
       'Evidence URL': 'https://competitor-esg.com/team',
-      'Buying Signal': 'None - Competitor',
+      'Buying Signal': 'Emerging',
       'Verification Status': 'Disqualified',
       'Confidence': 'Low',
       'Persona Fit Score': 35,
@@ -1410,19 +1410,23 @@ function loadSuppressionRulesFromSettings(ss) {
   if (!sheet || sheet.getLastRow() <= 1) return { domains: [], emails: [] };
   const data = sheet.getDataRange().getValues();
   const rules = { domains: [], emails: [] };
+  const pilotClientLow = PILOT_CONFIG.DEPARTMENT.toLowerCase();
 
   for (let i = 1; i < data.length; i++) {
     const listName = String(data[i][0] || '').trim().toLowerCase();
     const value = String(data[i][1] || '').trim().toLowerCase();
     const status = String(data[i][2] || '').trim().toLowerCase();
+    const rowScope = data[i].length > 3 ? String(data[i][3] || '').trim().toLowerCase() : '';
 
     const isActive = (status === 'active' || status === 'true' || status === '');
     const isSuppression = listName.includes('suppression') ||
                           listName.includes('blacklist') ||
                           listName.includes('opt-out') ||
                           listName.includes('competitor');
+    const scopeMatches = !rowScope || rowScope === 'global' || rowScope === 'all' ||
+                         rowScope === 'agency-wide' || rowScope === pilotClientLow;
 
-    if (isActive && isSuppression && value) {
+    if (isActive && isSuppression && scopeMatches && value) {
       if (value.includes('@')) {
         rules.emails.push(value);
       } else {
@@ -1618,10 +1622,12 @@ function cleanupPilotEntriesFromListsAndSettings_(ss) {
   for (let r = data.length - 1; r >= 1; r--) {
     const listName = String(data[r][0] || '').trim().toLowerCase();
     const val = String(data[r][1] || '').trim().toLowerCase();
+    const clientScope = data[r].length > 3 ? String(data[r][3] || '').trim().toLowerCase() : '';
 
     const isPilotClient = (listName === 'client - account' || listName === 'client / owner' || listName === 'client') &&
                           val === pilotClientLower;
     const isPilotSuppression =
+      clientScope === pilotClientLower ||
       (listName === 'suppression - competitor domain' && val === 'competitor-esg.com') ||
       (listName === 'suppression - opt-out email' && val === 'optout-lead@novusmfg.com') ||
       (listName === 'suppression - internal exclusion' && val === 'internal-test@growthtarget.com');
