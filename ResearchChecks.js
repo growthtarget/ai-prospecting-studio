@@ -413,7 +413,183 @@ function runOfflineSampleChecks() {
     assert(mockPersState.warnings.length === 1, 'PersonaMapper bypass deduplicates repeated warnings');
   }
 
-  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation & Provider Bypasses.';
+  // 8. Test PersonaMapper Batch Upsert Cache & Pre-Loaded Lookup Helpers (Task 1)
+  if (typeof createPersonaSheetUpsertCache_ === 'function' &&
+      typeof upsertPreservingNonEmpty_ === 'function' &&
+      typeof flushPersonaSheetUpsertCache_ === 'function' &&
+      typeof PERSONA_MAPPER_HEADERS_ === 'object') {
+    const buildMockRow_ = function(headers, obj) {
+      return headers.map(function(h) {
+        return obj[h] === undefined ? '' : obj[h];
+      });
+    };
+    const makeMockUpsertSheet_ = function(headers, dataRows) {
+      const grid = [headers.slice()].concat((dataRows || []).map(function(r) { return r.slice(); }));
+      const stats = { readCalls: 0, writeCalls: 0, writtenRowCounts: [] };
+      return {
+        stats: stats,
+        grid: grid,
+        getLastRow: function() { return grid.length; },
+        getMaxRows: function() { return Math.max(1000, grid.length); },
+        insertRowsAfter: function() {},
+        getRange: function(row, col, numRows, numCols) {
+          return {
+            getValues: function() {
+              stats.readCalls++;
+              const out = [];
+              for (let r = 0; r < numRows; r++) {
+                const src = grid[row - 1 + r] || [];
+                const sliced = [];
+                for (let c = 0; c < numCols; c++) {
+                  sliced.push(src[col - 1 + c] === undefined ? '' : src[col - 1 + c]);
+                }
+                out.push(sliced);
+              }
+              return out;
+            },
+            setValues: function(vals) {
+              stats.writeCalls++;
+              stats.writtenRowCounts.push(vals.length);
+              for (let r = 0; r < vals.length; r++) {
+                const targetIdx = row - 1 + r;
+                if (!grid[targetIdx]) grid[targetIdx] = new Array(headers.length).fill('');
+                for (let c = 0; c < numCols; c++) {
+                  grid[targetIdx][col - 1 + c] = vals[r][c];
+                }
+              }
+            }
+          };
+        }
+      };
+    };
+
+    const compHeaders = PERSONA_MAPPER_HEADERS_.companies;
+    const compSheet = makeMockUpsertSheet_(compHeaders, [
+      buildMockRow_(compHeaders, {
+        'Campaign ID': 'CMP-CACHE-1',
+        'Company ID': 'CO-1',
+        'Company Name': 'Apex Solar Corp',
+        'Country': 'Not found',
+        'Industry': 'Energy',
+        'Company Opportunity Score': 88,
+        'Company Opportunity': 'High',
+        'Human Review Status': 'Accepted',
+        'Company Score Rationale': 'Strong ESG fit'
+      }),
+      buildMockRow_(compHeaders, {
+        'Campaign ID': 'CMP-CACHE-1',
+        'Company ID': 'CO-2',
+        'Company Name': 'Beta Wind Ltd',
+        'Country': 'Canada',
+        'Industry': 'Renewables',
+        'Company Opportunity Score': 79,
+        'Company Opportunity': 'High',
+        'Human Review Status': 'Accepted'
+      })
+    ]);
+
+    const compCache = createPersonaSheetUpsertCache_(compSheet, compHeaders, 'company');
+    assert(compSheet.stats.readCalls === 1, 'Company cache reads existing sheet rows exactly once');
+
+    if (typeof getExistingCompanyIntelligenceScore_ === 'function') {
+      const cachedScore = getExistingCompanyIntelligenceScore_(null, 'CMP-CACHE-1', 'CO-1', 'Apex Solar Corp', compCache);
+      assert(cachedScore && cachedScore.score === 88 && cachedScore.label === 'High', 'getExistingCompanyIntelligenceScore_ reads score from cache');
+      assert(compSheet.stats.readCalls === 1, 'getExistingCompanyIntelligenceScore_ causes zero extra sheet reads');
+    }
+
+    upsertPreservingNonEmpty_(compSheet, compHeaders, 'company', {
+      'Campaign ID': 'CMP-CACHE-1',
+      'Company ID': 'CO-1',
+      'Company Name': 'Apex Solar Corp',
+      'Country': 'Canada',
+      'Industry': 'Manufacturing',
+      'Human Review Status': 'Pending'
+    }, compCache);
+
+    upsertPreservingNonEmpty_(compSheet, compHeaders, 'company', {
+      'Campaign ID': 'CMP-CACHE-1',
+      'Company ID': 'CO-2',
+      'Company Name': 'Beta Wind Ltd',
+      'Country': 'Canada'
+    }, compCache);
+
+    assert(compSheet.stats.writeCalls === 0, 'Cached company upserts do not write to sheet before flush');
+    flushPersonaSheetUpsertCache_(compCache);
+    assert(compSheet.stats.readCalls === 1, 'Company flush performs zero extra reads');
+    assert(compSheet.stats.writeCalls === 1 && compSheet.stats.writtenRowCounts[0] === 1, 'Only the modified company row is written back on flush');
+    assert(compSheet.grid[1][compHeaders.indexOf('Country')] === 'Canada', 'Company cache replaces Not found placeholder with verified Country');
+    assert(compSheet.grid[1][compHeaders.indexOf('Industry')] === 'Energy', 'Company cache preserves existing non-empty Industry');
+    assert(compSheet.grid[1][compHeaders.indexOf('Human Review Status')] === 'Accepted', 'Company cache preserves Human Review Status');
+
+    const persHeaders = PERSONA_MAPPER_HEADERS_.personas;
+    const persSheet = makeMockUpsertSheet_(persHeaders, []);
+    const persCache = createPersonaSheetUpsertCache_(persSheet, persHeaders, 'persona');
+    assert(persSheet.stats.readCalls === 0, 'Empty Persona Leads sheet skips body read');
+
+    upsertPreservingNonEmpty_(persSheet, persHeaders, 'persona', {
+      'Campaign ID': 'CMP-CACHE-1',
+      'Company ID': 'CO-1',
+      'Company Name': 'Apex Solar Corp',
+      'Name': 'Elena Vance',
+      'Title': 'VP Sustainability',
+      'LinkedIn URL': 'https://www.linkedin.com/in/elena-vance'
+    }, persCache);
+
+    upsertPreservingNonEmpty_(persSheet, persHeaders, 'persona', {
+      'Campaign ID': 'CMP-CACHE-1',
+      'Company ID': 'CO-1',
+      'Company Name': 'Apex Solar Corp',
+      'Name': 'Marcus Chen',
+      'Title': 'Director ESG',
+      'LinkedIn URL': 'https://www.linkedin.com/in/marcus-chen'
+    }, persCache);
+
+    upsertPreservingNonEmpty_(persSheet, persHeaders, 'persona', {
+      'Campaign ID': 'CMP-CACHE-1',
+      'Company ID': 'CO-1',
+      'Company Name': 'Apex Solar Corp',
+      'Name': 'Elena Vance',
+      'Title': 'Ignored Alternate Title',
+      'Business Email': 'elena.vance@apexsolar.com'
+    }, persCache);
+
+    assert(persCache.pendingAppends.length === 2, 'Intra-batch repeat upsert updates pending persona instead of duplicating');
+    assert(persSheet.stats.writeCalls === 0, 'Cached persona appends wait until flush');
+
+    flushPersonaSheetUpsertCache_(persCache);
+    assert(persSheet.stats.writeCalls === 1 && persSheet.stats.writtenRowCounts[0] === 2, 'All new persona rows append in 1 batched write');
+    assert(persSheet.grid.length === 3, 'Mock Persona Leads sheet contains header + 2 new persona rows');
+    assert(persSheet.grid[1][persHeaders.indexOf('Title')] === 'VP Sustainability', 'Existing pending persona title is preserved');
+    assert(persSheet.grid[1][persHeaders.indexOf('Business Email')] === 'elena.vance@apexsolar.com', 'Missing field is merged onto pending persona row before flush');
+
+    flushPersonaSheetUpsertCache_(persCache);
+    assert(persSheet.stats.writeCalls === 1, 'Second flush is idempotent with zero duplicate writes');
+
+    if (typeof getCompanyEvidenceSnippets_ === 'function') {
+      const preloadedSnips = getCompanyEvidenceSnippets_(null, 'CMP-CACHE-1', 'Apex Solar Corp', [
+        {
+          'Campaign ID': 'CMP-CACHE-1',
+          'Entity Name': 'Apex Solar Corp',
+          'Extracted Snippet / Signal': 'CSRD readiness mandate announced.',
+          'Grounding Evidence URL': 'https://apexsolar.com/esg'
+        },
+        {
+          'Campaign ID': 'OTHER-CMP',
+          'Entity Name': 'Apex Solar Corp',
+          'Extracted Snippet / Signal': 'Different campaign snippet.',
+          'Grounding Evidence URL': 'https://apexsolar.com/other'
+        }
+      ]);
+      assert(
+        preloadedSnips.length === 1 &&
+        preloadedSnips[0].indexOf('CSRD readiness mandate') >= 0 &&
+        preloadedSnips[0].indexOf('https://apexsolar.com/esg') >= 0,
+        'getCompanyEvidenceSnippets_ uses pre-loaded records without sheet reads'
+      );
+    }
+  }
+
+  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation & Provider Bypasses.';
   console.log(result);
   return result;
 }

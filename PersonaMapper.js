@@ -292,6 +292,23 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   const minConfidenceRank = resolveMinPersonaConfidenceRank_(rawPersonaThreshold);
   const minEmailPriorityScore = resolveNumericPersonaThreshold_(settings['Minimum Email Priority Score'], 80);
 
+  const companiesSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.companies);
+  const personasSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.personas);
+  const queueSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.queue);
+  const companiesCache = createPersonaSheetUpsertCache_(companiesSheet, PERSONA_MAPPER_HEADERS_.companies, 'company');
+  const personasCache = createPersonaSheetUpsertCache_(personasSheet, PERSONA_MAPPER_HEADERS_.personas, 'persona');
+  const queueCache = createPersonaSheetUpsertCache_(queueSheet, PERSONA_MAPPER_HEADERS_.queue, 'queue');
+
+  const evidenceSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.evidence);
+  const activeCidLower = String(activeId || '').trim().toLowerCase();
+  const batchEvidenceRecords = (evidenceSheet && evidenceSheet.getLastRow() > 1)
+    ? getPersonaMapperSheetRecords_(evidenceSheet).filter(function(r) {
+      return String(r['Campaign ID'] || '').trim().toLowerCase() === activeCidLower;
+    })
+    : [];
+
+  let batchInFlightError = false;
+  try {
   for (let index = 0; index < batchCompanies.length; index++) {
     if (index > 0 && Date.now() > (batchDeadlineMs - 25000)) {
       pausedForTimeBudget = true;
@@ -310,7 +327,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
     attemptedCount++;
     const companyDomain = extractPersonaDomainFromUrl_(company['Domain'] || company['Website'] || '');
     const domainStats = companyDomain && domainPatternMemory[companyDomain] ? domainPatternMemory[companyDomain] : null;
-    const evidenceSnippets = getCompanyEvidenceSnippets_(spreadsheet, activeId, companyName);
+    const evidenceSnippets = getCompanyEvidenceSnippets_(spreadsheet, activeId, companyName, batchEvidenceRecords);
 
     const hasKnownDomainPattern = Boolean(
       domainStats && (
@@ -339,7 +356,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
     const hasSearchCandidates = Boolean(searchContext && searchContext.linkedinResults && searchContext.linkedinResults.length > 0);
     const hasB2bCandidates = Boolean(b2bDiscovery && b2bDiscovery.candidates && b2bDiscovery.candidates.length > 0);
     const useAiWebSearch = !(hasSearchCandidates || hasB2bCandidates);
-    const existingIntelScore = getExistingCompanyIntelligenceScore_(spreadsheet, activeId, companyId, companyName);
+    const existingIntelScore = getExistingCompanyIntelligenceScore_(spreadsheet, activeId, companyId, companyName, companiesCache);
 
     let aiResponse;
     try {
@@ -535,7 +552,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
 
     const companyScore = existingIntelScore || scoreCompanyOpportunity_(rawCompanyPayload, settings);
     const companyRecord = makeCompanyIntelligenceRecord_(company, rawCompanyPayload, companyScore, citations, settings, spreadsheet);
-    upsertPreservingNonEmpty_(spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.companies), PERSONA_MAPPER_HEADERS_.companies, 'company', companyRecord);
+    upsertPreservingNonEmpty_(companiesSheet, PERSONA_MAPPER_HEADERS_.companies, 'company', companyRecord, companiesCache);
 
     let mappedForThisCompany = 0;
 
@@ -668,12 +685,11 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
       }
       if (emailInfo.emailVerificationStatus === 'invalid') autoSuppressedInvalidCount++;
 
-      const personaSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.personas);
-      const personaRecord = makePersonaRecord_(company, persona, fitScore, emailInfo, settings, personaSheet, validationCache, spreadsheet);
-      upsertPreservingNonEmpty_(personaSheet, PERSONA_MAPPER_HEADERS_.personas, 'persona', personaRecord);
+      const personaRecord = makePersonaRecord_(company, persona, fitScore, emailInfo, settings, personasSheet, validationCache, spreadsheet);
+      upsertPreservingNonEmpty_(personasSheet, PERSONA_MAPPER_HEADERS_.personas, 'persona', personaRecord, personasCache);
 
       const queueRecord = makeEmailQueueRecord_(company, persona, companyScore, fitScore, citations, emailInfo, settings, suppressionRules, spreadsheet);
-      upsertPreservingNonEmpty_(spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.queue), PERSONA_MAPPER_HEADERS_.queue, 'queue', queueRecord);
+      upsertPreservingNonEmpty_(queueSheet, PERSONA_MAPPER_HEADERS_.queue, 'queue', queueRecord, queueCache);
 
       registerPersonaInCampaignTracker_(persona, company, existingPersonaTracker, emailInfo);
       recordPersonaGroundingEvidence_(spreadsheet, activeId, company, persona, grounding, settings['Persona Titles'], searchContext);
@@ -717,6 +733,20 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
 
     if (companyId) mappedTracker.companyIds[companyId.toLowerCase()] = true;
     if (normCompName) mappedTracker.companyNames[normCompName] = true;
+  }
+  } catch (batchErr) {
+    batchInFlightError = true;
+    throw batchErr;
+  } finally {
+    const cachesToFlush = [companiesCache, personasCache, queueCache];
+    for (let fc = 0; fc < cachesToFlush.length; fc++) {
+      try {
+        flushPersonaSheetUpsertCache_(cachesToFlush[fc]);
+      } catch (flushErr) {
+        if (!batchInFlightError) throw flushErr;
+        Logger.log('Deferred flush warning after batch error: ' + flushErr.message);
+      }
+    }
   }
 
   if (newlyInvalidEntries.length > 0) suppressInvalidVerifiedEmails_(spreadsheet, newlyInvalidEntries);
@@ -1162,10 +1192,196 @@ function isPlaceholderResearchFact_(val) {
   return lower === '' || lower === 'not found' || lower === 'unknown' || lower === 'n/a' || lower === 'na' || lower === 'none' || lower === 'tbd';
 }
 
-function upsertPreservingNonEmpty_(sheet, headers, keyType, record) {
-  if (!sheet || !record) return;
+function setEarliestCacheIndex_(map, key, idx) {
+  if (!key) return;
+  if (map[key] === undefined || idx < map[key]) map[key] = idx;
+}
+
+function indexRowInPersonaUpsertCache_(cache, row, virtualIdx) {
+  if (!cache || !row) return;
+  const ci = cache.colIdx;
+  const campKey = ci.campaignId >= 0 ? String(row[ci.campaignId] || '').trim().toLowerCase() : '';
+  const compId = ci.companyId >= 0 ? String(row[ci.companyId] || '').trim().toLowerCase() : '';
+  const compName = ci.companyName >= 0 ? normalizePersonaCompanyName_(row[ci.companyName] || '') : '';
+
+  if (cache.keyType === 'company') {
+    if (compId) setEarliestCacheIndex_(cache.indexes.byCompanyId, campKey + '||' + compId, virtualIdx);
+    if (compName) setEarliestCacheIndex_(cache.indexes.byCompanyName, campKey + '||' + compName, virtualIdx);
+    return;
+  }
+
+  const li = ci.linkedinUrl >= 0 ? normalizeLinkedInUrl_(row[ci.linkedinUrl] || '') : '';
+  const email = ci.businessEmail >= 0 ? String(row[ci.businessEmail] || '').trim().toLowerCase() : '';
+  if (li) setEarliestCacheIndex_(cache.indexes.byLinkedIn, campKey + '||' + li, virtualIdx);
+  if (email) setEarliestCacheIndex_(cache.indexes.byEmail, campKey + '||' + email, virtualIdx);
+
+  if (cache.keyType === 'queue' && ci.personaId >= 0) {
+    const rawPid = String(row[ci.personaId] || '').trim();
+    if (rawPid) {
+      const pidKey = normalizeLinkedInUrl_(rawPid) || rawPid.toLowerCase();
+      setEarliestCacheIndex_(cache.indexes.byPersonaId, campKey + '||' + pidKey, virtualIdx);
+    }
+  }
+
+  const personName = ci.name >= 0 ? normalizePersonaName_(row[ci.name] || '') : '';
+  if (personName) {
+    if (compId) setEarliestCacheIndex_(cache.indexes.byNameAndCompId, campKey + '||' + personName + '||' + compId, virtualIdx);
+    if (compName) setEarliestCacheIndex_(cache.indexes.byNameAndCompName, campKey + '||' + personName + '||' + compName, virtualIdx);
+  }
+}
+
+function findMatchInPersonaUpsertCache_(cache, record) {
+  if (!cache || !record) return -1;
+  const campKey = String(record['Campaign ID'] || '').trim().toLowerCase();
+  const compId = String(record['Company ID'] || '').trim().toLowerCase();
+  const compName = normalizePersonaCompanyName_(record['Company Name'] || '');
+  let bestIdx = -1;
+
+  function checkMap(map, key) {
+    if (!key || map[key] === undefined) return;
+    const hit = map[key];
+    if (bestIdx < 0 || hit < bestIdx) bestIdx = hit;
+  }
+
+  if (cache.keyType === 'company') {
+    if (compId) checkMap(cache.indexes.byCompanyId, campKey + '||' + compId);
+    if (compName) checkMap(cache.indexes.byCompanyName, campKey + '||' + compName);
+    return bestIdx;
+  }
+
+  const li = normalizeLinkedInUrl_(record['LinkedIn URL'] || '');
+  const email = String(record['Business Email'] || '').trim().toLowerCase();
+  if (li) checkMap(cache.indexes.byLinkedIn, campKey + '||' + li);
+  if (email) checkMap(cache.indexes.byEmail, campKey + '||' + email);
+
+  if (cache.keyType === 'queue') {
+    const rawPid = String(record['Persona ID'] || '').trim();
+    if (rawPid) {
+      const pidKey = normalizeLinkedInUrl_(rawPid) || rawPid.toLowerCase();
+      checkMap(cache.indexes.byPersonaId, campKey + '||' + pidKey);
+    }
+  }
+
+  const personName = normalizePersonaName_(record['Name'] || '');
+  if (personName) {
+    if (compId) checkMap(cache.indexes.byNameAndCompId, campKey + '||' + personName + '||' + compId);
+    if (compName) checkMap(cache.indexes.byNameAndCompName, campKey + '||' + personName + '||' + compName);
+  }
+  return bestIdx;
+}
+
+function createPersonaSheetUpsertCache_(sheet, headers, keyType) {
+  if (!sheet || !Array.isArray(headers) || !headers.length) return null;
   const lastRow = sheet.getLastRow();
   const rows = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, headers.length).getValues() : [];
+
+  const cache = {
+    sheet: sheet,
+    headers: headers,
+    keyType: keyType,
+    rows: rows,
+    initialRowCount: rows.length,
+    pendingAppends: [],
+    dirtyRowIndices: {},
+    colIdx: {
+      campaignId: headers.indexOf('Campaign ID'),
+      companyId: headers.indexOf('Company ID'),
+      companyName: headers.indexOf('Company Name'),
+      linkedinUrl: headers.indexOf('LinkedIn URL'),
+      businessEmail: headers.indexOf('Business Email'),
+      personaId: headers.indexOf('Persona ID'),
+      name: headers.indexOf('Name')
+    },
+    indexes: {
+      byCompanyId: {},
+      byCompanyName: {},
+      byLinkedIn: {},
+      byEmail: {},
+      byPersonaId: {},
+      byNameAndCompId: {},
+      byNameAndCompName: {}
+    }
+  };
+
+  for (let i = 0; i < rows.length; i++) {
+    indexRowInPersonaUpsertCache_(cache, rows[i], i);
+  }
+  return cache;
+}
+
+function flushPersonaSheetUpsertCache_(cache) {
+  if (!cache || !cache.sheet) return;
+  const sheet = cache.sheet;
+  const numCols = cache.headers.length;
+
+  const dirtyIndices = Object.keys(cache.dirtyRowIndices)
+    .map(Number)
+    .filter(function(idx) { return idx >= 0 && idx < cache.rows.length; })
+    .sort(function(a, b) { return a - b; });
+
+  if (dirtyIndices.length > 0) {
+    let blockStart = dirtyIndices[0];
+    let blockRows = [cache.rows[blockStart]];
+    for (let i = 1; i < dirtyIndices.length; i++) {
+      const idx = dirtyIndices[i];
+      if (idx === dirtyIndices[i - 1] + 1) {
+        blockRows.push(cache.rows[idx]);
+      } else {
+        sheet.getRange(blockStart + 2, 1, blockRows.length, numCols).setValues(blockRows);
+        blockStart = idx;
+        blockRows = [cache.rows[idx]];
+      }
+    }
+    sheet.getRange(blockStart + 2, 1, blockRows.length, numCols).setValues(blockRows);
+    cache.dirtyRowIndices = {};
+  }
+
+  if (cache.pendingAppends.length > 0) {
+    const startRow = Math.max(2, sheet.getLastRow() + 1);
+    const neededMaxRows = startRow + cache.pendingAppends.length - 1;
+    if (sheet.getMaxRows() < neededMaxRows) {
+      sheet.insertRowsAfter(sheet.getMaxRows(), neededMaxRows - sheet.getMaxRows());
+    }
+    sheet.getRange(startRow, 1, cache.pendingAppends.length, numCols).setValues(cache.pendingAppends);
+    for (let p = 0; p < cache.pendingAppends.length; p++) {
+      cache.rows.push(cache.pendingAppends[p]);
+    }
+    cache.initialRowCount = cache.rows.length;
+    cache.pendingAppends = [];
+  }
+}
+
+function mergeUpsertRowValues_(existing, record, headers, keyType, researchFactCols) {
+  const updated = existing.slice();
+  let changed = false;
+  headers.forEach(function(h, idx) {
+    const cur = existing[idx];
+    const inc = record[h];
+    if (inc === undefined || inc === '' || inc === null) return;
+
+    if (cur === '' || cur === null || cur === undefined) {
+      updated[idx] = inc;
+      if (updated[idx] !== cur) changed = true;
+      return;
+    }
+
+    if (keyType === 'company' && researchFactCols[h]) {
+      const curLow = String(cur).trim().toLowerCase();
+      const incLow = String(inc).trim().toLowerCase();
+      if (isPlaceholderResearchFact_(cur) && !isPlaceholderResearchFact_(inc)) {
+        updated[idx] = inc;
+        if (updated[idx] !== cur) changed = true;
+      } else if ((curLow === 'not found' || curLow === 'unknown') && incLow === 'n/a') {
+        updated[idx] = inc;
+        if (updated[idx] !== cur) changed = true;
+      }
+    }
+  });
+  return { row: updated, changed: changed };
+}
+
+function upsertPreservingNonEmpty_(sheet, headers, keyType, record, optCache) {
+  if (!sheet || !record) return;
 
   const researchFactCols = {
     'Country': true,
@@ -1182,6 +1398,38 @@ function upsertPreservingNonEmpty_(sheet, headers, keyType, record) {
     'Business Triggers': true,
     'Company Opportunity': true
   };
+
+  if (optCache && Array.isArray(optCache.rows)) {
+    const matchIdx = findMatchInPersonaUpsertCache_(optCache, record);
+    if (matchIdx < 0) {
+      const newRow = headers.map(function(h) {
+        return record[h] === undefined ? '' : record[h];
+      });
+      const virtualIdx = optCache.initialRowCount + optCache.pendingAppends.length;
+      optCache.pendingAppends.push(newRow);
+      indexRowInPersonaUpsertCache_(optCache, newRow, virtualIdx);
+      return;
+    }
+
+    const isPending = matchIdx >= optCache.initialRowCount;
+    const existingRow = isPending
+      ? optCache.pendingAppends[matchIdx - optCache.initialRowCount]
+      : optCache.rows[matchIdx];
+    const merged = mergeUpsertRowValues_(existingRow, record, headers, keyType, researchFactCols);
+    if (merged.changed) {
+      if (isPending) {
+        optCache.pendingAppends[matchIdx - optCache.initialRowCount] = merged.row;
+      } else {
+        optCache.rows[matchIdx] = merged.row;
+        optCache.dirtyRowIndices[matchIdx] = true;
+      }
+      indexRowInPersonaUpsertCache_(optCache, merged.row, matchIdx);
+    }
+    return;
+  }
+
+  const lastRow = sheet.getLastRow();
+  const rows = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, headers.length).getValues() : [];
 
   function cellVal(row, header) {
     const i = headers.indexOf(header);
@@ -1231,28 +1479,8 @@ function upsertPreservingNonEmpty_(sheet, headers, keyType, record) {
     return;
   }
   const existing = sheet.getRange(targetRow, 1, 1, headers.length).getValues()[0];
-  const updated = existing.slice();
-  headers.forEach(function(h, idx) {
-    const cur = existing[idx];
-    const inc = record[h];
-    if (inc === undefined || inc === '' || inc === null) return;
-
-    if (cur === '' || cur === null || cur === undefined) {
-      updated[idx] = inc;
-      return;
-    }
-
-    if (keyType === 'company' && researchFactCols[h]) {
-      const curLow = String(cur).trim().toLowerCase();
-      const incLow = String(inc).trim().toLowerCase();
-      if (isPlaceholderResearchFact_(cur) && !isPlaceholderResearchFact_(inc)) {
-        updated[idx] = inc;
-      } else if ((curLow === 'not found' || curLow === 'unknown') && incLow === 'n/a') {
-        updated[idx] = inc;
-      }
-    }
-  });
-  sheet.getRange(targetRow, 1, 1, headers.length).setValues([updated]);
+  const mergedFallback = mergeUpsertRowValues_(existing, record, headers, keyType, researchFactCols);
+  sheet.getRange(targetRow, 1, 1, headers.length).setValues([mergedFallback.row]);
 }
 
 function ensurePersonaMapperSheets_(spreadsheet) {
@@ -1716,7 +1944,36 @@ function registerPersonaInCampaignTracker_(persona, company, tracker, emailInfo)
   if (pid) tracker.personaIds[pid.toLowerCase()] = true;
 }
 
-function getExistingCompanyIntelligenceScore_(spreadsheet, campaignId, companyId, companyName) {
+function getExistingCompanyIntelligenceScore_(spreadsheet, campaignId, companyId, companyName, optCompaniesCache) {
+  if (optCompaniesCache && Array.isArray(optCompaniesCache.rows)) {
+    const matchIdx = findMatchInPersonaUpsertCache_(optCompaniesCache, {
+      'Campaign ID': campaignId,
+      'Company ID': companyId,
+      'Company Name': companyName
+    });
+    if (matchIdx < 0) return null;
+    const row = matchIdx >= optCompaniesCache.initialRowCount
+      ? optCompaniesCache.pendingAppends[matchIdx - optCompaniesCache.initialRowCount]
+      : optCompaniesCache.rows[matchIdx];
+    if (!row) return null;
+    const scoreCol = optCompaniesCache.headers.indexOf('Company Opportunity Score');
+    const labelCol = optCompaniesCache.headers.indexOf('Company Opportunity');
+    const ratCol = optCompaniesCache.headers.indexOf('Company Score Rationale');
+    const rawScore = scoreCol >= 0 ? row[scoreCol] : '';
+    if (rawScore !== '' && rawScore !== null && rawScore !== undefined) {
+      const num = Number(rawScore);
+      if (Number.isFinite(num) && num >= 0 && num <= 100) {
+        const score = Math.round(num);
+        return {
+          score: score,
+          label: (labelCol >= 0 ? String(row[labelCol] || '').trim() : '') || (score >= 75 ? 'High' : score >= 50 ? 'Medium' : 'Low'),
+          rationale: ratCol >= 0 ? String(row[ratCol] || '').trim() : ''
+        };
+      }
+    }
+    return null;
+  }
+
   if (!spreadsheet) return null;
   const intelSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.companies);
   if (!intelSheet || intelSheet.getLastRow() <= 1) return null;
@@ -1824,13 +2081,16 @@ function computePersonaPriorityScore_(companyScoreVal, fitScore, buyingSignal, s
   return Math.round((companyScoreVal * w[0] + fitScore * w[1] + signalScore * w[2]) / total);
 }
 
-function getCompanyEvidenceSnippets_(spreadsheet, campaignId, companyName) {
+function getCompanyEvidenceSnippets_(spreadsheet, campaignId, companyName, optEvidenceRecords) {
   const snippets = [];
-  if (!spreadsheet || !companyName) return snippets;
-  const evSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.evidence);
-  if (!evSheet || evSheet.getLastRow() < 2) return snippets;
-
-  const records = getPersonaMapperSheetRecords_(evSheet);
+  if (!companyName) return snippets;
+  let records = Array.isArray(optEvidenceRecords) ? optEvidenceRecords : null;
+  if (!records) {
+    if (!spreadsheet) return snippets;
+    const evSheet = spreadsheet.getSheetByName(PERSONA_MAPPER_SHEETS_.evidence);
+    if (!evSheet || evSheet.getLastRow() < 2) return snippets;
+    records = getPersonaMapperSheetRecords_(evSheet);
+  }
   const targetCid = String(campaignId || '').trim().toLowerCase();
   const targetComp = normalizePersonaCompanyName_(companyName || '');
   const seen = {};
