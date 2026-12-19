@@ -16,9 +16,16 @@
  * ============================================================================
  */
 
-const GEMINI_DEFAULT_TIMEOUT_SECONDS_ = 40;
-const GEMINI_GROUNDING_TIMEOUT_SECONDS_ = 45;
+const GEMINI_DEFAULT_TIMEOUT_SECONDS_ = 55;
+const GEMINI_GROUNDING_TIMEOUT_SECONDS_ = 60;
 const GEMINI_MAX_ELAPSED_MS_ = 220000; // Stop gracefully before Apps Script's 360s hard limit
+
+function redactGeminiSecrets_(text) {
+  return String(text || '')
+    .replace(/([?&](?:key|api_key|api)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bAQ\.[0-9A-Za-z._-]{20,}\b/g, '[REDACTED_KEY]');
+}
 
 function resolveGeminiTimeoutSeconds_(options, enableGroundingTool, startTimeMs) {
   const opts = options || {};
@@ -138,14 +145,14 @@ function callGemini_(options) {
     }
 
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-      encodeURIComponent(activeModel) + ':generateContent?key=' + encodeURIComponent(apiKey);
+      encodeURIComponent(activeModel) + ':generateContent';
 
     // Allow grounding on fallback models too unless a confirmed Search tier/quota block was cached
     const tryGrounded = wantGrounding && !isCacheFlagSet_(groundingSkipKey);
 
     if (tryGrounded) {
       try {
-        responseData = executeGeminiFetch_(url, activeModel, scopedOptions, true, true);
+        responseData = executeGeminiFetch_(url, activeModel, scopedOptions, true, true, apiKey);
         break;
       } catch (groundingErr) {
         lastError = groundingErr;
@@ -166,7 +173,7 @@ function callGemini_(options) {
           }
 
           try {
-            responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true);
+            responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true, apiKey);
             break;
           } catch (ungroundedErr) {
             lastError = ungroundedErr;
@@ -194,7 +201,7 @@ function callGemini_(options) {
         // Case C: Final model still hit a fallback-eligible error (e.g., ambiguous 429) -> one ungrounded rescue attempt without poisoning cache
         if (groundingErr && groundingErr.isGroundingFallbackEligible && i === candidateModels.length - 1) {
           Logger.log('Final grounded attempt failed (' + groundingErr.message + '). Trying ungrounded rescue without disabling future grounding...');
-          responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true);
+          responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true, apiKey);
           break;
         }
 
@@ -203,7 +210,7 @@ function callGemini_(options) {
       }
     } else {
       try {
-        responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true);
+        responseData = executeGeminiFetch_(url, activeModel, scopedOptions, false, true, apiKey);
         break;
       } catch (err) {
         lastError = err;
@@ -393,7 +400,7 @@ function estimateGeminiRequestReserveUsd_(model, promptText, generationConfig, e
  * Performs a single Gemini HTTP request with bounded timeoutSeconds, per-call atomic
  * budget reservation, and logs tokens/thinking/grounding query fees/errors to ApiTracker.
  */
-function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThinkingConfig) {
+function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThinkingConfig, apiKey) {
   let promptText = String(options.prompt || '');
 
   if (enableGroundingTool && options.json) {
@@ -402,6 +409,8 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
     promptText += '\n\n[UNGROUNDED MODE NOTICE: Live web search is unavailable on this request. Do NOT return an empty list or refuse solely because live search is unavailable—use verified knowledge for established organizations where applicable. CRITICAL ACCURACY RULE: Never invent, guess, or construct URLs, LinkedIn profile slugs, search-result links, or unverified executive names. If an exact profile URL or person name is uncertain, leave that URL blank ("") or omit the unverified person rather than guessing.]';
   }
 
+  const resolvedKey = String(apiKey || '').trim() || resolveValidGeminiApiKey_(options);
+  const cleanUrl = String(url || '').split('?')[0];
   const generationConfig = buildGeminiGenerationConfig_(model, options, enableGroundingTool, allowThinkingConfig);
   const timeoutSeconds = resolveGeminiTimeoutSeconds_(options, enableGroundingTool, options._startTimeMs || Date.now());
 
@@ -438,9 +447,12 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
 
   let response, statusCode, rawText;
   try {
-    response = UrlFetchApp.fetch(url, {
+    response = UrlFetchApp.fetch(cleanUrl, {
       method: 'post',
       contentType: 'application/json',
+      headers: {
+        'x-goog-api-key': resolvedKey
+      },
       payload: serializedPayload,
       timeoutSeconds: timeoutSeconds,
       muteHttpExceptions: true
@@ -448,6 +460,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
     statusCode = response.getResponseCode();
     rawText = response.getContentText();
   } catch (netErr) {
+    const safeNetMsg = redactGeminiSecrets_(netErr.toString());
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({
         campaignId: options.campaignId,
@@ -458,20 +471,21 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         inputUnits: 0,
         outputUnits: 0,
         status: 'ERROR',
-        details: 'Model: ' + model + ' | Timeout/Network (' + timeoutSeconds + 's limit): ' + netErr.toString().slice(0, 500),
+        details: 'Model: ' + model + ' | Timeout/Network (' + timeoutSeconds + 's limit): ' + safeNetMsg.slice(0, 500),
         modelName: model,
         reservationId: reservationId
       });
     } else if (reservationId && typeof releaseApiBudgetReservation_ === 'function') {
       releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
     }
-    const netError = new Error('Gemini Network/Timeout Error (' + model + '): ' + netErr.toString());
+    const netError = new Error('Gemini Network/Timeout Error (' + model + '): ' + safeNetMsg);
     netError.isModelFallbackEligible = true;
     throw netError;
   }
 
   if (statusCode < 200 || statusCode >= 300) {
-    const lowerErr = String(rawText || '').toLowerCase();
+    const safeRawErr = redactGeminiSecrets_(rawText);
+    const lowerErr = String(safeRawErr || '').toLowerCase();
 
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({
@@ -483,7 +497,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         inputUnits: 0,
         outputUnits: 0,
         status: 'ERROR',
-        details: (enableGroundingTool ? '[Grounded Attempt] ' : '[Standard JSON] ') + 'Model: ' + model + ' | ' + rawText.slice(0, 550),
+        details: (enableGroundingTool ? '[Grounded Attempt] ' : '[Standard JSON] ') + 'Model: ' + model + ' | ' + safeRawErr.slice(0, 550),
         modelName: model,
         reservationId: reservationId
       });
@@ -492,10 +506,10 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
     }
 
     if (allowThinkingConfig && statusCode === 400 && lowerErr.indexOf('thinking') >= 0) {
-      return executeGeminiFetch_(url, model, options, enableGroundingTool, false);
+      return executeGeminiFetch_(cleanUrl, model, options, enableGroundingTool, false, resolvedKey);
     }
 
-    const err = new Error('Gemini API Error (' + statusCode + ' on ' + model + '): ' + rawText);
+    const err = new Error('Gemini API Error (' + statusCode + ' on ' + model + '): ' + safeRawErr);
 
     if (lowerErr.indexOf('api key not valid') >= 0 || lowerErr.indexOf('api_key_invalid') >= 0) {
       err.isApiKeyInvalid = true;

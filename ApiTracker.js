@@ -258,6 +258,14 @@ function extractLogIdFromDetails_(detailsStr) {
   return (m && m[1]) ? String(m[1]).trim() : '';
 }
 
+function sanitizeTrackerDetails_(rawText) {
+  return String(rawText || '')
+    .replace(/([?&](?:key|api_key|api|apikey|token|secret|auth|password)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bAQ\.[0-9A-Za-z._-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]{16,}/gi, '$1[REDACTED]');
+}
+
 /**
  * Groups sorted 1-based sheet row indices into contiguous spans, merging tiny gaps
  * to minimize Sheets API getRange() round-trips.
@@ -1047,7 +1055,7 @@ function logApiUsage_(data) {
   const usageId = hasExplicitUsageId
     ? String(payload.usageId).trim()
     : ('LOG-' + Utilities.getUuid().slice(0, 12).toUpperCase());
-  const rawDetails = String(payload.details || '');
+  const rawDetails = sanitizeTrackerDetails_(payload.details || '');
   let details = rawDetails.indexOf('[Client:') >= 0
     ? rawDetails
     : ('[Client: ' + clientName + '] ' + rawDetails).trim();
@@ -2498,7 +2506,7 @@ function auditSearchConnection_(ss, clientName, campaignId, isLocal, searchProvi
       credits: null,
       propertyUsed: resolved.propertyUsed,
       expectedProperty: expectedProp,
-      message: provider + ' error: ' + err.message
+      message: provider + ' error: ' + sanitizeTrackerDetails_(err && err.message ? err.message : err)
     };
   }
 }
@@ -2737,14 +2745,19 @@ function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiM
       };
     }
 
-    const gemUrl = 'https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(resolved.key);
-    const res = UrlFetchApp.fetch(gemUrl, { method: 'get', muteHttpExceptions: true });
+    const gemUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
+    const res = UrlFetchApp.fetch(gemUrl, {
+      method: 'get',
+      headers: { 'x-goog-api-key': resolved.key },
+      timeoutSeconds: 20,
+      muteHttpExceptions: true
+    });
     const code = res.getResponseCode();
     if (code < 200 || code >= 300) {
       let errMsg = 'HTTP ' + code;
       try {
         const errJson = JSON.parse(res.getContentText() || '{}');
-        if (errJson.error && errJson.error.message) errMsg += ': ' + errJson.error.message;
+        if (errJson.error && errJson.error.message) errMsg += ': ' + sanitizeTrackerDetails_(errJson.error.message);
       } catch (e) {}
       return {
         status: 'FAIL',
@@ -2774,7 +2787,7 @@ function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiM
       provider: isOpenAi ? 'OPENAI' : 'GEMINI',
       model: aiModel,
       propertyUsed: resolved.propertyUsed,
-      message: 'Connection error: ' + err.message
+      message: 'Connection error: ' + sanitizeTrackerDetails_(err && err.message ? err.message : err)
     };
   }
 }
@@ -2881,7 +2894,7 @@ function auditVerifierConnection_(ss, clientName, campaignId, isLocal, emailVeri
       credits: null,
       minCredits: minCredits,
       propertyUsed: resolved.propertyUsed,
-      message: provider + ' error: ' + err.message
+      message: provider + ' error: ' + sanitizeTrackerDetails_(err && err.message ? err.message : err)
     };
   }
 }
@@ -3060,10 +3073,10 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
         mailbox: senderEndpoint,
         message: (code >= 200 && code < 300)
           ? ('Smartlead campaign #' + senderEndpoint + ' verified (' + keyRes.propertyUsed + ').')
-          : ('Smartlead HTTP ' + code + ': ' + res.getContentText().slice(0, 140))
+          : ('Smartlead HTTP ' + code + ': ' + sanitizeTrackerDetails_(res.getContentText()).slice(0, 140))
       };
     } catch (err) {
-      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: err.message };
+      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: sanitizeTrackerDetails_(err && err.message ? err.message : err) };
     }
   }
 
@@ -3086,10 +3099,10 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
         mailbox: senderEndpoint,
         message: (code >= 200 && code < 300)
           ? ('Instantly campaign verified (' + keyRes.propertyUsed + ').')
-          : ('Instantly HTTP ' + code + ': ' + res.getContentText().slice(0, 140))
+          : ('Instantly HTTP ' + code + ': ' + sanitizeTrackerDetails_(res.getContentText()).slice(0, 140))
       };
     } catch (err) {
-      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: err.message };
+      return { status: 'FAIL', provider: senderProvider, mailbox: senderEndpoint, message: sanitizeTrackerDetails_(err && err.message ? err.message : err) };
     }
   }
 

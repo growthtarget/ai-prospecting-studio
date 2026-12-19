@@ -350,9 +350,76 @@ function extractDomainEmailCluesFromSerper_(organicItems, companyDomain) {
   return clues;
 }
 
-function fetchPersonaSearchContext_(company, settings, spreadsheet, runtimeState) {
+function getPersonaStage1CacheStore_() {
+  try {
+    return CacheService.getDocumentCache() || CacheService.getScriptCache();
+  } catch (e) {
+    try { return CacheService.getScriptCache(); } catch (e2) { return null; }
+  }
+}
+
+function buildPersonaStage1CacheKey_(campaignId, company, settings) {
+  const cid = String(campaignId || (settings && settings['Campaign ID']) || '').trim().toLowerCase();
+  const compId = String((company && company['Company ID']) || '').trim().toLowerCase();
+  const compDom = extractPersonaDomainFromUrl_((company && (company['Domain'] || company['Website'])) || '');
+  const compName = String((company && (company['Company name'] || company['Company Name'])) || '').trim().toLowerCase();
+  const searchProv = String((settings && settings['Search Provider']) || '').trim().toLowerCase();
+  const b2bProv = String((settings && settings['B2B DB Provider']) || '').trim().toLowerCase();
+  const titles = String((settings && settings['Persona Titles']) || '').trim().toLowerCase();
+  const raw = [cid, compId || compDom || compName, searchProv, b2bProv, titles].join('|');
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, raw);
+  const hex = bytes.map(function(b) {
+    const u = (b < 0) ? b + 256 : b;
+    return ('0' + u.toString(16)).slice(-2);
+  }).join('').slice(0, 20).toUpperCase();
+  return 'PM_STG1_' + hex;
+}
+
+function loadPersonaStage1Cache_(campaignId, company, settings) {
+  try {
+    const store = getPersonaStage1CacheStore_();
+    if (!store) return null;
+    const raw = store.get(buildPersonaStage1CacheKey_(campaignId, company, settings));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object') ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function savePersonaStage1Cache_(campaignId, company, settings, patchObj) {
+  if (!patchObj || typeof patchObj !== 'object') return;
+  try {
+    const store = getPersonaStage1CacheStore_();
+    if (!store) return;
+    const key = buildPersonaStage1CacheKey_(campaignId, company, settings);
+    let current = {};
+    try {
+      const existingRaw = store.get(key);
+      if (existingRaw) {
+        const parsed = JSON.parse(existingRaw);
+        if (parsed && typeof parsed === 'object') current = parsed;
+      }
+    } catch (e) {}
+    const merged = Object.assign({}, current, patchObj, { savedAt: Date.now() });
+    const serialized = JSON.stringify(merged);
+    if (serialized.length <= 90000) {
+      store.put(key, serialized, 21600); // 6-hour auto-expiring cache
+    }
+  } catch (e) {}
+}
+
+function clearPersonaStage1Cache_(campaignId, company, settings) {
+  try {
+    const store = getPersonaStage1CacheStore_();
+    if (!store) return;
+    store.remove(buildPersonaStage1CacheKey_(campaignId, company, settings));
+  } catch (e) {}
+}
+
+function fetchPersonaSearchContext_(company, settings, spreadsheet, runtimeState, options) {
   const empty = { enabled: false, provider: 'None', hasResults: false, linkedinResults: [], webResults: [], emailClues: [], emailFormatSourceUrl: '', verifiedLinkedInUrls: {}, allVerifiedUrls: {}, queries: [], promptSection: '' };
-  if (runtimeState && runtimeState.searchExhausted) return empty;
 
   const searchProviderName = String((settings && settings['Search Provider']) || 'None (AI Grounding Only)').trim();
   const sLow = searchProviderName.toLowerCase();
@@ -361,6 +428,13 @@ function fetchPersonaSearchContext_(company, settings, spreadsheet, runtimeState
   const campaignId = (settings && settings['Campaign ID']) || '';
   const clientName = (settings && settings['Department']) || '';
   if (!clientName) return empty;
+
+  const cached = loadPersonaStage1Cache_(campaignId, company, settings);
+  if (cached && cached.searchContext && cached.searchContext.hasResults) {
+    return Object.assign({}, cached.searchContext, { fromRetryCache: true });
+  }
+
+  if (runtimeState && runtimeState.searchExhausted) return empty;
 
   const keyInfo = resolveSearchProviderSecret_(spreadsheet, settings, searchProviderName);
   if (!keyInfo.key) return empty;
@@ -372,9 +446,20 @@ function fetchPersonaSearchContext_(company, settings, spreadsheet, runtimeState
 
   const queryPair = buildSerperCompanyQueries_(company, settings);
   const linkedinOrganic = callConfiguredSearchApi_(searchProviderName, keyInfo.key, searchEndpoint, queryPair.linkedinQuery, glCode, campaignId, clientName, 'SearchLinkedInCandidates', runtimeState, companyDomain, companyName);
-  const webOrganic = (runtimeState && runtimeState.searchExhausted)
-    ? []
-    : callConfiguredSearchApi_(searchProviderName, keyInfo.key, searchEndpoint, queryPair.leadershipQuery, glCode, campaignId, clientName, 'SearchEmailAndLeadership', runtimeState, companyDomain, companyName);
+
+  const opts = options || {};
+  const b2bChoiceLow = String((settings && settings['B2B DB Provider']) || 'None').trim().toLowerCase();
+  const hasConfiguredB2b = (opts.hasActiveB2b !== undefined)
+    ? Boolean(opts.hasActiveB2b)
+    : Boolean(b2bChoiceLow && b2bChoiceLow !== 'none');
+  const hasKnownPattern = Boolean(opts.hasKnownDomainPattern);
+  const shouldRunLeadershipSearch = !(runtimeState && runtimeState.searchExhausted) && (
+    linkedinOrganic.length < 2 || (!hasConfiguredB2b && !hasKnownPattern)
+  );
+
+  const webOrganic = shouldRunLeadershipSearch
+    ? callConfiguredSearchApi_(searchProviderName, keyInfo.key, searchEndpoint, queryPair.leadershipQuery, glCode, campaignId, clientName, 'SearchEmailAndLeadership', runtimeState, companyDomain, companyName)
+    : [];
 
   const linkedinResults = [], webResults = [], verifiedLinkedInUrls = {}, allVerifiedUrls = {};
   linkedinOrganic.forEach(function(item) {
@@ -413,13 +498,20 @@ function fetchPersonaSearchContext_(company, settings, spreadsheet, runtimeState
     webResults.slice(0, 6).forEach(function(r) { lines.push('• ' + r.title + ' | URL: ' + r.url + (r.snippet ? (' | Snippet: ' + r.snippet) : '')); });
   }
 
-  return {
+  const searchResult = {
     enabled: true, provider: searchProviderName, hasResults: lines.length > 0,
     linkedinResults: linkedinResults, webResults: webResults,
     emailClues: emailClueObj.emailMatches, emailFormatSourceUrl: emailClueObj.emailFormatSourceUrl || '',
     verifiedLinkedInUrls: verifiedLinkedInUrls, allVerifiedUrls: allVerifiedUrls,
-    queries: [queryPair.linkedinQuery, queryPair.leadershipQuery], promptSection: lines.join('\n')
+    queries: shouldRunLeadershipSearch ? [queryPair.linkedinQuery, queryPair.leadershipQuery] : [queryPair.linkedinQuery],
+    promptSection: lines.join('\n')
   };
+
+  if (searchResult.hasResults) {
+    savePersonaStage1Cache_(campaignId, company, settings, { searchContext: searchResult });
+  }
+
+  return searchResult;
 }
 
 function fetchSerperPersonaSearchContext_(company, settings, spreadsheet) {
@@ -790,6 +882,13 @@ function fetchB2bStage1Discovery_(company, settings, spreadsheet, b2bPlan, searc
   const clientName = (settings && settings['Department']) || '';
   if (!clientName) return empty;
 
+  const cached = loadPersonaStage1Cache_(campaignId, company, settings);
+  if (cached && cached.b2bDiscovery &&
+      ((Array.isArray(cached.b2bDiscovery.candidates) && cached.b2bDiscovery.candidates.length > 0) ||
+       cached.b2bDiscovery.promptSection)) {
+    return Object.assign({}, cached.b2bDiscovery, { fromRetryCache: true });
+  }
+
   const maxPersonas = Math.max(1, Math.min(5, Number(settings && settings['Personas Per Company']) || 2));
   const hasSearchResults = Boolean(searchContext && searchContext.linkedinResults && searchContext.linkedinResults.length > 0);
   const apolloEntry = b2bPlan.providers.find(function(p) { return p.name === 'Apollo.io'; });
@@ -830,7 +929,10 @@ function fetchB2bStage1Discovery_(company, settings, spreadsheet, b2bPlan, searc
         });
         empty.promptSection = roleHints.join('\n');
       }
-      if (empty.candidates.length > 0 || empty.promptSection) return empty;
+      if (empty.candidates.length > 0 || empty.promptSection) {
+        savePersonaStage1Cache_(campaignId, company, settings, { b2bDiscovery: empty });
+        return empty;
+      }
     }
   }
 
@@ -847,6 +949,9 @@ function fetchB2bStage1Discovery_(company, settings, spreadsheet, b2bPlan, searc
         }
       });
       empty.promptSection = promptLines.join('\n');
+      if (empty.candidates.length > 0 || empty.promptSection) {
+        savePersonaStage1Cache_(campaignId, company, settings, { b2bDiscovery: empty });
+      }
     }
   }
   return empty;

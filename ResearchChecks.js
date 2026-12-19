@@ -280,20 +280,43 @@ function runOfflineSampleChecks() {
     });
     assert(acmeMatches.length === 4, 'all 4 Acme Energy Search/LinkedIn/Gemini redirect entries bind specifically to Acme Energy');
     assert(bogusMatches.length === 0, 'unrelated Bogus Corp receives zero matches from Acme batch evidence');
+
+    assert(
+      doesDiscoveryEvidenceMatchCompany_({ url: 'https://reuters.com/story', domain: 'reuters.com', title: 'Acme launches new product', snippet: '' }, 'Acme Corp', 'acme.com') === false,
+      'single-word company name without domain is treated as ambiguous (Needs Review)'
+    );
+    assert(
+      doesDiscoveryEvidenceMatchCompany_({ url: 'https://acme.com/about', domain: 'acme.com', title: 'About', snippet: '' }, 'Acme Corp', 'acme.com') === true,
+      'exact domain grounds single-word company name'
+    );
+    assert(
+      doesDiscoveryEvidenceMatchCompany_({ url: 'https://reuters.com/acme-energy-partners', domain: 'reuters.com', title: 'Acme Energy Partners announces expansion', snippet: 'Acme Energy Partners opens office' }, 'Acme Energy Inc.', 'acmeenergy.com') === false,
+      'short name does not steal evidence belonging to a rival distinguishing suffix (Acme Energy Partners)'
+    );
+    assert(
+      doesDiscoveryEvidenceMatchCompany_({ url: 'https://reuters.com/apex-energy', domain: 'reuters.com', title: 'Apex Energy Partners news', snippet: '' }, 'Apex Energy Solutions Inc.', 'apexenergysolutions.com') === false,
+      'truncated two-word prefix does not falsely ground multi-word company'
+    );
   }
 
   if (typeof isCandidateCountryWithinTarget_ === 'function' && typeof isCandidateIndustryWithinTarget_ === 'function') {
-    assert(isCandidateCountryWithinTarget_('Not found', 'United States Only') === true, 'Option B allows missing country');
+    assert(isCandidateCountryWithinTarget_('Not found', 'United States Only') === false, 'Policy 2 holds missing country when target country is set');
+    assert(isCandidateCountryWithinTarget_('Not found', 'Global') === true, 'Global target allows missing country');
     assert(isCandidateCountryWithinTarget_('Houston, TX', 'United States Only') === true, 'US state abbreviation matches United States Only');
     assert(isCandidateCountryWithinTarget_('Toronto, ON, CA', 'United States Only') === false, 'Toronto, ON, CA does not falsely match United States Only');
     assert(isCandidateCountryWithinTarget_('Ontario, California, United States', 'Canada Only') === false, 'Ontario, California does not falsely match Canada Only');
     assert(isCandidateCountryWithinTarget_('Stockholm, Sweden', 'United Kingdom & Europe') === true, 'Sweden matches United Kingdom & Europe');
     assert(isCandidateCountryWithinTarget_('London, ON, Canada', 'United Kingdom & Europe') === false, 'London, Ontario does not falsely match United Kingdom & Europe');
 
-    assert(isCandidateIndustryWithinTarget_('Not found', 'Energy, CleanTech & Utilities') === true, 'Option B allows missing industry');
+    assert(isCandidateIndustryWithinTarget_('Not found', 'Energy, CleanTech & Utilities') === false, 'Policy 2 holds missing industry when target industry is set');
+    assert(isCandidateIndustryWithinTarget_('Not found', 'Any') === true, 'Any industry target allows missing industry');
     assert(isCandidateIndustryWithinTarget_('Oil & Energy', 'Energy, CleanTech & Utilities') === true, 'Oil & Energy matches Energy, CleanTech & Utilities');
     assert(isCandidateIndustryWithinTarget_('Computer Software', 'Energy, CleanTech & Utilities') === false, 'Computer Software conflicts with Energy, CleanTech & Utilities');
     assert(isCandidateIndustryWithinTarget_('Mechanical or Industrial Engineering', 'Manufacturing, Industrial, BioTech') === true, 'Industrial Engineering matches Manufacturing preset');
+
+    if (typeof isCandidateSizeWithinTarget_ === 'function') {
+      assert(isCandidateSizeWithinTarget_('Not found', '50 - 250 employees') === true, 'Policy 2 keeps missing employee size flexible');
+    }
   }
 
   if (typeof evaluateSignalDateFreshness_ === 'function' && typeof computePersonaPriorityScore_ === 'function') {

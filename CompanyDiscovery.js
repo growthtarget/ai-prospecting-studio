@@ -603,13 +603,20 @@ function isDiscoveryMissingFact_(val) {
 function isCandidateCountryWithinTarget_(candidateCountryStr, targetCountryStr) {
   const targetRaw = String(targetCountryStr || '').trim();
   if (!targetRaw || /^(?:any|all|global|worldwide)$/i.test(targetRaw)) return true;
-  if (isDiscoveryMissingFact_(candidateCountryStr)) return true;
-
-  const candRaw = String(candidateCountryStr || '').trim();
-  const candPad = ' ' + candRaw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
 
   const targetTokens = splitTargetingList_(targetRaw, true);
   if (!targetTokens.length) return true;
+  for (let t = 0; t < targetTokens.length; t++) {
+    const cleanCheck = String(targetTokens[t] || '').replace(/\bonly\b/gi, '').trim().toLowerCase();
+    if (cleanCheck === 'global' || cleanCheck === 'any' || cleanCheck === 'all' || cleanCheck === 'worldwide') {
+      return true;
+    }
+  }
+
+  if (isDiscoveryMissingFact_(candidateCountryStr)) return false;
+
+  const candRaw = String(candidateCountryStr || '').trim();
+  const candPad = ' ' + candRaw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
 
   const europeanCountries = [
     'united kingdom', 'uk', 'great britain', 'england', 'scotland', 'wales', 'northern ireland',
@@ -687,8 +694,10 @@ function isCandidateCountryWithinTarget_(candidateCountryStr, targetCountryStr) 
 
 function isCandidateIndustryWithinTarget_(candidateIndustryStr, targetIndustryStr) {
   const targetRaw = String(targetIndustryStr || '').trim();
-  if (!targetRaw || /^(?:any|all)$/i.test(targetRaw)) return true;
-  if (isDiscoveryMissingFact_(candidateIndustryStr)) return true;
+  if (!targetRaw || /^(?:any|all)$/i.test(targetRaw) || splitTargetingList_(targetRaw, false).length === 0) {
+    return true;
+  }
+  if (isDiscoveryMissingFact_(candidateIndustryStr)) return false;
 
   const candPad = ' ' + String(candidateIndustryStr || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
   const targetPad = ' ' + targetRaw.toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
@@ -2386,43 +2395,50 @@ function doesDiscoveryEvidenceMatchCompany_(entry, companyName, companyDomain) {
   }
 
   const normHaystack = ' ' + rawHaystack.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
-  const genericSingleWords = {
+  const genericWords = {
     'energy': true, 'power': true, 'solar': true, 'water': true, 'solutions': true,
     'services': true, 'group': true, 'systems': true, 'partners': true, 'capital': true,
     'industries': true, 'industrial': true, 'logistics': true, 'manufacturing': true,
     'consulting': true, 'holdings': true, 'ventures': true, 'resources': true,
     'technologies': true, 'technology': true, 'enterprises': true, 'management': true
   };
+  const rivalDistinguishingWords = {
+    'partners': true, 'holdings': true, 'capital': true, 'ventures': true, 'group': true,
+    'logistics': true, 'drilling': true, 'power': true, 'solar': true, 'wind': true,
+    'solutions': true, 'systems': true, 'services': true, 'technologies': true, 'technology': true,
+    'industries': true, 'industrial': true, 'manufacturing': true, 'resources': true,
+    'financial': true, 'management': true, 'consulting': true, 'enterprises': true,
+    'infrastructure': true, 'supply': true, 'network': true, 'networks': true, 'energy': true,
+    'aviation': true, 'marine': true, 'rail': true, 'mining': true, 'chemical': true, 'chemicals': true,
+    'canada': true, 'usa': true, 'europe': true, 'uk': true, 'international': true, 'global': true
+  };
+
+  const companyOwnWords = {};
+  String(companyName || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean).forEach(function(w) {
+    companyOwnWords[w] = true;
+  });
 
   const variants = getCompanyNameVariantsForDedup_(companyName);
   for (let i = 0; i < variants.length; i++) {
     const v = String(variants[i] || '').trim();
-    if (!v || v.length < 4) continue;
+    if (!v || v.length < 6) continue;
     const words = v.split(' ').filter(Boolean);
-    if (words.length === 1 && (isGenericCompanyPrefixWord_(v) || genericSingleWords[v])) {
+    if (words.length < 2) continue;
+    if (words.length === 2 && isGenericCompanyPrefixWord_(words[0]) && genericWords[words[1]]) {
       continue;
     }
-    if (normHaystack.indexOf(' ' + v + ' ') >= 0) {
-      return true;
-    }
-    if (words.length >= 3) {
-      const twoWordPrefix = words.slice(0, 2).join(' ');
-      if (twoWordPrefix.length >= 8 &&
-          !(isGenericCompanyPrefixWord_(words[0]) && genericSingleWords[words[1]]) &&
-          normHaystack.indexOf(' ' + twoWordPrefix + ' ') >= 0) {
+
+    const needle = ' ' + v + ' ';
+    let searchFrom = 0;
+    while (true) {
+      const hitIdx = normHaystack.indexOf(needle, searchFrom);
+      if (hitIdx < 0) break;
+      const tail = normHaystack.slice(hitIdx + needle.length).trim();
+      const nextWord = tail ? tail.split(' ')[0] : '';
+      if (!nextWord || companyOwnWords[nextWord] || !rivalDistinguishingWords[nextWord]) {
         return true;
       }
-    }
-  }
-
-  if (targetDom) {
-    const brandStem = extractDomainBrandStem_(targetDom);
-    if (brandStem &&
-        brandStem.length >= 5 &&
-        !isGenericCompanyPrefixWord_(brandStem) &&
-        !genericSingleWords[brandStem] &&
-        normHaystack.indexOf(' ' + brandStem + ' ') >= 0) {
-      return true;
+      searchFrom = hitIdx + 1;
     }
   }
 
