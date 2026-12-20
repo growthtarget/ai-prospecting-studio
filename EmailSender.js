@@ -1154,11 +1154,15 @@ function buildOutreachQueueSnapshot_(spreadsheet, sheet, cols, activeCampLow, mu
  *
  * @param {boolean} forceDrafts When true, routes all approved prospects to Drafts Only mode
  */
-function processOutreachQueue_(forceDrafts) {
+function processOutreachQueue_(forceDrafts, options) {
+  const opts = options || {};
+  const suppressUi = Boolean(opts.silent);
   let ui = null;
-  try {
-    ui = SpreadsheetApp.getUi();
-  } catch (e) {}
+  if (!suppressUi) {
+    try {
+      ui = SpreadsheetApp.getUi();
+    } catch (e) {}
+  }
 
   if (typeof dispatchOutreach_ !== 'function' ||
       typeof getCampaignSenderSettings_ !== 'function' ||
@@ -1167,18 +1171,18 @@ function processOutreachQueue_(forceDrafts) {
     const depMsg = 'EmailDispatchers.js is not loaded yet. Please add EmailDispatchers.js to your Apps Script project before running outreach.';
     if (ui) ui.alert('Missing EmailDispatchers.js', depMsg, ui.ButtonSet.OK);
     else Logger.log(depMsg);
-    return;
+    return { success: false, count: 0, message: depMsg };
   }
 
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!spreadsheet) {
     Logger.log('Error: Active spreadsheet not accessible.');
-    return;
+    return { success: false, count: 0, message: 'Active spreadsheet not accessible.' };
   }
 
-  const activeCampaignId = (typeof getStudioActiveCampaignId_ === 'function')
-    ? String(getStudioActiveCampaignId_() || '').trim()
-    : '';
+  const activeCampaignId = String(
+    opts.campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '') || ''
+  ).trim();
   const activeCampLow = activeCampaignId.toLowerCase();
 
   // Fail closed if no Active Campaign is selected (never bypass the Active Campaign Scope Guard)
@@ -1187,7 +1191,7 @@ function processOutreachQueue_(forceDrafts) {
     logSenderExecutionEvent_(spreadsheet, 'UNSPECIFIED', 'SERVICE_BYPASSED', 'Active Campaign Guard', 'ERROR', noCampMsg);
     if (ui) ui.alert('Active Campaign Required', noCampMsg, ui.ButtonSet.OK);
     else Logger.log(noCampMsg);
-    return;
+    return { success: false, count: 0, message: noCampMsg };
   }
 
   // Fail closed if active campaign ownership cannot be verified
@@ -1204,14 +1208,14 @@ function processOutreachQueue_(forceDrafts) {
     logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'SERVICE_BYPASSED', 'Ownership Guard', 'ERROR', ownMsg);
     if (ui) ui.alert('Campaign Ownership Blocked', ownMsg, ui.ButtonSet.OK);
     else Logger.log('Campaign Ownership Blocked: ' + ownMsg);
-    return;
+    return { success: false, count: 0, message: ownMsg };
   }
 
   const sheet = spreadsheet.getSheetByName('Prospect Review Queue');
   if (!sheet) {
     if (ui) ui.alert('Prospect Review Queue sheet not found.');
     else Logger.log('Prospect Review Queue sheet not found.');
-    return;
+    return { success: false, count: 0, message: 'Prospect Review Queue sheet not found.' };
   }
 
   const initialLastRow = sheet.getLastRow();
@@ -1219,7 +1223,7 @@ function processOutreachQueue_(forceDrafts) {
     const emptyMsg = 'No prospects found in Prospect Review Queue.';
     if (ui) ui.alert(emptyMsg);
     else Logger.log(emptyMsg);
-    return;
+    return { success: true, count: 0, message: emptyMsg };
   }
 
   if (!hasAllReviewQueueTrackingColumns_(sheet)) {
@@ -1266,7 +1270,7 @@ function processOutreachQueue_(forceDrafts) {
         '2. Ensure Send Status is "Queued" or "Draft Failed"\n' +
         '3. Ensure Business Email is verified within 90 days and Subject/Body are filled.';
       ui.alert('No Prospects Ready', noReadyMsg, ui.ButtonSet.OK);
-      return;
+      return { success: true, count: 0, message: noReadyMsg };
     }
 
     let previewConfig;
@@ -1276,7 +1280,7 @@ function processOutreachQueue_(forceDrafts) {
       const pCfgMsg = String(previewCfgErr && previewCfgErr.message ? previewCfgErr.message : previewCfgErr);
       logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'SERVICE_BYPASSED', 'Sender Ownership Guard', 'ERROR', pCfgMsg);
       ui.alert('Sender Configuration Blocked', pCfgMsg, ui.ButtonSet.OK);
-      return;
+      return { success: false, count: 0, message: pCfgMsg };
     }
 
     const previewProv = String(previewConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
@@ -1330,7 +1334,7 @@ function processOutreachQueue_(forceDrafts) {
       ui.ButtonSet.YES_NO
     );
     if (confirm !== ui.Button.YES) {
-      return;
+      return { success: false, count: 0, cancelled: true, message: 'Cancelled by user.' };
     }
   }
 
@@ -2291,4 +2295,22 @@ function processOutreachQueue_(forceDrafts) {
       Logger.log(completionAlertBody);
     }
   }
+
+  const didFailRun = Boolean(
+    completionAlertTitle === 'Outreach Dispatch Busy' ||
+    completionAlertTitle === 'Outreach Dispatch In Progress' ||
+    completionAlertTitle === 'Sender Configuration Blocked' ||
+    ((failCount > 0 || ambiguousFailCount > 0) && successCount === 0)
+  );
+
+  return {
+    success: !didFailRun,
+    count: successCount,
+    failCount: failCount,
+    ambiguousFailCount: ambiguousFailCount,
+    pausedByLimitCount: pausedByLimitCount,
+    pausedVerificationCount: pausedVerificationCount,
+    stoppedByTimeBudgetCount: stoppedByTimeBudgetCount,
+    message: completionAlertBody || ''
+  };
 }

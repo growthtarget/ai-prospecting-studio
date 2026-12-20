@@ -1589,11 +1589,25 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     return { success: false, message: 'A research run is already in progress. Please wait.' };
   }
 
+  try {
+    return executeCompanyDiscoveryBatch_(spreadsheet, campaignId);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function executeCompanyDiscoveryBatch_(ss, campaignId, options) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const opts = options || {};
   let resolvedCampaignId = String(campaignId || '').trim();
   let resolvedClientName = '';
 
   try {
-    const batchDeadlineMs = Date.now() + DISCOVERY_AI_BATCH_BUDGET_MS_;
+    const defaultDeadlineMs = Date.now() + DISCOVERY_AI_BATCH_BUDGET_MS_;
+    const optDeadline = Number(opts.deadlineMs);
+    const batchDeadlineMs = (isFinite(optDeadline) && optDeadline > 0)
+      ? Math.min(defaultDeadlineMs, optDeadline)
+      : defaultDeadlineMs;
     const activeCampaignId = resolvedCampaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
     if (!activeCampaignId) {
       return { success: false, message: 'No Campaign ID provided and no Active Campaign is selected. Save or select a campaign first.' };
@@ -1796,8 +1810,6 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
     Logger.log('Discovery Error: ' + error.stack);
     logDiscoveryFailureEvent_(spreadsheet, resolvedCampaignId, resolvedClientName, error);
     return { success: false, message: 'Discovery failed: ' + error.message };
-  } finally {
-    lock.releaseLock();
   }
 }
 

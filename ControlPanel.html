@@ -485,9 +485,30 @@
     <div class="card">
       <div class="header-title">Pipeline Execution</div>
       <div id="clientBudgetMeter" class="budget-pill">💰 Daily Spend: Checking client cap...</div>
+      <div class="custom-needs-container" style="margin-top:0; margin-bottom:8px; padding:8px;">
+        <div class="row">
+          <div class="field" style="margin-bottom:4px;">
+            <label for="workflowModeSelect">Workflow Mode</label>
+            <select id="workflowModeSelect" onchange="onWorkflowModeChanged()">
+              <option value="Manual" selected>Manual (Step-by-Step)</option>
+              <option value="Auto">Auto (Discover → Map → Drafts)</option>
+            </select>
+          </div>
+          <div class="field" style="margin-bottom:4px;">
+            <label for="aiCriticSelect">AI QA Critic</label>
+            <select id="aiCriticSelect" onchange="onWorkflowModeChanged()" disabled>
+              <option value="false" selected>OFF ($0.00 Rules Only)</option>
+              <option value="true">ON (1-Pass AI Check)</option>
+            </select>
+          </div>
+        </div>
+        <div id="workflowModeHint" class="hint" style="margin-top:2px;">Manual mode: step-by-step discovery, approval &amp; drafting.</div>
+      </div>
       <button type="button" id="btnAuditConnections" class="btn btn-audit" onclick="runConnectionBudgetAudit()">🩺 Test Connections &amp; Budget ($0.00 Dry-Run)</button>
       <div id="auditResultsBox" class="audit-box"></div>
       <button id="btnSaveConfig" class="btn btn-secondary" onclick="saveConfiguration()">💾 Save Campaign Settings</button>
+      <button type="button" id="btnRunAutoPipeline" class="btn btn-primary" style="display:none; background:#137333;" onclick="runAutoPipeline()">⚡ Run Auto Pipeline (Discover → Map → Drafts)</button>
+      <button type="button" id="btnStopAutoPipeline" class="btn btn-secondary" style="display:none; color:#c5221f; border-color:#fad2cf; background:#fce8e6;" onclick="stopAutoPipeline()">⏹ Stop Scheduled Auto Pipeline</button>
       <button id="btnRunDiscovery" class="btn btn-primary" onclick="runDiscovery()">🔍 Step 1: Discover Companies</button>
       <button id="btnRunPersonaMapper" class="btn btn-primary" onclick="runPersonaMapper()">👤 Step 2: Run Persona Mapper</button>
       <button id="btnOpenQueue" class="btn btn-success" onclick="openReviewQueue()">📋 Step 3: Open Review Queue</button>
@@ -575,6 +596,7 @@
       var serverConfigsMap = <?!= safeScriptJson_((typeof initialConfigsMap !== 'undefined' && initialConfigsMap) ? initialConfigsMap : {}, {}) ?>;
       var serverClients = <?!= safeScriptJson_((typeof initialClients !== 'undefined' && initialClients) ? initialClients : ['Growth Target'], ['Growth Target']) ?>;
       var serverInactiveClients = <?!= safeScriptJson_((typeof initialInactiveClients !== 'undefined' && initialInactiveClients) ? initialInactiveClients : [], []) ?>;
+      var serverAutoStatus = <?!= safeScriptJson_((typeof initialAutoStatus !== 'undefined' && initialAutoStatus) ? initialAutoStatus : { autoScheduled: false, campaignId: '', tickCount: 0 }, { autoScheduled: false, campaignId: '', tickCount: 0 }) ?>;
       var currentActiveId = <?!= safeScriptJson_((typeof activeCampaignId !== 'undefined' && activeCampaignId) ? String(activeCampaignId) : '', '') ?>;
       var lastValidClientOwner = 'Growth Target';
       var isPipelineBusy = false;
@@ -688,6 +710,7 @@
         }
         refreshDeliverabilitySnapshot_();
         refreshBudgetSnapshot_();
+        updateAutoControlsUi_();
       };
 
       function setPipelineBusy_(busy) {
@@ -701,9 +724,17 @@
         const btnAudit = document.getElementById('btnAuditConnections');
         const btnSyncDeliv = document.getElementById('btnSyncDeliv');
         const btnRefreshDeliv = document.getElementById('btnRefreshDeliv');
+        const btnRunAuto = document.getElementById('btnRunAutoPipeline');
+        const btnStopAuto = document.getElementById('btnStopAutoPipeline');
+        const wfSel = document.getElementById('workflowModeSelect');
+        const criticSel = document.getElementById('aiCriticSelect');
         if (btnAudit) btnAudit.disabled = isPipelineBusy;
         if (btnSyncDeliv) btnSyncDeliv.disabled = isPipelineBusy;
         if (btnRefreshDeliv) btnRefreshDeliv.disabled = isPipelineBusy;
+        if (btnRunAuto) btnRunAuto.disabled = isPipelineBusy;
+        if (btnStopAuto) btnStopAuto.disabled = isPipelineBusy;
+        if (wfSel) wfSel.disabled = isPipelineBusy;
+        if (criticSel) criticSel.disabled = isPipelineBusy || (wfSel && wfSel.value !== 'Auto');
       }
 
       function normalizeClientPrefix_(clientName) {
@@ -1364,6 +1395,7 @@
           .withSuccessHandler(function(res) {
             if (res) {
               serverInactiveClients = Array.isArray(res.inactiveClients) ? res.inactiveClients : [];
+              if (res.autoPipelineStatus) serverAutoStatus = res.autoPipelineStatus;
               if (res.clients) serverClients = res.clients;
               if (res.campaigns) {
                 serverCampaigns = res.campaigns;
@@ -1408,6 +1440,7 @@
 
                 refreshDeliverabilitySnapshot_();
                 refreshBudgetSnapshot_();
+                updateAutoControlsUi_();
 
                 if (!quiet) {
                   let msg = 'Loaded ' + serverCampaigns.length + ' campaign(s) & ' + activeClientsList.length + ' active client(s).';
@@ -1531,10 +1564,14 @@
         document.getElementById('senderEmail').value = '';
         document.getElementById('replyToEmail').value = '';
 
+        document.getElementById('workflowModeSelect').value = 'Manual';
+        document.getElementById('aiCriticSelect').value = 'false';
+
         onSearchChanged();
         onB2bDbChanged();
         onVerifierChanged();
         onSenderChanged();
+        onWorkflowModeChanged();
       }
 
       function populateFormWithData(data) {
@@ -1628,10 +1665,14 @@
         document.getElementById('senderEmail').value = data.senderEmail || '';
         document.getElementById('replyToEmail').value = data.replyToEmail || data.senderEmail || '';
 
+        document.getElementById('workflowModeSelect').value = (String(data.workflowMode || '').toLowerCase() === 'auto') ? 'Auto' : 'Manual';
+        document.getElementById('aiCriticSelect').value = (data.aiCriticEnabled === true || String(data.aiCriticEnabled || '').toLowerCase() === 'true') ? 'true' : 'false';
+
         onSearchChanged();
         onB2bDbChanged();
         onVerifierChanged();
         onSenderChanged();
+        onWorkflowModeChanged();
       }
 
       function onCampaignSelected(skipSync, statusPrefix) {
@@ -2121,6 +2162,8 @@
           weightEmailBuyingSignal: document.getElementById('weightEmailBuyingSignal').value.trim() || '25%',
           humanApprovalRequired: true,
           autoSendEnabled: false,
+          workflowMode: document.getElementById('workflowModeSelect').value || 'Manual',
+          aiCriticEnabled: document.getElementById('aiCriticSelect').value === 'true',
 
           aiProvider: document.getElementById('aiProviderSelect').value,
           aiModel: getSelectedAiModel_(),
@@ -2149,6 +2192,11 @@
         google.script.run
           .withSuccessHandler(function(res) {
             setPipelineBusy_(false);
+            if (payload.workflowMode !== 'Auto' && serverAutoStatus &&
+                String(serverAutoStatus.campaignId || '').toLowerCase() === cid.toLowerCase()) {
+              serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
+            }
+            updateAutoControlsUi_();
             showStatus('✅ ' + (res.message || 'Saved successfully!'), 'success');
             refreshCampaigns(true, (res && res.campaignId) ? res.campaignId : cid);
           })
@@ -2157,6 +2205,116 @@
             showStatus('Save error: ' + err.message, 'error');
           })
           .studioDirectSaveCampaignPipeline(payload);
+      }
+
+      function onWorkflowModeChanged() {
+        updateAutoControlsUi_();
+      }
+
+      function updateAutoControlsUi_() {
+        const wfSel = document.getElementById('workflowModeSelect');
+        const criticSel = document.getElementById('aiCriticSelect');
+        const hintEl = document.getElementById('workflowModeHint');
+        const btnRunAuto = document.getElementById('btnRunAutoPipeline');
+        const btnStopAuto = document.getElementById('btnStopAutoPipeline');
+        if (!wfSel || !criticSel) return;
+
+        const isAuto = (wfSel.value === 'Auto');
+        criticSel.disabled = isPipelineBusy || !isAuto;
+
+        if (btnRunAuto) {
+          btnRunAuto.style.display = isAuto ? 'block' : 'none';
+        }
+
+        const hasScheduled = Boolean(serverAutoStatus && serverAutoStatus.autoScheduled);
+        if (btnStopAuto) {
+          btnStopAuto.style.display = hasScheduled ? 'block' : 'none';
+        }
+
+        if (hintEl) {
+          let txt = isAuto
+            ? ('Auto mode: 🟢 Green auto-approves & stages Gmail Drafts; 🟡 Yellow pauses for review; 🔴 Red rejects.' +
+              (criticSel.value === 'true' ? ' (AI QA Critic ON)' : ' ($0.00 rules only)'))
+            : 'Manual mode: step-by-step discovery, approval & drafting.';
+          if (hasScheduled && serverAutoStatus.campaignId) {
+            txt += ' ⏱️ Background Auto scheduled for ' + serverAutoStatus.campaignId +
+              (serverAutoStatus.tickCount ? (' (Tick #' + serverAutoStatus.tickCount + ')') : '') + '.';
+          }
+          hintEl.textContent = txt;
+        }
+      }
+
+      function runAutoPipeline() {
+        if (isPipelineBusy) return;
+        const cid = document.getElementById('campaignIdInput').value.trim();
+        if (!cid) {
+          showStatus('⚠️ Please select or enter a Campaign ID first.', 'error');
+          document.getElementById('campaignIdInput').focus();
+          return;
+        }
+        if ((document.getElementById('campaignSelect').value === '__NEW_CAMPAIGN__' && !serverConfigsMap[cid]) ||
+            !serverConfigsMap[cid]) {
+          showStatus('⚠️ Please click "💾 Save Campaign Settings" first so "' + cid + '" is saved before running Auto Pipeline.', 'error');
+          return;
+        }
+        const savedMode = String(serverConfigsMap[cid].workflowMode || 'Manual');
+        const selectedMode = document.getElementById('workflowModeSelect').value;
+        const savedCritic = Boolean(serverConfigsMap[cid].aiCriticEnabled);
+        const selectedCritic = (document.getElementById('aiCriticSelect').value === 'true');
+        if (selectedMode !== 'Auto' || savedMode !== 'Auto' || savedCritic !== selectedCritic) {
+          showStatus('⚠️ Click "💾 Save Campaign Settings" first to save your Workflow Mode / AI Critic selection before running Auto Pipeline.', 'error');
+          return;
+        }
+
+        setPipelineBusy_(true);
+        showStatus('⚡ Auto Pipeline running (Discover → Triage → Personas → Triage → Drafts)... Please wait.', 'info');
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            setPipelineBusy_(false);
+            refreshBudgetSnapshot_();
+            if (res && res.autoScheduled) {
+              serverAutoStatus = { autoScheduled: true, campaignId: cid, tickCount: 1 };
+            } else {
+              serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
+            }
+            updateAutoControlsUi_();
+            if (res && res.success) {
+              if (res.hasWarnings || (Array.isArray(res.warnings) && res.warnings.length > 0)) {
+                showStatus('⚠️ ' + res.message, 'warn');
+              } else {
+                showStatus('✅ ' + res.message, 'success');
+              }
+            } else {
+              showStatus('⚠️ ' + (res ? res.message : 'Auto Pipeline did not complete.'), 'error');
+            }
+          })
+          .withFailureHandler(function(err) {
+            setPipelineBusy_(false);
+            refreshBudgetSnapshot_();
+            showStatus('Auto Pipeline Error: ' + err.message, 'error');
+          })
+          .runAutoPipelineFromSidebar(cid);
+      }
+
+      function stopAutoPipeline() {
+        if (isPipelineBusy) return;
+        const cid = document.getElementById('campaignIdInput').value.trim();
+        setPipelineBusy_(true);
+        showStatus('⏹ Stopping scheduled Auto Pipeline...', 'info');
+
+        google.script.run
+          .withSuccessHandler(function(res) {
+            setPipelineBusy_(false);
+            serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
+            updateAutoControlsUi_();
+            showStatus('✅ ' + (res && res.message ? res.message : 'Auto Pipeline stopped.'), 'success');
+          })
+          .withFailureHandler(function(err) {
+            setPipelineBusy_(false);
+            showStatus('Stop Auto Error: ' + err.message, 'error');
+          })
+          .stopAutoPipelineFromSidebar(cid);
       }
 
       function runDiscovery() {

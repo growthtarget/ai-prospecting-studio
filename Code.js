@@ -1034,6 +1034,8 @@ function onOpen() {
     .addItem('🏢 Approve Selected Companies', 'approveSelectedCompanies')
     .addItem('🚫 Disqualify Selected Companies', 'disqualifySelectedCompanies')
     .addItem('👤 2. Run Persona Mapper', 'runPersonaMapperForSelectedCampaign')
+    .addItem('⚡ Run Auto Pipeline (Active Campaign)', 'runAutoPipelineForSelectedCampaign')
+    .addItem('⏹ Stop Auto Pipeline', 'stopAutoPipelineForCampaign')
     .addSeparator()
     .addItem('📋 Go to Prospect Review Queue', 'navigateToReviewQueueSheet')
     .addItem('🔎 Verify Selected Prospect Emails', 'verifySelectedProspectEmails')
@@ -1149,6 +1151,10 @@ function onEdit(e) {
             const companyId = getCompCell(['COMPANYID']);
             const companyName = getCompCell(['COMPANYNAME']);
 
+            if (typeof applyAutoTriageCellColor_ === 'function') {
+              const cLane = mappedState.dbStatus === 'Qualified' ? 'green' : (mappedState.dbStatus === 'Disqualified' ? 'red' : 'yellow');
+              applyAutoTriageCellColor_(sheet, row, [col], cLane);
+            }
             if (ss && (companyId || companyName)) {
               syncCompanyStatusAcrossTabs_(ss, sheetName, [{
                 campaignId: campaignId,
@@ -1170,6 +1176,10 @@ function onEdit(e) {
         const editedHeader = normalizeStudioKey(sheet.getRange(1, col).getDisplayValue());
         if (editedHeader === 'REVIEWSTATUS' &&
             (val === 'Needs Review' || val === 'Approved' || val === 'Rejected')) {
+          if (typeof applyAutoTriageCellColor_ === 'function') {
+            const qLane = val === 'Approved' ? 'green' : (val === 'Rejected' ? 'red' : 'yellow');
+            applyAutoTriageCellColor_(sheet, row, [col], qLane);
+          }
           const rowVals = sheet.getRange(row, 1, 1, lastCol).getValues()[0];
           const qHeaders = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) {
             return normalizeStudioKey(h);
@@ -1417,6 +1427,7 @@ function showPersonaMapperControlPanel() {
   template.activeCampaignId = sidebarData.activeCampaignId || '';
   template.initialClients = sidebarData.clients || ['Growth Target'];
   template.initialInactiveClients = sidebarData.inactiveClients || [];
+  template.initialAutoStatus = sidebarData.autoPipelineStatus || { autoScheduled: false, campaignId: '', tickCount: 0 };
 
   const html = template.evaluate().setTitle('🎯 Campaign Control Panel').setWidth(380);
   try {
@@ -1649,6 +1660,11 @@ function getSidebarInitialData() {
     }
     configsMap[cid].humanApprovalRequired = true;
     configsMap[cid].autoSendEnabled = false;
+    configsMap[cid].workflowMode = String(configsMap[cid].workflowMode || '').trim().toLowerCase() === 'auto' ? 'Auto' : 'Manual';
+    configsMap[cid].aiCriticEnabled = (
+      configsMap[cid].aiCriticEnabled === true ||
+      String(configsMap[cid].aiCriticEnabled || '').trim().toLowerCase() === 'true'
+    );
   }
 
   for (let cid in campaignsMap) {
@@ -1658,12 +1674,17 @@ function getSidebarInitialData() {
     campaignsList.push({ id: cid, name: campaignsMap[cid], department: dept });
   }
 
+  const autoPipelineStatus = (typeof getAutoPipelineStatusSnapshot === 'function')
+    ? getAutoPipelineStatusSnapshot()
+    : { autoScheduled: false, campaignId: '', tickCount: 0 };
+
   return {
     campaigns: campaignsList,
     configsMap: configsMap,
     activeCampaignId: activeCampaignId || (campaignsList.length > 0 ? campaignsList[0].id : ''),
     clients: getRegisteredClientsList_(ss),
-    inactiveClients: getInactiveClientsList_(ss)
+    inactiveClients: getInactiveClientsList_(ss),
+    autoPipelineStatus: autoPipelineStatus
   };
 }
 
@@ -1945,12 +1966,21 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
 
   const nowIsoTs = formatStudioIsoTimestamp_();
 
+  const workflowModeVal = String(
+    payload.workflowMode !== undefined ? payload.workflowMode : (existingJson.workflowMode || 'Manual')
+  ).trim().toLowerCase() === 'auto' ? 'Auto' : 'Manual';
+  const aiCriticEnabledVal = (payload.aiCriticEnabled !== undefined)
+    ? (payload.aiCriticEnabled === true || String(payload.aiCriticEnabled).trim().toLowerCase() === 'true')
+    : (existingJson.aiCriticEnabled === true || String(existingJson.aiCriticEnabled || '').trim().toLowerCase() === 'true');
+
   if (!isActivationOnly || !cFound) {
     const normalizedPayload = Object.assign({}, existingJson, payload, {
       id: campId,
       department: clientOwner,
       humanApprovalRequired: true,
       autoSendEnabled: false,
+      workflowMode: workflowModeVal,
+      aiCriticEnabled: aiCriticEnabledVal,
       searchProvider: searchProvider,
       searchEndpoint: searchEndpoint,
       b2bDbProvider: b2bDbProvider,
@@ -2080,6 +2110,25 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   }
 
   filterOperationalSheetsByCampaign_(campId, clientOwner);
+
+  if (!isActivationOnly && workflowModeVal !== 'Auto' &&
+      typeof loadAutoPipelineContinuationState_ === 'function' &&
+      typeof clearAutoPipelineContinuation_ === 'function') {
+    const activeAuto = loadAutoPipelineContinuationState_();
+    if (activeAuto && String(activeAuto.campaignId || '').trim().toLowerCase() === campIdLower) {
+      clearAutoPipelineContinuation_();
+      if (typeof logAutoPipelineEvent_ === 'function') {
+        logAutoPipelineEvent_(
+          ss,
+          campId,
+          'AUTO_PIPELINE_CANCELLED',
+          clientOwner,
+          'INFO',
+          'Workflow Mode switched to Manual — cancelled scheduled Auto continuation trigger.'
+        );
+      }
+    }
+  }
 
   return {
     success: true,
@@ -2794,7 +2843,9 @@ function executeMasterPersonaMapperSync() {
     senderTitle: String(dict['SENDERTITLE'] || ''),
     senderCompany: String(dict['SENDERCOMPANY'] || ''),
     senderEmail: String(dict['SENDEREMAIL'] || dict['SENDERMAILBOX'] || savedExt.senderEmail || ''),
-    replyToEmail: String(dict['REPLYTOEMAIL'] || dict['REPLYTO'] || savedExt.replyToEmail || '')
+    replyToEmail: String(dict['REPLYTOEMAIL'] || dict['REPLYTO'] || savedExt.replyToEmail || ''),
+    workflowMode: savedExt.workflowMode || 'Manual',
+    aiCriticEnabled: savedExt.aiCriticEnabled === true || String(savedExt.aiCriticEnabled || '').trim().toLowerCase() === 'true'
   };
 
   const res = studioDirectSaveCampaignPipeline(payload);
@@ -3200,6 +3251,8 @@ function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
       const rowNum = r + 2;
       let rowChanged = false;
 
+      const syncLane = upd.dbStatus === 'Qualified' ? 'green' : (upd.dbStatus === 'Disqualified' ? 'red' : 'yellow');
+
       if (targetSheetName === 'Company Database') {
         if (upd.dbStatus) {
           const targetDbVal = resolveCompanyCellAllowedValue_(targetSheet, rowNum, dbStatusCol + 1, [upd.dbStatus]);
@@ -3207,6 +3260,9 @@ function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
             targetSheet.getRange(rowNum, dbStatusCol + 1).setValue(targetDbVal);
             rows[r][dbStatusCol] = targetDbVal;
             rowChanged = true;
+          }
+          if (typeof applyAutoTriageCellColor_ === 'function') {
+            applyAutoTriageCellColor_(targetSheet, rowNum, [dbStatusCol + 1], syncLane);
           }
         }
       } else {
@@ -3216,6 +3272,9 @@ function syncCompanyStatusAcrossTabs_(ss, sourceSheetName, updates) {
             targetSheet.getRange(rowNum, intelHumanCol + 1).setValue(targetHumanVal);
             rows[r][intelHumanCol] = targetHumanVal;
             rowChanged = true;
+          }
+          if (typeof applyAutoTriageCellColor_ === 'function') {
+            applyAutoTriageCellColor_(targetSheet, rowNum, [intelHumanCol + 1], syncLane);
           }
         }
       }
@@ -3360,12 +3419,19 @@ function updateSelectedCompanyStatus_(targetStateInput) {
     const compName = compNameCol > 0 ? String(rowData[compNameCol - 1] || '').trim() : '';
     if (cid) touchedCampaigns[cid] = true;
 
+    const cLane = mappedState.dbStatus === 'Qualified' ? 'green' : (mappedState.dbStatus === 'Disqualified' ? 'red' : 'yellow');
     if (sheetName === 'Company Database') {
       const dbVal = resolveCompanyCellAllowedValue_(sheet, rowNum, dbStatusCol, [mappedState.dbStatus]);
       sheet.getRange(rowNum, dbStatusCol).setValue(dbVal);
+      if (typeof applyAutoTriageCellColor_ === 'function') {
+        applyAutoTriageCellColor_(sheet, rowNum, [dbStatusCol], cLane);
+      }
     } else {
       const hVal = resolveCompanyCellAllowedValue_(sheet, rowNum, intelHumanCol, [mappedState.humanStatus]);
       sheet.getRange(rowNum, intelHumanCol).setValue(hVal);
+      if (typeof applyAutoTriageCellColor_ === 'function') {
+        applyAutoTriageCellColor_(sheet, rowNum, [intelHumanCol], cLane);
+      }
     }
 
     syncUpdates.push({
@@ -3831,6 +3897,11 @@ function updateSelectedProspectStatus(statusText) {
     sheet.getRange(rowNum, reviewerCol).setValue(user);
     sheet.getRange(rowNum, reviewedAtCol).setNumberFormat('yyyy-mm-dd hh:mm:ss').setValue(now);
     sheet.getRange(rowNum, approvalStatusCol).setValue(statusText);
+
+    if (typeof applyAutoTriageCellColor_ === 'function') {
+      const pLane = statusText === 'Approved' ? 'green' : (statusText === 'Rejected' ? 'red' : 'yellow');
+      applyAutoTriageCellColor_(sheet, rowNum, [reviewStatusCol, approvalStatusCol], pLane);
+    }
 
     if (statusText === 'Approved') {
       sheet.getRange(rowNum, approvedByCol).setValue(user);

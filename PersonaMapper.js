@@ -127,7 +127,7 @@ function classifyPersonaAiBatchError_(errMsg) {
   return { isHardStop: false, isProviderBatchStop: false, note: 'AI Provider Error', reasonNote: 'AI Provider Error' };
 }
 
-function executePersonaMapperBatch_(spreadsheet, activeId) {
+function executePersonaMapperBatch_(spreadsheet, activeId, options) {
   ensurePersonaMapperSheets_(spreadsheet);
   if (!activeId || !String(activeId).trim()) {
     return { success: false, message: 'No Campaign ID provided. Select or save an Active Campaign first.' };
@@ -281,7 +281,13 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   let pausedForTimeBudget = false;
   let abortedByProviderError = false;
   let providerAbortNote = '';
-  const batchDeadlineMs = Date.now() + PERSONA_BATCH_MAX_RUNTIME_MS_;
+  const defaultDeadlineMs = Date.now() + PERSONA_BATCH_MAX_RUNTIME_MS_;
+  const optDeadline = (options && options.deadlineMs !== undefined && options.deadlineMs !== null)
+    ? Number(options.deadlineMs)
+    : NaN;
+  const batchDeadlineMs = (isFinite(optDeadline) && optDeadline > 0)
+    ? Math.min(defaultDeadlineMs, optDeadline)
+    : defaultDeadlineMs;
 
   const maxPersonasPerCompany = Math.max(1, Math.min(5, Number(settings['Personas Per Company']) || 2));
   const minCompanyScore = Number(settings['Minimum Company Opportunity Score']) || 0;
@@ -310,7 +316,8 @@ function executePersonaMapperBatch_(spreadsheet, activeId) {
   let batchInFlightError = false;
   try {
   for (let index = 0; index < batchCompanies.length; index++) {
-    if (index > 0 && Date.now() > (batchDeadlineMs - 25000)) {
+    if ((index > 0 && Date.now() > (batchDeadlineMs - 25000)) ||
+        (index === 0 && isFinite(optDeadline) && optDeadline > 0 && Date.now() > (batchDeadlineMs - 22000))) {
       pausedForTimeBudget = true;
       break;
     }

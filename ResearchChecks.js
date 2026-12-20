@@ -589,7 +589,149 @@ function runOfflineSampleChecks() {
     }
   }
 
-  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation & Provider Bypasses.';
+  // 9. Test Auto-Triage Green / Yellow / Red Policy Rules (AutoPipeline.js)
+  if (typeof classifyCompanyAutoTriageRow_ === 'function' &&
+      typeof classifyPersonaAutoTriageRow_ === 'function') {
+    const coGreen = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      solutionFit: 'High',
+      score: 88,
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coGreen.lane === 'green' && coGreen.humanStatus === 'Accepted' && coGreen.dbStatus === 'Qualified', 'Company Auto-Triage approves Green qualified/verified account');
+
+    const coYellowNeedsRev = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Needs Review',
+      verificationStatus: 'Verified',
+      score: 90,
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coYellowNeedsRev.lane === 'yellow' && coYellowNeedsRev.humanStatus === 'Pending', 'Company Auto-Triage holds Needs Review row in Yellow');
+
+    const coYellowUngrounded = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Needs review',
+      score: 90,
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coYellowUngrounded.lane === 'yellow' && coYellowUngrounded.humanStatus === 'Pending', 'Company Auto-Triage holds ungrounded Verification Status in Yellow');
+
+    const coYellowMissingGeo = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      score: 90,
+      country: 'Not found',
+      industry: 'Energy'
+    }, 80);
+    assert(coYellowMissingGeo.lane === 'yellow' && coYellowMissingGeo.humanStatus === 'Pending', 'Company Auto-Triage holds missing Country in Yellow');
+
+    const coYellowMissingInd = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      score: 90,
+      country: 'Canada',
+      industry: 'Not found'
+    }, 80);
+    assert(coYellowMissingInd.lane === 'yellow' && coYellowMissingInd.humanStatus === 'Pending', 'Company Auto-Triage holds missing Industry in Yellow');
+
+    const coYellowNoScore = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      score: '',
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coYellowNoScore.lane === 'yellow' && coYellowNoScore.humanStatus === 'Pending', 'Company Auto-Triage holds missing score in Yellow');
+
+    const coRedCompetitor = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      solutionFit: 'Disqualified - Direct Competitor',
+      score: 95,
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coRedCompetitor.lane === 'red' && coRedCompetitor.humanStatus === 'Rejected' && coRedCompetitor.dbStatus === 'Disqualified', 'Company Auto-Triage rejects Direct Competitor into Red');
+
+    const coRedLowScore = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      score: 75,
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coRedLowScore.lane === 'red' && coRedLowScore.humanStatus === 'Rejected', 'Company Auto-Triage rejects below-threshold company into Red');
+
+    const thresholds = { minPersonaScore: 85, minEmailPriorityScore: 80 };
+    const pGreen = classifyPersonaAutoTriageRow_({
+      approvalBlockReason: '',
+      emailVerificationStatus: 'valid',
+      isVerificationExpired: false,
+      fitScore: 90,
+      priorityScore: 88
+    }, thresholds);
+    assert(pGreen.lane === 'green' && pGreen.reviewStatus === 'Approved' && pGreen.approvalStatus === 'Approved (Auto-Pilot)', 'Persona Auto-Triage approves Green valid <90d lead');
+
+    const pYellowCatchAll = classifyPersonaAutoTriageRow_({
+      approvalBlockReason: '',
+      emailVerificationStatus: 'catch-all',
+      isVerificationExpired: false,
+      fitScore: 92,
+      priorityScore: 90
+    }, thresholds);
+    assert(pYellowCatchAll.lane === 'yellow' && pYellowCatchAll.reviewStatus === 'Needs Review', 'Persona Auto-Triage holds catch-all email in Yellow');
+
+    const pYellowRisky = classifyPersonaAutoTriageRow_({
+      approvalBlockReason: '',
+      emailVerificationStatus: 'risky',
+      isVerificationExpired: false,
+      fitScore: 92,
+      priorityScore: 90
+    }, thresholds);
+    assert(pYellowRisky.lane === 'yellow' && pYellowRisky.reviewStatus === 'Needs Review', 'Persona Auto-Triage holds risky email in Yellow');
+
+    const pYellowUnverified = classifyPersonaAutoTriageRow_({
+      approvalBlockReason: 'Email Verification Status is "unverified"',
+      emailVerificationStatus: 'unverified',
+      isVerificationExpired: false,
+      fitScore: 92,
+      priorityScore: 90
+    }, thresholds);
+    assert(pYellowUnverified.lane === 'yellow' && pYellowUnverified.reviewStatus === 'Needs Review', 'Persona Auto-Triage holds unverified email in Yellow');
+
+    const pYellowExpired = classifyPersonaAutoTriageRow_({
+      approvalBlockReason: '',
+      emailVerificationStatus: 'valid',
+      isVerificationExpired: true,
+      fitScore: 92,
+      priorityScore: 90
+    }, thresholds);
+    assert(pYellowExpired.lane === 'yellow' && pYellowExpired.reviewStatus === 'Needs Review', 'Persona Auto-Triage holds >90d expired verification in Yellow');
+
+    const pYellowLowFit = classifyPersonaAutoTriageRow_({
+      approvalBlockReason: '',
+      emailVerificationStatus: 'valid',
+      isVerificationExpired: false,
+      fitScore: 82,
+      priorityScore: 90
+    }, thresholds);
+    assert(pYellowLowFit.lane === 'yellow' && pYellowLowFit.reviewStatus === 'Needs Review', 'Persona Auto-Triage holds below-threshold Fit score in Yellow');
+
+    const pRedInvalid = classifyPersonaAutoTriageRow_({
+      approvalBlockReason: 'Email Verification Status is "invalid"',
+      emailVerificationStatus: 'invalid',
+      isVerificationExpired: false,
+      fitScore: 92,
+      priorityScore: 90
+    }, thresholds);
+    assert(pRedInvalid.lane === 'red' && pRedInvalid.reviewStatus === 'Rejected' && pRedInvalid.sendStatus === 'Suppressed - Not Sent', 'Persona Auto-Triage rejects invalid/suppressed email into Red');
+  }
+
+  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation & Provider Bypasses.';
   console.log(result);
   return result;
 }
