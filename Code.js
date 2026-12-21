@@ -1660,6 +1660,7 @@ function getSidebarInitialData() {
     }
     configsMap[cid].humanApprovalRequired = true;
     configsMap[cid].autoSendEnabled = false;
+    configsMap[cid].emailCta = String(configsMap[cid].emailCta || '').trim();
     configsMap[cid].workflowMode = String(configsMap[cid].workflowMode || '').trim().toLowerCase() === 'auto' ? 'Auto' : 'Manual';
     configsMap[cid].aiCriticEnabled = (
       configsMap[cid].aiCriticEnabled === true ||
@@ -1966,6 +1967,9 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
 
   const nowIsoTs = formatStudioIsoTimestamp_();
 
+  const emailCtaVal = String(
+    payload.emailCta !== undefined ? payload.emailCta : (existingJson.emailCta || '')
+  ).trim();
   const workflowModeVal = String(
     payload.workflowMode !== undefined ? payload.workflowMode : (existingJson.workflowMode || 'Manual')
   ).trim().toLowerCase() === 'auto' ? 'Auto' : 'Manual';
@@ -1979,6 +1983,7 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       department: clientOwner,
       humanApprovalRequired: true,
       autoSendEnabled: false,
+      emailCta: emailCtaVal,
       workflowMode: workflowModeVal,
       aiCriticEnabled: aiCriticEnabledVal,
       searchProvider: searchProvider,
@@ -2844,6 +2849,7 @@ function executeMasterPersonaMapperSync() {
     senderCompany: String(dict['SENDERCOMPANY'] || ''),
     senderEmail: String(dict['SENDEREMAIL'] || dict['SENDERMAILBOX'] || savedExt.senderEmail || ''),
     replyToEmail: String(dict['REPLYTOEMAIL'] || dict['REPLYTO'] || savedExt.replyToEmail || ''),
+    emailCta: savedExt.emailCta || '',
     workflowMode: savedExt.workflowMode || 'Manual',
     aiCriticEnabled: savedExt.aiCriticEnabled === true || String(savedExt.aiCriticEnabled || '').trim().toLowerCase() === 'true'
   };

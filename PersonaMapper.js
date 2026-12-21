@@ -1606,7 +1606,7 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
   const settings = {
     'Campaign ID': String(campaignId || '').trim(), 'Campaign Name': '', 'Persona Mapper Enabled': true,
     'AI Provider': '', 'AI Model': '', 'Department': '', 'Persona Titles': '', 'Search Keywords': '',
-    'Campaign Focus': '', 'Custom Business Needs': '', 'Sender Name': 'Alex Mercer',
+    'Campaign Focus': '', 'Custom Business Needs': '', 'Email CTA': '', 'Sender Name': 'Alex Mercer',
     'Sender Title': 'Solutions Consultant', 'Sender Company': 'eValuater Solutions',
     'Research Depth': 'Deep Persona', 'Personas Per Company': 2, 'Max Companies Per Run': 3,
     'Minimum Company Opportunity Score': 0, 'Minimum Persona Confidence': 'Medium', 'Minimum Email Priority Score': 80,
@@ -1635,6 +1635,7 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
           if (p && typeof p === 'object') {
             if (p.department) settings['Department'] = String(p.department).trim();
             if (p.customBusinessNeeds) settings['Custom Business Needs'] = String(p.customBusinessNeeds).trim();
+            if (p.emailCta) settings['Email CTA'] = String(p.emailCta).trim();
             if (p.senderName) settings['Sender Name'] = String(p.senderName).trim();
             if (p.senderTitle) settings['Sender Title'] = String(p.senderTitle).trim();
             if (p.senderCompany) settings['Sender Company'] = String(p.senderCompany).trim();
@@ -2405,6 +2406,9 @@ function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citatio
     ? focusRaw
     : 'compliance, reporting, and operational workflows';
 
+  const resolvedCta = resolveCampaignEmailCta_(settings, company) ||
+    ('Open to me sharing a brief example of how we help teams at organizations like ' + cName + ' simplify this?');
+
   const fallbackSubject = senderCompany
     ? ('Introduction — ' + senderCompany + ' & ' + cName)
     : ('Introduction for ' + cName);
@@ -2414,7 +2418,7 @@ function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citatio
     '',
     'I\'m reaching out from ' + senderCompany + ', where we help organizations simplify ' + serviceFocus + '.',
     '',
-    'If this is relevant to your priorities at ' + cName + ', would you be open to a brief 7-minute intro call next week?',
+    resolvedCta,
     '',
     'Best regards,',
     senderName,
@@ -2719,6 +2723,19 @@ function resolveValidatedCellValue_(sheet, headers, headerName, preferredCandida
   return allowedValues[0];
 }
 
+function resolveCampaignEmailCta_(settings, company) {
+  const rawCta = String((settings && settings['Email CTA']) || '').trim();
+  if (!rawCta) return '';
+  const cName = String((company && (company['Company name'] || company['Company Name'])) || '').trim();
+  const ind = String((company && company['Industry']) || '').trim();
+  const cleanInd = (ind && !/^(not found|unknown|n\/a|na|none)$/i.test(ind)) ? ind : 'peer';
+  return rawCta
+    .replace(/\{\{\s*company\s*\}\}/gi, cName || 'your team')
+    .replace(/\{\{\s*industry\s*\}\}/gi, cleanInd)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchContext, domainStats, b2bDiscovery, useAiWebSearch, promptOptions) {
   const skipCompanyScoring = Boolean(promptOptions && promptOptions.skipCompanyScoring);
   const clientOwner = settings['Department'];
@@ -2807,6 +2824,11 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
     ? '{}'
     : ('{"country":"Verified City, Country or Not found","industry":"Verified Industry or Not found","companySize":"Verified headcount or Not found","esgFrameworks":"' + enabledOrNa(incEsgObligations, 'Verified frameworks or Not found') + '","reportingObligations":"' + enabledOrNa(incEsgObligations, 'Verified obligations or Not found') + '","reportingMaturity":"' + (incEsgMaturity ? 'Early Stage|Developing / Spreadsheet-reliant|Developing|Mature|Advanced|N/A' : 'N/A') + '","supplyChainProfile":"' + enabledOrNa(incSupplyChain, 'Verified supply chain profile or Not found') + '","scope3Exposure":"' + enabledOrNa(incScope3, 'Verified Scope 3 exposure or Not found') + '","sustainabilityDataNeeds":"' + enabledOrNa(incDataChallenges, 'Verified data challenges or Not found') + '","digitalTransformationSignals":"' + enabledOrNa(incDigital, 'Verified digital signals or Not found') + '","esgGovernance":"' + enabledOrNa(incEsgGovernance, 'Verified ESG governance or Not found') + '","businessTriggers":"' + enabledOrNa(incTriggers, 'Verified company triggers or Not found') + '","solutionFit":"High|Medium|Low|Disqualified - Direct Competitor","dimensions":{"esgReportingRelevance":0,"supplyChainComplexity":0,"sustainabilityDataNeeds":0,"digitalTransformationRelevance":0,"businessTriggers":0,"solutionFit":0},"evidence":[{"url":"","claim":"","confidence":"High|Medium|Low"}]}');
 
+  const resolvedPromptCta = resolveCampaignEmailCta_(settings, company);
+  const ctaRuleLine = resolvedPromptCta
+    ? ('5. Draft a peer-to-peer email under 150 words from ' + senderName + ' (' + senderTitle + ' | ' + senderCompany + ') closing naturally with this specific Call-to-Action: "' + resolvedPromptCta + '" (lightly adapt flow/punctuation if needed without changing the ask).')
+    : ('5. Draft a peer-to-peer email under 150 words from ' + senderName + ' (' + senderTitle + ' | ' + senderCompany + ') closing with a low-friction, curiosity-driven CTA (such as offering a brief example, checklist, or quick reply—avoid cliché "7-minute intro call" wording).');
+
   parts.push(
     '', 'COMPANY PROFILE UNDER RESEARCH:', JSON.stringify(compactCompany), '',
     'STRICT RULES:',
@@ -2814,7 +2836,7 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
     '2. NEVER use job titles/placeholders as "name" (never "VP Procurement", "Unknown", etc.). Omit if no real name can be confirmed.',
     '3. NEVER invent "linkedinUrl" or output bare linkedin.com / /search/ URLs; set "" if unverified.',
     '4. Match proven domain patterns or "@domain" clues; set emailDiscoveryMethod to "Published", "Public biography", "Pattern Match", or "Not Found".',
-    '5. Draft a peer-to-peer email under 150 words from ' + senderName + ' (' + senderTitle + ' | ' + senderCompany + ') proposing a 7-minute intro call.',
+    ctaRuleLine,
     '6. OUTREACH COPY GROUNDING: Strictly IGNORE any missing ("Not found", "Unknown", "N/A") company dimensions when writing "personalizedHook", "draftSubject", and "draftEmail". Ground copy strictly in verified company facts and persona signals.',
     '7. FIT SCORING: Score "functionalRelevance" high (85-95) whenever a candidate closely matches Target Titles (including requested Manager/Head/Director/VP roles); score "recentActivity" neutrally (50-65) if LinkedIn shows no recent posts.'
   );

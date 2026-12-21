@@ -478,6 +478,22 @@
             <div class="hint">Where prospect replies will be delivered.</div>
           </div>
         </div>
+        <hr>
+        <div class="subheading">Campaign Email Call-to-Action (CTA)</div>
+        <div class="field" style="margin-bottom:6px;">
+          <select id="emailCtaPresetSelect" onchange="applyEmailCtaPreset(this.value)">
+            <option value="">-- Quick Load CTA Preset (Optional) --</option>
+            <option value="value_sample">Value / Sample Offer (1-page example for {{company}})</option>
+            <option value="soft_curiosity">Soft Curiosity Check (How {{industry}} peers handle this)</option>
+            <option value="walkthrough">2-Min Walkthrough (Tailored overview for {{company}})</option>
+            <option value="referral_check">Right Person Check (Enterprise routing at {{company}})</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="emailCtaInput">Custom Email CTA (Optional)</label>
+          <textarea id="emailCtaInput" rows="2" oninput="onEmailCtaInput()" placeholder="Leave blank for smart low-friction default, or type your CTA (supports {{company}} &amp; {{industry}})."></textarea>
+          <div class="hint">Overrides the closing ask per campaign. Supports {{company}} and {{industry}} placeholders.</div>
+        </div>
       </div>
     </div>
 
@@ -608,6 +624,13 @@
         enterprise_saas: "- Modernizing legacy ERP to cloud architecture\n- Streamlining engineering sprint velocity with banking partner API compliance\n- Reducing high technical debt in CI/CD pipeline",
         fintech: "- Heavy regulatory scrutiny from Tier-1 banking partners\n- Automating continuous financial transaction reporting & AML compliance\n- Managing client capital under strict audit requirements",
         hr_talent: "- Rapid engineering team expansion causing compliance onboarding bottlenecks\n- High attrition among senior developers burdened by compliance chores\n- Multi-region distributed payroll compliance"
+      };
+
+      var CTA_PRESETS_ = {
+        value_sample: "Open to me sending over a quick 1-page example of how we structure this for {{company}}?",
+        soft_curiosity: "Would seeing how other {{industry}} teams cut manual supplier follow-ups be useful right now?",
+        walkthrough: "Happy to send a brief 2-minute walkthrough tailored to {{company}} — worth a look?",
+        referral_check: "Are you the right person overseeing this at {{company}}, or should I connect with someone else on your team?"
       };
 
       var AI_MODELS_BY_PROVIDER_ = {
@@ -1469,6 +1492,28 @@
         }
       }
 
+      function applyEmailCtaPreset(preset) {
+        const area = document.getElementById('emailCtaInput');
+        if (area && preset && CTA_PRESETS_[preset]) {
+          area.value = CTA_PRESETS_[preset];
+          document.getElementById('emailCtaPresetSelect').value = preset;
+        }
+      }
+
+      function detectMatchingCtaPreset_(ctaText) {
+        const clean = String(ctaText || '').trim();
+        if (!clean) return '';
+        for (let key in CTA_PRESETS_) {
+          if (CTA_PRESETS_[key] === clean) return key;
+        }
+        return '';
+      }
+
+      function onEmailCtaInput() {
+        const val = document.getElementById('emailCtaInput').value;
+        document.getElementById('emailCtaPresetSelect').value = detectMatchingCtaPreset_(val);
+      }
+
       function formatWeightInput_(val, fallback) {
         if (val === undefined || val === null || val === '') return fallback;
         if (typeof val === 'number') {
@@ -1566,6 +1611,8 @@
         document.getElementById('senderCompany').value = '';
         document.getElementById('senderEmail').value = '';
         document.getElementById('replyToEmail').value = '';
+        document.getElementById('emailCtaInput').value = '';
+        document.getElementById('emailCtaPresetSelect').value = '';
 
         document.getElementById('workflowModeSelect').value = 'Manual';
         document.getElementById('aiCriticSelect').value = 'false';
@@ -1667,6 +1714,9 @@
         document.getElementById('senderCompany').value = data.senderCompany || '';
         document.getElementById('senderEmail').value = data.senderEmail || '';
         document.getElementById('replyToEmail').value = data.replyToEmail || data.senderEmail || '';
+        const ctaText = data.emailCta || '';
+        document.getElementById('emailCtaInput').value = ctaText;
+        document.getElementById('emailCtaPresetSelect').value = detectMatchingCtaPreset_(ctaText);
 
         document.getElementById('workflowModeSelect').value = (String(data.workflowMode || '').toLowerCase() === 'auto') ? 'Auto' : 'Manual';
         document.getElementById('aiCriticSelect').value = (data.aiCriticEnabled === true || String(data.aiCriticEnabled || '').toLowerCase() === 'true') ? 'true' : 'false';
@@ -2185,7 +2235,8 @@
           senderTitle: document.getElementById('senderTitle').value.trim(),
           senderCompany: document.getElementById('senderCompany').value.trim(),
           senderEmail: senderEmailVal,
-          replyToEmail: document.getElementById('replyToEmail').value.trim()
+          replyToEmail: document.getElementById('replyToEmail').value.trim(),
+          emailCta: document.getElementById('emailCtaInput').value.trim()
         };
 
         serverConfigsMap[cid] = payload;
