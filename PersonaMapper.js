@@ -562,6 +562,7 @@ function executePersonaMapperBatch_(spreadsheet, activeId, options) {
     upsertPreservingNonEmpty_(companiesSheet, PERSONA_MAPPER_HEADERS_.companies, 'company', companyRecord, companiesCache);
 
     let mappedForThisCompany = 0;
+    let nonBlockedForThisCompany = 0;
 
     const eligibleCandidates = [];
     validCandidates.forEach(function(persona, cIdx) {
@@ -702,6 +703,9 @@ function executePersonaMapperBatch_(spreadsheet, activeId, options) {
       recordPersonaGroundingEvidence_(spreadsheet, activeId, company, persona, grounding, settings['Persona Titles'], searchContext);
       mappedPersonaCount++;
       mappedForThisCompany++;
+      if (!emailInfo.isBlockedOrInvalid && emailInfo.emailVerificationStatus !== 'invalid' && emailInfo.businessEmail) {
+        nonBlockedForThisCompany++;
+      }
     });
 
     if (rawCompanyPayload && Array.isArray(rawCompanyPayload.evidence)) {
@@ -731,7 +735,10 @@ function executePersonaMapperBatch_(spreadsheet, activeId, options) {
       );
       runtimeState.warnings.push('⚠️ ' + companyName + ': Search/Grounding unavailable and 0 personas found — marked Failed Run (no 30-day cooldown).');
     } else {
-      updateCompanyDatabaseMappingStatus_(spreadsheet, activeId, companyId, companyName, mappedForThisCompany, mappedForThisCompany === 0 ? '30d cooldown' : '');
+      const mappingStatusNote = mappedForThisCompany === 0
+        ? '30d cooldown'
+        : (nonBlockedForThisCompany === 0 ? '0 valid email' : '');
+      updateCompanyDatabaseMappingStatus_(spreadsheet, activeId, companyId, companyName, mappedForThisCompany, mappingStatusNote);
       if (typeof clearPersonaStage1Cache_ === 'function') {
         clearPersonaStage1Cache_(activeId, company, settings);
       }

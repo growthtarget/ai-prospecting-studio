@@ -30,8 +30,9 @@
  */
 
 const AUTO_PIPELINE_STATE_PROP_ = 'AUTO_PIPELINE_CONTINUATION_STATE';
+const AUTO_PIPELINE_LAST_RESULT_PROP_ = 'AUTO_PIPELINE_LAST_RESULT';
 const AUTO_PIPELINE_TRIGGER_HANDLER_ = 'runAutoPipelineContinuationTrigger';
-const AUTO_PIPELINE_MAX_RUNTIME_MS_ = 235000; // ~3.9 min per tick (safe inside 6-min Apps Script ceiling)
+const AUTO_PIPELINE_MAX_RUNTIME_MS_ = 275000; // ~4.6 min per tick (safe inside 6-min Apps Script ceiling)
 const AUTO_PIPELINE_MAX_TICKS_ = 25;
 
 const AUTO_TRIAGE_COLORS_ = Object.freeze({
@@ -110,11 +111,38 @@ function runAutoPipelineContinuationTrigger() {
 /**
  * Sidebar/Menu action: Cancels any scheduled Auto continuation trigger cleanly.
  */
+function saveAutoPipelineLastResult_(resultObj) {
+  try {
+    PropertiesService.getDocumentProperties().setProperty(
+      AUTO_PIPELINE_LAST_RESULT_PROP_,
+      JSON.stringify(Object.assign({}, resultObj || {}, { updatedAt: Date.now() }))
+    );
+  } catch (e) {}
+}
+
+function loadAutoPipelineLastResult_() {
+  try {
+    const raw = PropertiesService.getDocumentProperties().getProperty(AUTO_PIPELINE_LAST_RESULT_PROP_);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 function stopAutoPipelineFromSidebar(campaignId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   const state = loadAutoPipelineContinuationState_();
   const targetId = String(campaignId || (state && state.campaignId) || '').trim();
   clearAutoPipelineContinuation_();
+
+  const stopMsg = 'Auto Pipeline continuation stopped. Any completed rows remain safely saved in your sheets.';
+  saveAutoPipelineLastResult_({
+    campaignId: targetId,
+    success: true,
+    autoScheduled: false,
+    hasWarnings: false,
+    message: stopMsg
+  });
 
   if (ss && targetId) {
     logAutoPipelineEvent_(
@@ -130,7 +158,7 @@ function stopAutoPipelineFromSidebar(campaignId) {
   return {
     success: true,
     autoScheduled: false,
-    message: 'Auto Pipeline continuation stopped. Any completed rows remain safely saved in your sheets.'
+    message: stopMsg
   };
 }
 
@@ -144,19 +172,22 @@ function stopAutoPipelineForCampaign() {
 }
 
 /**
- * Returns whether an Auto Pipeline background continuation trigger is active.
+ * Returns whether an Auto Pipeline background continuation trigger is active
+ * along with the latest background tick summary (for live sidebar polling).
  */
 function getAutoPipelineStatusSnapshot() {
   const state = loadAutoPipelineContinuationState_();
   const hasTrigger = hasActiveAutoPipelineTrigger_();
+  const lastResult = loadAutoPipelineLastResult_();
   if (!hasTrigger && state) {
     clearAutoPipelineContinuation_();
-    return { autoScheduled: false, campaignId: '', tickCount: 0 };
+    return { autoScheduled: false, campaignId: '', tickCount: 0, lastResult: lastResult };
   }
   return {
     autoScheduled: Boolean(hasTrigger && state && state.campaignId),
     campaignId: state && state.campaignId ? String(state.campaignId) : '',
-    tickCount: state && state.tickCount ? Number(state.tickCount) : 0
+    tickCount: state && state.tickCount ? Number(state.tickCount) : 0,
+    lastResult: lastResult
   };
 }
 
@@ -205,10 +236,19 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
     const isSameCampaignRun = String(priorState.campaignId || '').trim().toLowerCase() === settings.id.toLowerCase();
     const tickCount = isContinuation && isSameCampaignRun ? ((Number(priorState.tickCount) || 0) + 1) : 1;
     let discoveryPausedForRun = Boolean(isContinuation && isSameCampaignRun && priorState.discoveryPausedForRun);
+    let failedRetryCount = isContinuation && isSameCampaignRun ? (Number(priorState.failedRetryCount) || 0) : 0;
+    let pauseFailedPersonaRetries = Boolean(isContinuation && isSameCampaignRun && priorState.pauseFailedPersonaRetries);
 
     if (tickCount > AUTO_PIPELINE_MAX_TICKS_) {
       clearAutoPipelineContinuation_();
       const capMsg = 'Auto Pipeline stopped after reaching max ' + AUTO_PIPELINE_MAX_TICKS_ + ' continuation ticks for safety.';
+      saveAutoPipelineLastResult_({
+        campaignId: settings.id,
+        success: true,
+        autoScheduled: false,
+        hasWarnings: true,
+        message: capMsg
+      });
       logAutoPipelineEvent_(ss, settings.id, 'AUTO_PIPELINE_STOPPED', settings.clientName, 'WARN', capMsg);
       return { success: true, autoScheduled: false, hasWarnings: true, message: capMsg };
     }
@@ -224,9 +264,9 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
 
     const warnings = [];
     let discoveredCount = 0;
-    let companyTriageStats = { green: 0, yellow: 0, red: 0 };
+    let companyTriageStats = { green: 0, yellow: 0, red: 0, deferredCount: 0 };
     let mappedPersonasCount = 0;
-    let personaTriageStats = { green: 0, yellow: 0, red: 0 };
+    let personaTriageStats = { green: 0, yellow: 0, red: 0, deferredCount: 0 };
     let draftsCreatedCount = 0;
     let stoppedByError = false;
     let errorReason = '';
@@ -235,9 +275,9 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
     // PHASE 1: Agent 1 (Company Discovery) + Company Auto-Triage
     // -------------------------------------------------------------------------
     const discPreCheck = getDiscoveryRemainingCount_(ss, settings.id, settings.companyLimit);
-    if (!discoveryPausedForRun && discPreCheck.remainingNeeded > 0 && Date.now() < (tickDeadlineMs - 55000)) {
+    if (!discoveryPausedForRun && discPreCheck.remainingNeeded > 0 && Date.now() < (tickDeadlineMs - 45000)) {
       if (typeof executeCompanyDiscoveryBatch_ === 'function') {
-        const discRes = executeCompanyDiscoveryBatch_(ss, settings.id, { deadlineMs: tickDeadlineMs - 30000 });
+        const discRes = executeCompanyDiscoveryBatch_(ss, settings.id, { deadlineMs: tickDeadlineMs - 25000 });
         if (discRes && Array.isArray(discRes.warnings)) {
           discRes.warnings.forEach(function(w) { warnings.push(w); });
         }
@@ -262,7 +302,7 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
 
     if (!stoppedByError) {
       companyTriageStats = autoTriageCompaniesForCampaign_(ss, settings.id, settings, {
-        deadlineMs: tickDeadlineMs - 25000,
+        deadlineMs: tickDeadlineMs - 10000,
         warnings: warnings
       });
     }
@@ -270,21 +310,33 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
     // -------------------------------------------------------------------------
     // PHASE 2: Agent 2 (Persona Mapper) + Persona Auto-Triage
     // -------------------------------------------------------------------------
-    if (!stoppedByError && Date.now() < (tickDeadlineMs - 40000)) {
+    if (!stoppedByError && Date.now() < (tickDeadlineMs - 30000)) {
       if (typeof executePersonaMapperBatch_ === 'function') {
         try {
-          const pmRes = executePersonaMapperBatch_(ss, settings.id, { deadlineMs: tickDeadlineMs - 20000 });
+          const pmRes = executePersonaMapperBatch_(ss, settings.id, { deadlineMs: tickDeadlineMs - 12000 });
           if (pmRes && Array.isArray(pmRes.warnings)) {
             pmRes.warnings.forEach(function(w) { warnings.push(w); });
           }
           if (pmRes) {
             mappedPersonasCount = Number(pmRes.mappedCount) || 0;
+            const batchFailedCount = Number(pmRes.failedRunCount) || 0;
+            const batchSuccessCount = Number(pmRes.count) || 0;
+            if (batchFailedCount > 0) {
+              failedRetryCount++;
+              if (isContinuation || failedRetryCount >= 2) {
+                pauseFailedPersonaRetries = true;
+              }
+            }
             if (!pmRes.success && !pmRes.awaitingHumanReview) {
               const pMsg = String(pmRes.message || '');
-              if (isAutoPipelineFatalError_(pMsg) || Number(pmRes.failedRunCount) > 0) {
+              if (isAutoPipelineFatalError_(pMsg) || (batchFailedCount > 0 && (pauseFailedPersonaRetries || failedRetryCount >= 2))) {
                 stoppedByError = true;
-                errorReason = pMsg || 'Persona Mapper failed on batch.';
+                errorReason = pMsg || 'Persona Mapper failed after automatic retry.';
+              } else if (batchFailedCount > 0) {
+                warnings.push('⚠️ Persona batch failed (' + batchFailedCount + ' company) — scheduling 1 automatic retry in ~60s.');
               }
+            } else if (pauseFailedPersonaRetries && batchFailedCount > 0 && batchSuccessCount > 0) {
+              warnings.push('⚠️ Skipped further auto-retries on persistent Failed Run company(s) after 2nd attempt.');
             }
           }
         } catch (pmErr) {
@@ -296,7 +348,7 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
 
     if (!stoppedByError) {
       personaTriageStats = autoTriagePersonasForCampaign_(ss, settings.id, settings, {
-        deadlineMs: tickDeadlineMs - 15000,
+        deadlineMs: tickDeadlineMs - 8000,
         warnings: warnings
       });
     }
@@ -305,7 +357,7 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
     // PHASE 3: Safe Draft Creation (Drafts Only — NEVER Live Send)
     // -------------------------------------------------------------------------
     const queuedBeforeDrafts = countApprovedQueuedRowsForCampaign_(ss, settings.id);
-    if (!stoppedByError && queuedBeforeDrafts > 0 && Date.now() < (tickDeadlineMs - 18000)) {
+    if (!stoppedByError && queuedBeforeDrafts > 0 && Date.now() < (tickDeadlineMs - 15000)) {
       if (typeof processOutreachQueue_ === 'function') {
         const draftRes = processOutreachQueue_(true, { silent: true, campaignId: settings.id });
         if (draftRes && typeof draftRes === 'object') {
@@ -322,9 +374,10 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
     // -------------------------------------------------------------------------
     const discPostCheck = getDiscoveryRemainingCount_(ss, settings.id, settings.companyLimit);
     const moreDiscoveryLeft = !discoveryPausedForRun && discPostCheck.remainingNeeded > 0;
-    const morePersonasLeft = hasUnmappedAcceptedCompanies_(ss, settings.id);
+    const morePersonasLeft = hasUnmappedAcceptedCompanies_(ss, settings.id, pauseFailedPersonaRetries);
     const moreDraftsLeft = countApprovedQueuedRowsForCampaign_(ss, settings.id) > 0;
-    const hasMoreWork = !stoppedByError && (moreDiscoveryLeft || morePersonasLeft || moreDraftsLeft);
+    const moreDeferredTriage = (companyTriageStats.deferredCount > 0 || personaTriageStats.deferredCount > 0);
+    const hasMoreWork = !stoppedByError && (moreDiscoveryLeft || morePersonasLeft || moreDraftsLeft || moreDeferredTriage);
 
     let autoScheduled = false;
     let triggerErrorNote = '';
@@ -335,6 +388,8 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
         clientName: settings.clientName,
         tickCount: tickCount,
         discoveryPausedForRun: discoveryPausedForRun,
+        failedRetryCount: failedRetryCount,
+        pauseFailedPersonaRetries: pauseFailedPersonaRetries,
         scheduledAt: Date.now()
       };
       const schedRes = scheduleAutoPipelineContinuation_(nextState);
@@ -357,8 +412,10 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
       '[' + settings.clientName + '] Tick #' + tickCount +
       ' | Discovered: ' + discoveredCount +
       ' | Co Triage (G/Y/R): ' + companyTriageStats.green + '/' + companyTriageStats.yellow + '/' + companyTriageStats.red +
+      (companyTriageStats.deferredCount > 0 ? (' (Deferred: ' + companyTriageStats.deferredCount + ')') : '') +
       ' | Personas Mapped: ' + mappedPersonasCount +
       ' | Lead Triage (G/Y/R): ' + personaTriageStats.green + '/' + personaTriageStats.yellow + '/' + personaTriageStats.red +
+      (personaTriageStats.deferredCount > 0 ? (' (Deferred: ' + personaTriageStats.deferredCount + ')') : '') +
       ' | Drafts Created: ' + draftsCreatedCount +
       (autoScheduled ? ' | Next batch scheduled in ~60s.' : (stoppedByError ? (' | Stopped: ' + errorReason.slice(0, 160)) : ' | Complete.'));
 
@@ -374,12 +431,21 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
     SpreadsheetApp.flush();
 
     if (stoppedByError) {
+      const stopErrMsg = 'Auto Pipeline stopped after retry/error: ' + errorReason +
+        (warnings.length ? ('\n\n' + Array.from(new Set(warnings)).join('\n')) : '');
+      saveAutoPipelineLastResult_({
+        campaignId: settings.id,
+        success: false,
+        autoScheduled: false,
+        hasWarnings: true,
+        message: stopErrMsg
+      });
       return {
         success: false,
         autoScheduled: false,
         hasWarnings: true,
         warnings: warnings,
-        message: 'Auto Pipeline paused on error: ' + errorReason + (warnings.length ? ('\n\n' + warnings.join('\n')) : '')
+        message: stopErrMsg
       };
     }
 
@@ -400,17 +466,27 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
       userMsg += '\n\n' + Array.from(new Set(warnings)).join('\n');
     }
 
-    return {
+    const finalRes = {
       success: true,
       autoScheduled: autoScheduled,
       hasWarnings: warnings.length > 0,
       warnings: warnings,
       message: userMsg
     };
+    saveAutoPipelineLastResult_(Object.assign({ campaignId: settings.id }, finalRes));
+    return finalRes;
   } catch (err) {
     clearAutoPipelineContinuation_();
+    const errText = 'Auto Pipeline error: ' + err.message;
+    saveAutoPipelineLastResult_({
+      campaignId: campaignId,
+      success: false,
+      autoScheduled: false,
+      hasWarnings: true,
+      message: errText
+    });
     logAutoPipelineEvent_(ss, campaignId, 'AUTO_PIPELINE_ERROR', 'Auto Orchestrator', 'ERROR', String(err && err.message ? err.message : err));
-    return { success: false, autoScheduled: false, message: 'Auto Pipeline error: ' + err.message };
+    return { success: false, autoScheduled: false, message: errText };
   } finally {
     try { lock.releaseLock(); } catch (eRel) {}
   }
@@ -506,7 +582,7 @@ function classifyCompanyAutoTriageRow_(rowInfo, minCompanyScore) {
 }
 
 function autoTriageCompaniesForCampaign_(ss, campaignId, settings, options) {
-  const stats = { green: 0, yellow: 0, red: 0 };
+  const stats = { green: 0, yellow: 0, red: 0, deferredCount: 0 };
   const opts = options || {};
   const intelSheet = ss.getSheetByName('Company Intelligence');
   const dbSheet = ss.getSheetByName('Company Database');
@@ -594,44 +670,58 @@ function autoTriageCompaniesForCampaign_(ss, campaignId, settings, options) {
 
   // Optional Layer 2: 1 batched AI Critic call for Green candidates only
   if (settings.aiCriticEnabled && greenCandidates.length > 0) {
-    const criticMap = evaluateCompaniesWithAiCritic_(ss, settings, greenCandidates, opts);
-    greenCandidates.forEach(function(rec) {
-      const cRes = criticMap[rec.companyId.toLowerCase()];
-      if (!cRes) {
-        rec.decision = {
-          lane: 'yellow',
-          humanStatus: 'Pending',
-          dbStatus: 'Qualified',
-          reason: '[Auto-Yellow] AI Critic check unavailable/omitted — held for human confirmation.'
-        };
-        return;
+    const timeRemainingMs = opts.deadlineMs ? (opts.deadlineMs - Date.now()) : 60000;
+    if (timeRemainingMs < 18000) {
+      greenCandidates.forEach(function(rec) {
+        rec.deferThisTick = true;
+      });
+      stats.deferredCount = greenCandidates.length;
+      if (Array.isArray(opts.warnings)) {
+        opts.warnings.push('ℹ️ AI Company Critic deferred to next tick (' + greenCandidates.length + ' candidate(s) kept Pending for fresh timer).');
       }
-      if (cRes.decision === 'REJECT' && cRes.confidence >= 85) {
-        rec.decision = {
-          lane: 'red',
-          humanStatus: 'Rejected',
-          dbStatus: 'Disqualified',
-          reason: '[Auto-Red] AI Critic (' + cRes.confidence + '): ' + cRes.reason
-        };
-      } else if (cRes.decision === 'APPROVE' && cRes.confidence >= 80) {
-        rec.decision = {
-          lane: 'green',
-          humanStatus: 'Accepted',
-          dbStatus: 'Qualified',
-          reason: '[Auto-Green] Rules + AI Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Verified ICP fit.')
-        };
-      } else {
-        rec.decision = {
-          lane: 'yellow',
-          humanStatus: 'Pending',
-          dbStatus: 'Qualified',
-          reason: '[Auto-Yellow] AI Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Needs human check.')
-        };
-      }
-    });
+    } else {
+      const criticMap = evaluateCompaniesWithAiCritic_(ss, settings, greenCandidates, opts);
+      greenCandidates.forEach(function(rec) {
+        const cRes = criticMap[rec.companyId.toLowerCase()];
+        if (!cRes) {
+          rec.decision = {
+            lane: 'yellow',
+            humanStatus: 'Pending',
+            dbStatus: 'Qualified',
+            reason: '[Auto-Yellow] AI Critic check unavailable/omitted — held for human confirmation.'
+          };
+          return;
+        }
+        if (cRes.decision === 'REJECT' && cRes.confidence >= 85) {
+          rec.decision = {
+            lane: 'red',
+            humanStatus: 'Rejected',
+            dbStatus: 'Disqualified',
+            reason: '[Auto-Red] AI Critic (' + cRes.confidence + '): ' + cRes.reason
+          };
+        } else if (cRes.decision === 'APPROVE' && cRes.confidence >= 80) {
+          rec.decision = {
+            lane: 'green',
+            humanStatus: 'Accepted',
+            dbStatus: 'Qualified',
+            reason: '[Auto-Green] Rules + AI Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Verified ICP fit.')
+          };
+        } else {
+          rec.decision = {
+            lane: 'yellow',
+            humanStatus: 'Pending',
+            dbStatus: 'Qualified',
+            reason: '[Auto-Yellow] AI Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Needs human check.')
+          };
+        }
+      });
+    }
   }
 
+  let writtenCompanyCount = 0;
   rowDecisions.forEach(function(rec) {
+    if (rec.deferThisTick) return;
+    writtenCompanyCount++;
     const d = rec.decision;
     if (d.lane === 'green') stats.green++;
     else if (d.lane === 'yellow') stats.yellow++;
@@ -655,14 +745,14 @@ function autoTriageCompaniesForCampaign_(ss, campaignId, settings, options) {
     }
   });
 
-  if (rowDecisions.length > 0) {
+  if (writtenCompanyCount > 0) {
     logAutoPipelineEvent_(
       ss,
       campaignId,
       'AUTO_TRIAGE_COMPANIES',
       settings.aiCriticEnabled ? 'Rules + AI Critic' : 'Deterministic Rules',
       stats.yellow > 0 ? 'WARN' : 'SUCCESS',
-      '[' + settings.clientName + '] Triaged ' + rowDecisions.length + ' pending company(s): Green(Accepted)=' +
+      '[' + settings.clientName + '] Triaged ' + writtenCompanyCount + ' pending company(s): Green(Accepted)=' +
         stats.green + ', Yellow(Pending)=' + stats.yellow + ', Red(Rejected)=' + stats.red + '.'
     );
   }
@@ -763,7 +853,7 @@ function classifyPersonaAutoTriageRow_(rowInfo, thresholds) {
 }
 
 function autoTriagePersonasForCampaign_(ss, campaignId, settings, options) {
-  const stats = { green: 0, yellow: 0, red: 0 };
+  const stats = { green: 0, yellow: 0, red: 0, deferredCount: 0 };
   const opts = options || {};
   const qSheet = ss.getSheetByName('Prospect Review Queue');
   if (!qSheet || qSheet.getLastRow() <= 1) return stats;
@@ -876,55 +966,69 @@ function autoTriagePersonasForCampaign_(ss, campaignId, settings, options) {
 
   // Optional Layer 2: Batched AI Copy Critic for Green candidates only
   if (settings.aiCriticEnabled && greenCandidates.length > 0) {
-    const criticMap = evaluatePersonasWithAiCritic_(ss, settings, greenCandidates, opts);
-    greenCandidates.forEach(function(rec) {
-      const cRes = criticMap[rec.key];
-      if (!cRes) {
-        rec.decision = {
-          lane: 'yellow',
-          reviewStatus: 'Needs Review',
-          approvalStatus: 'Needs Review',
-          sendStatus: 'Queued',
-          queueStatus: 'Ready for Review',
-          reason: '[Auto-Yellow] AI Copy Critic unavailable/omitted — held for human check.'
-        };
-        return;
+    const timeRemainingMs = opts.deadlineMs ? (opts.deadlineMs - Date.now()) : 60000;
+    if (timeRemainingMs < 18000) {
+      greenCandidates.forEach(function(rec) {
+        rec.deferThisTick = true;
+      });
+      stats.deferredCount = greenCandidates.length;
+      if (Array.isArray(opts.warnings)) {
+        opts.warnings.push('ℹ️ AI Copy Critic deferred to next tick (' + greenCandidates.length + ' lead(s) kept in Needs Review for fresh timer).');
       }
-      if (cRes.decision === 'REJECT' && cRes.confidence >= 85) {
-        rec.decision = {
-          lane: 'red',
-          reviewStatus: 'Rejected',
-          approvalStatus: 'Rejected',
-          sendStatus: 'Suppressed - Not Sent',
-          queueStatus: 'Rejected',
-          reason: '[Auto-Red] AI Copy Critic (' + cRes.confidence + '): ' + cRes.reason
-        };
-      } else if (cRes.decision === 'APPROVE' && cRes.confidence >= 80) {
-        rec.decision = {
-          lane: 'green',
-          reviewStatus: 'Approved',
-          approvalStatus: 'Approved (Auto-Pilot)',
-          sendStatus: 'Queued',
-          queueStatus: 'Ready for Review',
-          reason: '[Auto-Green] Rules + AI Copy Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Role & copy verified.')
-        };
-      } else {
-        rec.decision = {
-          lane: 'yellow',
-          reviewStatus: 'Needs Review',
-          approvalStatus: 'Needs Review',
-          sendStatus: 'Queued',
-          queueStatus: 'Ready for Review',
-          reason: '[Auto-Yellow] AI Copy Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Needs human check.')
-        };
-      }
-    });
+    } else {
+      const criticMap = evaluatePersonasWithAiCritic_(ss, settings, greenCandidates, opts);
+      greenCandidates.forEach(function(rec) {
+        const cRes = criticMap[rec.key];
+        if (!cRes) {
+          rec.decision = {
+            lane: 'yellow',
+            reviewStatus: 'Needs Review',
+            approvalStatus: 'Needs Review',
+            sendStatus: 'Queued',
+            queueStatus: 'Ready for Review',
+            reason: '[Auto-Yellow] AI Copy Critic unavailable/omitted — held for human check.'
+          };
+          return;
+        }
+        if (cRes.decision === 'REJECT' && cRes.confidence >= 85) {
+          rec.decision = {
+            lane: 'red',
+            reviewStatus: 'Rejected',
+            approvalStatus: 'Rejected',
+            sendStatus: 'Suppressed - Not Sent',
+            queueStatus: 'Rejected',
+            reason: '[Auto-Red] AI Copy Critic (' + cRes.confidence + '): ' + cRes.reason
+          };
+        } else if (cRes.decision === 'APPROVE' && cRes.confidence >= 80) {
+          rec.decision = {
+            lane: 'green',
+            reviewStatus: 'Approved',
+            approvalStatus: 'Approved (Auto-Pilot)',
+            sendStatus: 'Queued',
+            queueStatus: 'Ready for Review',
+            reason: '[Auto-Green] Rules + AI Copy Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Role & copy verified.')
+          };
+        } else {
+          rec.decision = {
+            lane: 'yellow',
+            reviewStatus: 'Needs Review',
+            approvalStatus: 'Needs Review',
+            sendStatus: 'Queued',
+            queueStatus: 'Ready for Review',
+            reason: '[Auto-Yellow] AI Copy Critic (' + cRes.confidence + '): ' + (cRes.reason || 'Needs human check.')
+          };
+        }
+      });
+    }
   }
 
   const nowIso = formatAutoIsoTimestamp_(ss);
   const personaSyncUpdates = [];
+  let writtenPersonaCount = 0;
 
   rowDecisions.forEach(function(rec) {
+    if (rec.deferThisTick) return;
+    writtenPersonaCount++;
     const d = rec.decision;
     if (d.lane === 'green') stats.green++;
     else if (d.lane === 'yellow') stats.yellow++;
@@ -968,14 +1072,14 @@ function autoTriagePersonasForCampaign_(ss, campaignId, settings, options) {
     syncQueueReviewStatusToPersonaLeads_(ss, personaSyncUpdates);
   }
 
-  if (rowDecisions.length > 0) {
+  if (writtenPersonaCount > 0) {
     logAutoPipelineEvent_(
       ss,
       campaignId,
       'AUTO_TRIAGE_PERSONAS',
       settings.aiCriticEnabled ? 'Rules + AI Copy Critic' : 'Deterministic Rules',
       stats.yellow > 0 ? 'WARN' : 'SUCCESS',
-      '[' + settings.clientName + '] Triaged ' + rowDecisions.length + ' pending lead(s): Green(Approved)=' +
+      '[' + settings.clientName + '] Triaged ' + writtenPersonaCount + ' pending lead(s): Green(Approved)=' +
         stats.green + ', Yellow(Needs Review)=' + stats.yellow + ', Red(Rejected)=' + stats.red + '.'
     );
   }
@@ -1242,11 +1346,16 @@ function getDiscoveryRemainingCount_(ss, campaignId, companyLimit) {
   return { existingCount: 0, remainingNeeded: 0 };
 }
 
-function hasUnmappedAcceptedCompanies_(ss, campaignId) {
+function hasUnmappedAcceptedCompanies_(ss, campaignId, skipFailedRuns) {
   if (typeof getPersonaMapperCompanies_ !== 'function' || typeof getPersonaMapperSettings_ !== 'function') return false;
   const pmSettings = getPersonaMapperSettings_(ss, campaignId);
   const unmapped = getPersonaMapperCompanies_(ss, campaignId, pmSettings, { skipAlreadyMapped: true });
-  return Array.isArray(unmapped) && unmapped.length > 0;
+  if (!Array.isArray(unmapped) || unmapped.length === 0) return false;
+  if (!skipFailedRuns) return true;
+  return unmapped.some(function(co) {
+    const mapSt = String((co && co['Persona Mapping Status']) || '').trim().toLowerCase();
+    return mapSt.indexOf('failed run') < 0;
+  });
 }
 
 function countApprovedQueuedRowsForCampaign_(ss, campaignId) {

@@ -600,6 +600,7 @@
       var currentActiveId = <?!= safeScriptJson_((typeof activeCampaignId !== 'undefined' && activeCampaignId) ? String(activeCampaignId) : '', '') ?>;
       var lastValidClientOwner = 'Growth Target';
       var isPipelineBusy = false;
+      var autoPollTimerId = null;
 
       var PAIN_POINT_PRESETS_ = {
         procurement: "- High vendor questionnaire drop-off rate during procurement audits\n- Managing Scope 3 vendor emissions and Tier-1 ESG supply chain transparency\n- Eliminating manual spreadsheet follow-ups with suppliers",
@@ -711,6 +712,7 @@
         refreshDeliverabilitySnapshot_();
         refreshBudgetSnapshot_();
         updateAutoControlsUi_();
+        scheduleAutoStatusPoll_();
       };
 
       function setPipelineBusy_(busy) {
@@ -1441,6 +1443,7 @@
                 refreshDeliverabilitySnapshot_();
                 refreshBudgetSnapshot_();
                 updateAutoControlsUi_();
+                scheduleAutoStatusPoll_();
 
                 if (!quiet) {
                   let msg = 'Loaded ' + serverCampaigns.length + ' campaign(s) & ' + activeClientsList.length + ' active client(s).';
@@ -2197,6 +2200,7 @@
               serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
             }
             updateAutoControlsUi_();
+            scheduleAutoStatusPoll_();
             showStatus('✅ ' + (res.message || 'Saved successfully!'), 'success');
             refreshCampaigns(true, (res && res.campaignId) ? res.campaignId : cid);
           })
@@ -2244,6 +2248,63 @@
         }
       }
 
+      function scheduleAutoStatusPoll_() {
+        if (autoPollTimerId) {
+          clearTimeout(autoPollTimerId);
+          autoPollTimerId = null;
+        }
+        if (serverAutoStatus && serverAutoStatus.autoScheduled) {
+          autoPollTimerId = setTimeout(pollAutoPipelineStatus_, 20000);
+        }
+      }
+
+      function pollAutoPipelineStatus_() {
+        autoPollTimerId = null;
+        if (isPipelineBusy) {
+          scheduleAutoStatusPoll_();
+          return;
+        }
+        google.script.run
+          .withSuccessHandler(function(res) {
+            if (!res) {
+              scheduleAutoStatusPoll_();
+              return;
+            }
+            const wasScheduled = Boolean(serverAutoStatus && serverAutoStatus.autoScheduled);
+            serverAutoStatus = {
+              autoScheduled: Boolean(res.autoScheduled),
+              campaignId: res.campaignId || '',
+              tickCount: res.tickCount || 0,
+              lastResult: res.lastResult || null
+            };
+            updateAutoControlsUi_();
+
+            if (serverAutoStatus.autoScheduled) {
+              scheduleAutoStatusPoll_();
+              return;
+            }
+
+            if (wasScheduled) {
+              refreshBudgetSnapshot_();
+              refreshDeliverabilitySnapshot_();
+              const lr = res.lastResult;
+              if (lr && lr.message) {
+                if (!lr.success) {
+                  showStatus('⚠️ ' + lr.message, 'error');
+                } else if (lr.hasWarnings) {
+                  showStatus('⚠️ ' + lr.message, 'warn');
+                } else {
+                  showStatus('✅ ' + lr.message, 'success');
+                }
+              }
+            }
+          })
+          .withFailureHandler(function() {
+            scheduleAutoStatusPoll_();
+          })
+          .getAutoPipelineStatusSnapshot();
+      }
+
       function runAutoPipeline() {
         if (isPipelineBusy) return;
         const cid = document.getElementById('campaignIdInput').value.trim();
@@ -2279,6 +2340,7 @@
               serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
             }
             updateAutoControlsUi_();
+            scheduleAutoStatusPoll_();
             if (res && res.success) {
               if (res.hasWarnings || (Array.isArray(res.warnings) && res.warnings.length > 0)) {
                 showStatus('⚠️ ' + res.message, 'warn');
@@ -2308,6 +2370,7 @@
             setPipelineBusy_(false);
             serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
             updateAutoControlsUi_();
+            scheduleAutoStatusPoll_();
             showStatus('✅ ' + (res && res.message ? res.message : 'Auto Pipeline stopped.'), 'success');
           })
           .withFailureHandler(function(err) {
