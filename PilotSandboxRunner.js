@@ -44,6 +44,9 @@ const PILOT_CONFIG = {
   SEARCH_ENDPOINT: '',
   B2B_DB_PROVIDER: 'None',
   B2B_DB_ENDPOINT: '',
+  WORKFLOW_MODE: 'Manual',
+  AI_CRITIC_ENABLED: false,
+  EMAIL_CTA: 'Open to me sending over a quick 1-page example of how we structure this for {{company}}?',
   CUSTOM_BUSINESS_NEEDS: 'Automated Scope 3 emissions reporting, supplier audit evidence collection, and CSRD compliance readiness',
   PREV_CAMPAIGN_PROP: 'PILOT_PREVIOUS_ACTIVE_CAMPAIGN_ID',
   TABS: {
@@ -574,6 +577,9 @@ function writePilotCampaign(ss, config) {
     senderCompany: config.SENDER_COMPANY,
     humanApprovalRequired: true,
     autoSendEnabled: false,
+    workflowMode: config.WORKFLOW_MODE || 'Manual',
+    aiCriticEnabled: Boolean(config.AI_CRITIC_ENABLED),
+    emailCta: config.EMAIL_CTA || '',
     senderEmail: config.SENDER_EMAIL || '',
     replyToEmail: config.REPLY_TO_EMAIL || config.SENDER_EMAIL || ''
   };
@@ -692,7 +698,19 @@ function writePilotCompanyDatabase(ss, list) {
 
   const updatedHeaders = sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 10)).getValues()[0];
   const rows = list.map(function(item) { return buildRowFromHeaders(updatedHeaders, item); });
-  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, updatedHeaders.length).setValues(rows);
+  const startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, rows.length, updatedHeaders.length).setValues(rows);
+
+  if (typeof applyAutoTriageCellColor_ === 'function') {
+    const statusCol = updatedHeaders.map(function(h) { return String(h || '').trim(); }).indexOf('Status') + 1;
+    if (statusCol > 0) {
+      list.forEach(function(item, idx) {
+        const stLow = String(item['Status'] || '').trim().toLowerCase();
+        const lane = stLow === 'qualified' ? 'green' : (stLow === 'disqualified' ? 'red' : 'yellow');
+        applyAutoTriageCellColor_(sheet, startRow + idx, [statusCol], lane);
+      });
+    }
+  }
 }
 
 function getPilotCompaniesData(config) {
@@ -789,7 +807,19 @@ function writePilotCompanyIntelligence(ss, companies) {
   if (!sheet || sheet.getLastColumn() < 1) return;
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   const rows = companies.map(function(c) { return buildRowFromHeaders(headers, c); });
-  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
+  const startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, rows.length, headers.length).setValues(rows);
+
+  if (typeof applyAutoTriageCellColor_ === 'function') {
+    const humanCol = headers.map(function(h) { return String(h || '').trim(); }).indexOf('Human Review Status') + 1;
+    if (humanCol > 0) {
+      companies.forEach(function(c, idx) {
+        const hLow = String(c['Human Review Status'] || '').trim().toLowerCase();
+        const lane = hLow === 'accepted' ? 'green' : (hLow === 'rejected' ? 'red' : 'yellow');
+        applyAutoTriageCellColor_(sheet, startRow + idx, [humanCol], lane);
+      });
+    }
+  }
 }
 
 function getPilotResearchEvidence(config) {
@@ -890,7 +920,9 @@ function getPilotPersonasData(config) {
       'Draft Email': "Hi Marcus,\n\n" +
         "Saw your recent perspective regarding the engineering bandwidth pulled away by " + primaryNeed + ". Scaling mission-critical infrastructure shouldn't require senior leaders to spend sprint cycles gathering manual verification evidence.\n\n" +
         "At " + config.SENDER_COMPANY + ", we help scaling organizations automate continuous controls and compliance workflows directly in their systems, cutting prep time by roughly 70% without slowing release cycles.\n\n" +
-        "Open to a brief 7-minute intro this Thursday to see how we streamline this for teams like Apex?\n\n" +
+        (config.EMAIL_CTA
+          ? String(config.EMAIL_CTA).replace(/\{\{\s*company\s*\}\}/gi, 'Apex Global Operations').replace(/\{\{\s*industry\s*\}\}/gi, 'Freight & Logistics')
+          : "Open to me sending over a quick 1-page example of how we structure this for Apex Global Operations?") + "\n\n" +
         "Best regards,\n" +
         config.SENDER_NAME + "\n" +
         config.SENDER_TITLE + " | " + config.SENDER_COMPANY
@@ -1180,7 +1212,22 @@ function writePilotReviewQueue(ss, queueItems) {
   if (!sheet || sheet.getLastColumn() < 1) return;
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   const rows = queueItems.map(function(item) { return buildRowFromHeaders(headers, item); });
-  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, headers.length).setValues(rows);
+  const startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, rows.length, headers.length).setValues(rows);
+
+  if (typeof applyAutoTriageCellColor_ === 'function') {
+    const trimHdrs = headers.map(function(h) { return String(h || '').trim(); });
+    const revCol = trimHdrs.indexOf('Review Status') + 1;
+    const apprCol = trimHdrs.indexOf('Human Approval Status') + 1;
+    const colorCols = [revCol, apprCol].filter(function(c) { return c > 0; });
+    if (colorCols.length > 0) {
+      queueItems.forEach(function(item, idx) {
+        const revLow = String(item['Review Status'] || '').trim().toLowerCase();
+        const lane = revLow === 'approved' ? 'green' : (revLow === 'rejected' ? 'red' : 'yellow');
+        applyAutoTriageCellColor_(sheet, startRow + idx, colorCols, lane);
+      });
+    }
+  }
 }
 
 function logPilotExecution(ss, processedQueue) {
@@ -1815,7 +1862,7 @@ function cleanupPilotDataFromRealSheets() {
   // Step 2: Purge all pilot rows from operational, EmailEvents & log tabs and remove stale filters
   purgeExistingPilotRows(ss, pilotIdsMap);
 
-  // Step 3: Clean stored DocumentProperties cursors for all purged pilot campaigns & read previous active campaign
+  // Step 3: Clean stored DocumentProperties cursors & any Pilot Auto Pipeline triggers/state
   let previousRealId = '';
   try {
     const docProps = PropertiesService.getDocumentProperties();
@@ -1824,6 +1871,44 @@ function cleanupPilotDataFromRealSheets() {
     Object.keys(pilotIdsMap).forEach(function(pid) {
       docProps.deleteProperty('PERSONA_MAPPER_CURSOR_' + pid);
     });
+
+    const isPilotPropMatch = function(obj) {
+      if (!obj || typeof obj !== 'object') return false;
+      const cid = String(obj.campaignId || '').trim();
+      const client = String(obj.clientName || '').trim().toLowerCase();
+      return Boolean(
+        (cid && (pilotIdsMap[cid] || cid.toUpperCase().indexOf('PILOT-') === 0)) ||
+        client === PILOT_CONFIG.DEPARTMENT.toLowerCase()
+      );
+    };
+
+    const rawAutoState = docProps.getProperty('AUTO_PIPELINE_CONTINUATION_STATE');
+    if (rawAutoState) {
+      try {
+        if (isPilotPropMatch(JSON.parse(rawAutoState))) {
+          if (typeof clearAutoPipelineContinuation_ === 'function') {
+            clearAutoPipelineContinuation_();
+          } else {
+            docProps.deleteProperty('AUTO_PIPELINE_CONTINUATION_STATE');
+            const trigs = ScriptApp.getProjectTriggers();
+            for (let t = 0; t < trigs.length; t++) {
+              if (trigs[t].getHandlerFunction() === 'runAutoPipelineContinuationTrigger') {
+                ScriptApp.deleteTrigger(trigs[t]);
+              }
+            }
+          }
+        }
+      } catch (eAutoSt) {}
+    }
+
+    const rawAutoLast = docProps.getProperty('AUTO_PIPELINE_LAST_RESULT');
+    if (rawAutoLast) {
+      try {
+        if (isPilotPropMatch(JSON.parse(rawAutoLast))) {
+          docProps.deleteProperty('AUTO_PIPELINE_LAST_RESULT');
+        }
+      } catch (eAutoLr) {}
+    }
   } catch (e) {}
 
   // Step 4: Remove Pilot Acme & pilot suppression rules from Lists & Settings and refresh client dropdowns
