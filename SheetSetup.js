@@ -399,18 +399,44 @@ function sortListsAndSettingsTab_(ss) {
     sheet.getRange(2, 1, cleanRows.length, 6).setValues(cleanRows);
     sheet.getRange(2, 6, cleanRows.length, 1).setNumberFormat('yyyy-mm-dd');
   }
+  SpreadsheetApp.flush();
+}
+
+/**
+ * Builds the combined Campaigns Col C client list: Active clients first,
+ * followed by Inactive clients (so historical archived campaigns never show red errors).
+ */
+function getAllClientsForCampaignsDropdown_(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const activeClients = getRegisteredClientsFromSettings_(spreadsheet);
+  const inactiveClients = getInactiveClientsFromSettings_(spreadsheet);
+  const combined = [];
+  const seen = {};
+
+  activeClients.concat(inactiveClients).forEach(function(name) {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    const low = clean.toLowerCase();
+    if (!seen[low]) {
+      seen[low] = true;
+      combined.push(clean);
+    }
+  });
+
+  return combined.length > 0 ? combined : ['Growth Target'];
 }
 
 /**
  * Refreshes the Client / Owner dropdown validation rules on "Campaign Configuration" (Row 4),
  * "Campaigns" (Col C), "Lists & Settings" (Col D Client Scope), and "Email Deliverability"
- * (Filter B3/D3) using the latest active "Client - Account" entries in "Lists & Settings".
+ * (Filter B3/D3). Clears split rules before re-applying unified ranges.
  */
 function refreshClientDropdownValidations_(ss) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!spreadsheet) return [];
 
   const clientList = getRegisteredClientsFromSettings_(spreadsheet);
+  const campaignsClientList = getAllClientsForCampaignsDropdown_(spreadsheet);
 
   const cfgSheet = spreadsheet.getSheetByName('Campaign Configuration');
   if (cfgSheet && cfgSheet.getLastRow() > 1) {
@@ -418,7 +444,9 @@ function refreshClientDropdownValidations_(ss) {
     for (let r = 0; r < keys.length; r++) {
       const key = String(keys[r][0] || '').trim().toUpperCase();
       if (key === 'DEPARTMENT') {
-        applyDropdownToRange(cfgSheet.getRange(r + 2, 2), clientList, false);
+        const deptCell = cfgSheet.getRange(r + 2, 2);
+        deptCell.clearDataValidations();
+        applyDropdownToRange(deptCell, clientList, false);
         break;
       }
     }
@@ -426,18 +454,23 @@ function refreshClientDropdownValidations_(ss) {
 
   const campSheet = spreadsheet.getSheetByName('Campaigns');
   if (campSheet) {
-    applyDropdownToRange(campSheet.getRange('C2:C500'), clientList, false);
+    const campClientRange = campSheet.getRange('C2:C500');
+    campClientRange.clearDataValidations();
+    applyDropdownToRange(campClientRange, campaignsClientList, false);
   }
 
   const listsSheet = spreadsheet.getSheetByName('Lists & Settings');
   if (listsSheet && listsSheet.getLastColumn() >= 4) {
-    applyDropdownToRange(listsSheet.getRange('D2:D500'), ['Global'].concat(clientList), true);
+    const listsScopeRange = listsSheet.getRange('D2:D500');
+    listsScopeRange.clearDataValidations();
+    applyDropdownToRange(listsScopeRange, ['Global'].concat(clientList), true);
   }
 
   if (typeof refreshDeliverabilityFilterDropdowns_ === 'function') {
     refreshDeliverabilityFilterDropdowns_(spreadsheet);
   }
 
+  SpreadsheetApp.flush();
   return clientList;
 }
 
@@ -1207,8 +1240,10 @@ function setupCampaignsTabDropdowns(ss) {
   sheet.getRange('J2:M500').setNumberFormat('0');
   sheet.getRange('AB2:AB500').setNumberFormat('yyyy-mm-dd hh:mm:ss');
 
-  const activeClients = getRegisteredClientsFromSettings_(spreadsheet);
-  applyDropdownToRange(sheet.getRange('C2:C500'), activeClients, false);
+  const campaignsClients = getAllClientsForCampaignsDropdown_(spreadsheet);
+  const campClientRange = sheet.getRange('C2:C500');
+  campClientRange.clearDataValidations();
+  applyDropdownToRange(campClientRange, campaignsClients, false);
   applyDropdownToRange(sheet.getRange('D2:D500'), ['Draft', 'Active', 'Paused', 'Completed', 'Pilot Active'], false);
   applyDropdownToRange(sheet.getRange('H2:H500'), ['3', '5', '10', '25', '50'], true);
   applyDropdownToRange(sheet.getRange('I2:I500'), ['Standard', 'Deep Persona', 'Comprehensive / Forensic'], false);

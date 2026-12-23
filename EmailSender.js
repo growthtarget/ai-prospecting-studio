@@ -1211,6 +1211,21 @@ function processOutreachQueue_(forceDrafts, options) {
     return { success: false, count: 0, message: ownMsg };
   }
 
+  if (typeof assertCampaignRunnable_ === 'function') {
+    try {
+      assertCampaignRunnable_(spreadsheet, activeCampaignId, {
+        allowDraft: true,
+        actionLabel: forceDrafts ? 'Outreach Draft Creation' : 'Outreach Dispatch'
+      });
+    } catch (guardErr) {
+      const guardMsg = String(guardErr && guardErr.message ? guardErr.message : guardErr);
+      logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'CAMPAIGN_STATUS_BLOCKED', 'Campaign Status Guard', 'WARN', '[' + verifiedActiveClient + '] ' + guardMsg);
+      if (ui) ui.alert('Outreach Blocked', guardMsg, ui.ButtonSet.OK);
+      else Logger.log('Outreach Blocked: ' + guardMsg);
+      return { success: false, count: 0, message: guardMsg };
+    }
+  }
+
   const sheet = spreadsheet.getSheetByName('Prospect Review Queue');
   if (!sheet) {
     if (ui) ui.alert('Prospect Review Queue sheet not found.');
@@ -1288,6 +1303,19 @@ function processOutreachQueue_(forceDrafts, options) {
       ? (isMicrosoft365Provider_(previewProv.toLowerCase()) ? 'Microsoft 365 (Drafts Only)' : 'Workspace Gmail (Drafts Only)')
       : previewProv;
     const isPreviewLive = previewMode.toLowerCase().indexOf('draft') < 0;
+    if (isPreviewLive && typeof assertCampaignRunnable_ === 'function') {
+      try {
+        assertCampaignRunnable_(spreadsheet, activeCampaignId, {
+          allowDraft: false,
+          actionLabel: 'Live Outreach Sending'
+        });
+      } catch (liveGuardErr) {
+        const liveGuardMsg = String(liveGuardErr && liveGuardErr.message ? liveGuardErr.message : liveGuardErr);
+        logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'CAMPAIGN_STATUS_BLOCKED', previewMode, 'WARN', '[' + verifiedActiveClient + '] ' + liveGuardMsg);
+        ui.alert('Live Outreach Blocked', liveGuardMsg, ui.ButtonSet.OK);
+        return { success: false, count: 0, message: liveGuardMsg };
+      }
+    }
     const previewCap = getClientDailySendLimit_(spreadsheet, previewConfig.clientName);
     const previewUsed = countClientSendsToday_(
       spreadsheet,
@@ -1484,24 +1512,44 @@ function processOutreachQueue_(forceDrafts, options) {
                 : configuredProv;
               isLiveSendRun = effectiveMode.toLowerCase().indexOf('draft') < 0;
 
-              uniqueCampaigns.forEach(function(cId) {
-                const cName = campaignSettingsCache[cId].clientName;
-                if (clientSendLimits[cName] === undefined) {
-                  clientSendLimits[cName] = getClientDailySendLimit_(spreadsheet, cName);
-                  clientSendsUsedToday[cName] = countClientSendsToday_(
-                    spreadsheet,
-                    cName,
-                    data,
-                    cols.campIdCol,
-                    cols.emailCol,
-                    cols.sendStatusCol,
-                    cols.sentAtCol,
-                    snapshot.persistedGuards
-                  );
+              if (isLiveSendRun && typeof assertCampaignRunnable_ === 'function') {
+                try {
+                  assertCampaignRunnable_(spreadsheet, activeCampaignId, {
+                    allowDraft: false,
+                    actionLabel: 'Live Outreach Sending'
+                  });
+                } catch (stepALiveErr) {
+                  const stepALiveMsg = String(stepALiveErr && stepALiveErr.message ? stepALiveErr.message : stepALiveErr);
+                  logSenderExecutionEvent_(spreadsheet, activeCampaignId, 'CAMPAIGN_STATUS_BLOCKED', effectiveMode, 'WARN', '[' + primaryClient + '] ' + stepALiveMsg);
+                  completionAlertTitle = 'Live Outreach Blocked';
+                  completionAlertBody = stepALiveMsg;
+                  releaseOutreachBatchLease_(batchRunId);
+                  leaseHeld = false;
+                  abortBatchEarly = true;
+                  SpreadsheetApp.flush();
                 }
-              });
+              }
 
-              SpreadsheetApp.flush();
+              if (!abortBatchEarly) {
+                uniqueCampaigns.forEach(function(cId) {
+                  const cName = campaignSettingsCache[cId].clientName;
+                  if (clientSendLimits[cName] === undefined) {
+                    clientSendLimits[cName] = getClientDailySendLimit_(spreadsheet, cName);
+                    clientSendsUsedToday[cName] = countClientSendsToday_(
+                      spreadsheet,
+                      cName,
+                      data,
+                      cols.campIdCol,
+                      cols.emailCol,
+                      cols.sendStatusCol,
+                      cols.sentAtCol,
+                      snapshot.persistedGuards
+                    );
+                  }
+                });
+
+                SpreadsheetApp.flush();
+              }
             }
           }
         }
@@ -2300,6 +2348,7 @@ function processOutreachQueue_(forceDrafts, options) {
     completionAlertTitle === 'Outreach Dispatch Busy' ||
     completionAlertTitle === 'Outreach Dispatch In Progress' ||
     completionAlertTitle === 'Sender Configuration Blocked' ||
+    completionAlertTitle === 'Live Outreach Blocked' ||
     ((failCount > 0 || ambiguousFailCount > 0) && successCount === 0)
   );
 

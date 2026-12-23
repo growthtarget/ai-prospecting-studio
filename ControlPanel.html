@@ -617,6 +617,10 @@
       var lastValidClientOwner = 'Growth Target';
       var isPipelineBusy = false;
       var autoPollTimerId = null;
+      var lastSeenAutoResultAt = (serverAutoStatus && serverAutoStatus.lastResult && Number(serverAutoStatus.lastResult.updatedAt)) || 0;
+      var lastAutoMessageShown = (serverAutoStatus && serverAutoStatus.lastResult && serverAutoStatus.lastResult.message)
+        ? String(serverAutoStatus.lastResult.message)
+        : '';
 
       var PAIN_POINT_PRESETS_ = {
         procurement: "- High vendor questionnaire drop-off rate during procurement audits\n- Managing Scope 3 vendor emissions and Tier-1 ESG supply chain transparency\n- Eliminating manual spreadsheet follow-ups with suppliers",
@@ -738,28 +742,93 @@
         scheduleAutoStatusPoll_();
       };
 
+      function getCurrentCampaignStatus_() {
+        const campSel = document.getElementById('campaignSelect');
+        const idInput = document.getElementById('campaignIdInput');
+        const selectedVal = campSel ? String(campSel.value || '').trim() : '';
+        const typedVal = idInput ? String(idInput.value || '').trim() : '';
+        const targetId = (selectedVal && selectedVal !== '__NEW_CAMPAIGN__')
+          ? selectedVal
+          : (typedVal && serverConfigsMap && serverConfigsMap[typedVal] ? typedVal : '');
+
+        if (!targetId) return 'Active';
+        if (serverConfigsMap && serverConfigsMap[targetId] && serverConfigsMap[targetId].status) {
+          return String(serverConfigsMap[targetId].status).trim() || 'Active';
+        }
+        if (Array.isArray(serverCampaigns)) {
+          for (let i = 0; i < serverCampaigns.length; i++) {
+            if (serverCampaigns[i].id === targetId && serverCampaigns[i].status) {
+              return String(serverCampaigns[i].status).trim() || 'Active';
+            }
+          }
+        }
+        return 'Active';
+      }
+
+      function isCampaignStatusFullyBlocked_(statusStr) {
+        const low = String(statusStr || '').trim().toLowerCase();
+        return low === 'paused' || low === 'completed' || low === 'archived' || low === 'inactive';
+      }
+
+      function applyCampaignRunLocks_() {
+        const statusStr = getCurrentCampaignStatus_();
+        const isFullyBlocked = isCampaignStatusFullyBlocked_(statusStr);
+        const isDraft = statusStr.toLowerCase() === 'draft';
+        const btnDisc = document.getElementById('btnRunDiscovery');
+        const btnPm = document.getElementById('btnRunPersonaMapper');
+        const btnAuto = document.getElementById('btnRunAutoPipeline');
+        if (btnDisc) btnDisc.disabled = isPipelineBusy || isFullyBlocked;
+        if (btnPm) btnPm.disabled = isPipelineBusy || isFullyBlocked;
+        if (btnAuto) btnAuto.disabled = isPipelineBusy || isFullyBlocked || isDraft;
+      }
+
+      function updateCampaignFilterHint_(clientNameOverride) {
+        const hintEl = document.getElementById('campaignFilterHint');
+        if (!hintEl) return;
+        const ownerVal = document.getElementById('departmentOwner') ? document.getElementById('departmentOwner').value : '';
+        const clientName = clientNameOverride || ((ownerVal && ownerVal !== '__ADD_NEW_CLIENT__') ? ownerVal : lastValidClientOwner) || 'Growth Target';
+        const filtered = getCampaignsForClient_(clientName);
+        const campSel = document.getElementById('campaignSelect');
+        const selectedVal = campSel ? campSel.value : '';
+
+        if (selectedVal && selectedVal !== '__NEW_CAMPAIGN__') {
+          const statusStr = getCurrentCampaignStatus_();
+          if (isCampaignStatusFullyBlocked_(statusStr)) {
+            hintEl.textContent = '🔒 Status is "' + statusStr + '" in Campaigns Col D — Step 1, Step 2 & Auto Mode are locked. Set Status to "Active" in Campaigns and click 🔄 Refresh.';
+            return;
+          }
+          if (statusStr.toLowerCase() === 'draft') {
+            hintEl.textContent = '📝 Status is "Draft" — Step 1, Step 2 & Safe Drafts allowed. Change Status to "Active" in Campaigns Col D before Auto Mode or Live Send.';
+            return;
+          }
+        }
+
+        if (filtered.length === 0) {
+          hintEl.textContent = 'No saved campaigns for "' + clientName + '" yet. Suggested ID below — edit & click Save.';
+        } else {
+          hintEl.textContent = 'Showing ' + filtered.length + ' campaign' + (filtered.length === 1 ? '' : 's') + ' for ' + clientName + '.';
+        }
+      }
+
       function setPipelineBusy_(busy) {
         isPipelineBusy = Boolean(busy);
         document.getElementById('btnSaveConfig').disabled = isPipelineBusy;
-        document.getElementById('btnRunDiscovery').disabled = isPipelineBusy;
-        document.getElementById('btnRunPersonaMapper').disabled = isPipelineBusy;
         document.getElementById('btnRefreshCampaigns').disabled = isPipelineBusy;
         document.getElementById('campaignSelect').disabled = isPipelineBusy;
         document.getElementById('departmentOwner').disabled = isPipelineBusy;
         const btnAudit = document.getElementById('btnAuditConnections');
         const btnSyncDeliv = document.getElementById('btnSyncDeliv');
         const btnRefreshDeliv = document.getElementById('btnRefreshDeliv');
-        const btnRunAuto = document.getElementById('btnRunAutoPipeline');
         const btnStopAuto = document.getElementById('btnStopAutoPipeline');
         const wfSel = document.getElementById('workflowModeSelect');
         const criticSel = document.getElementById('aiCriticSelect');
         if (btnAudit) btnAudit.disabled = isPipelineBusy;
         if (btnSyncDeliv) btnSyncDeliv.disabled = isPipelineBusy;
         if (btnRefreshDeliv) btnRefreshDeliv.disabled = isPipelineBusy;
-        if (btnRunAuto) btnRunAuto.disabled = isPipelineBusy;
         if (btnStopAuto) btnStopAuto.disabled = isPipelineBusy;
         if (wfSel) wfSel.disabled = isPipelineBusy;
         if (criticSel) criticSel.disabled = isPipelineBusy || (wfSel && wfSel.value !== 'Auto');
+        applyCampaignRunLocks_();
       }
 
       function normalizeClientPrefix_(clientName) {
@@ -1198,7 +1267,6 @@
 
       function renderCampaignOptionsForClient(clientName, preferredCampaignId) {
         const select = document.getElementById('campaignSelect');
-        const hintEl = document.getElementById('campaignFilterHint');
         const filtered = getCampaignsForClient_(clientName);
 
         select.innerHTML = '';
@@ -1206,7 +1274,12 @@
         filtered.forEach(function(c) {
           const opt = document.createElement('option');
           opt.value = c.id;
-          opt.textContent = c.id + ' - ' + (c.name || 'Untitled');
+          const cStatus = String(c.status || (serverConfigsMap && serverConfigsMap[c.id] && serverConfigsMap[c.id].status) || 'Active').trim();
+          const cStatusLow = cStatus.toLowerCase();
+          const statusBadge = (cStatus && cStatusLow !== 'active' && cStatusLow !== 'pilot active')
+            ? (' [' + cStatus + ']')
+            : '';
+          opt.textContent = c.id + ' - ' + (c.name || 'Untitled') + statusBadge;
           select.appendChild(opt);
         });
 
@@ -1227,13 +1300,8 @@
           select.value = '__NEW_CAMPAIGN__';
         }
 
-        if (hintEl) {
-          if (filtered.length === 0) {
-            hintEl.textContent = 'No saved campaigns for "' + clientName + '" yet. Suggested ID below — edit & click Save.';
-          } else {
-            hintEl.textContent = 'Showing ' + filtered.length + ' campaign' + (filtered.length === 1 ? '' : 's') + ' for ' + clientName + '.';
-          }
-        }
+        updateCampaignFilterHint_(clientName);
+        applyCampaignRunLocks_();
 
         return select.value;
       }
@@ -1622,6 +1690,7 @@
         onVerifierChanged();
         onSenderChanged();
         onWorkflowModeChanged();
+        updateCampaignFilterHint_(targetClient);
       }
 
       function populateFormWithData(data) {
@@ -1726,6 +1795,7 @@
         onVerifierChanged();
         onSenderChanged();
         onWorkflowModeChanged();
+        updateCampaignFilterHint_(targetClient);
       }
 
       function onCampaignSelected(skipSync, statusPrefix) {
@@ -2239,6 +2309,9 @@
           emailCta: document.getElementById('emailCtaInput').value.trim()
         };
 
+        payload.status = (serverConfigsMap[cid] && serverConfigsMap[cid].status)
+          ? serverConfigsMap[cid].status
+          : 'Active';
         serverConfigsMap[cid] = payload;
 
         setPipelineBusy_(true);
@@ -2275,6 +2348,9 @@
         if (!wfSel || !criticSel) return;
 
         const isAuto = (wfSel.value === 'Auto');
+        const campStatus = getCurrentCampaignStatus_();
+        const isFullyBlocked = isCampaignStatusFullyBlocked_(campStatus);
+        const isDraft = campStatus.toLowerCase() === 'draft';
         criticSel.disabled = isPipelineBusy || !isAuto;
 
         if (btnRunAuto) {
@@ -2291,12 +2367,21 @@
             ? ('Auto mode: 🟢 Green auto-approves & stages Gmail Drafts; 🟡 Yellow pauses for review; 🔴 Red rejects.' +
               (criticSel.value === 'true' ? ' (AI QA Critic ON)' : ' ($0.00 rules only)'))
             : 'Manual mode: step-by-step discovery, approval & drafting.';
+          if (isFullyBlocked) {
+            txt += ' 🔒 Locked while Campaign Status is "' + campStatus + '" in Campaigns Col D.';
+          } else if (isAuto && isDraft) {
+            txt += ' 📝 Auto Mode requires Campaign Status = "Active" in Campaigns Col D.';
+          }
           if (hasScheduled && serverAutoStatus.campaignId) {
-            txt += ' ⏱️ Background Auto scheduled for ' + serverAutoStatus.campaignId +
-              (serverAutoStatus.tickCount ? (' (Tick #' + serverAutoStatus.tickCount + ')') : '') + '.';
+            const isTickRunning = Boolean(serverAutoStatus.isRunning);
+            txt += (isTickRunning ? ' ⏳ Background Auto Tick' : ' ⏱️ Background Auto scheduled for ') +
+              (isTickRunning
+                ? ((serverAutoStatus.tickCount ? (' #' + serverAutoStatus.tickCount) : '') + ' running for ' + serverAutoStatus.campaignId + '...')
+                : (serverAutoStatus.campaignId + (serverAutoStatus.tickCount ? (' (Tick #' + serverAutoStatus.tickCount + ')') : '') + '.'));
           }
           hintEl.textContent = txt;
         }
+        applyCampaignRunLocks_();
       }
 
       function scheduleAutoStatusPoll_() {
@@ -2324,11 +2409,33 @@
             const wasScheduled = Boolean(serverAutoStatus && serverAutoStatus.autoScheduled);
             serverAutoStatus = {
               autoScheduled: Boolean(res.autoScheduled),
+              isRunning: Boolean(res.isRunning),
               campaignId: res.campaignId || '',
               tickCount: res.tickCount || 0,
               lastResult: res.lastResult || null
             };
             updateAutoControlsUi_();
+
+            const lr = res.lastResult;
+            const lrUpdatedAt = (lr && Number(lr.updatedAt)) || 0;
+            const lrMsg = (lr && lr.message) ? String(lr.message) : '';
+            const isFreshResult = Boolean(lrMsg && lrUpdatedAt > lastSeenAutoResultAt && lrMsg !== lastAutoMessageShown);
+
+            if (lrUpdatedAt > lastSeenAutoResultAt) {
+              lastSeenAutoResultAt = lrUpdatedAt;
+            }
+
+            if (isFreshResult) {
+              lastAutoMessageShown = lrMsg;
+              refreshBudgetSnapshot_();
+              if (!lr.success) {
+                showStatus('⚠️ ' + lrMsg, 'error');
+              } else if (lr.hasWarnings) {
+                showStatus('⚠️ ' + lrMsg, 'warn');
+              } else {
+                showStatus('✅ ' + lrMsg, 'success');
+              }
+            }
 
             if (serverAutoStatus.autoScheduled) {
               scheduleAutoStatusPoll_();
@@ -2338,14 +2445,14 @@
             if (wasScheduled) {
               refreshBudgetSnapshot_();
               refreshDeliverabilitySnapshot_();
-              const lr = res.lastResult;
-              if (lr && lr.message) {
+              if (!isFreshResult && lrMsg) {
+                lastAutoMessageShown = lrMsg;
                 if (!lr.success) {
-                  showStatus('⚠️ ' + lr.message, 'error');
+                  showStatus('⚠️ ' + lrMsg, 'error');
                 } else if (lr.hasWarnings) {
-                  showStatus('⚠️ ' + lr.message, 'warn');
+                  showStatus('⚠️ ' + lrMsg, 'warn');
                 } else {
-                  showStatus('✅ ' + lr.message, 'success');
+                  showStatus('✅ ' + lrMsg, 'success');
                 }
               }
             }
@@ -2369,6 +2476,11 @@
           showStatus('⚠️ Please click "💾 Save Campaign Settings" first so "' + cid + '" is saved before running Auto Pipeline.', 'error');
           return;
         }
+        const campStatus = getCurrentCampaignStatus_();
+        if (isCampaignStatusFullyBlocked_(campStatus) || campStatus.toLowerCase() === 'draft') {
+          showStatus('🔒 Campaign "' + cid + '" has Status = "' + campStatus + '" in Campaigns (Column D). Change Status to "Active" in Campaigns and click 🔄 Refresh before running Auto Pipeline.', 'error');
+          return;
+        }
         const savedMode = String(serverConfigsMap[cid].workflowMode || 'Manual');
         const selectedMode = document.getElementById('workflowModeSelect').value;
         const savedCritic = Boolean(serverConfigsMap[cid].aiCriticEnabled);
@@ -2385,10 +2497,13 @@
           .withSuccessHandler(function(res) {
             setPipelineBusy_(false);
             refreshBudgetSnapshot_();
+            if (res && res.message) {
+              lastAutoMessageShown = String(res.message);
+            }
             if (res && res.autoScheduled) {
-              serverAutoStatus = { autoScheduled: true, campaignId: cid, tickCount: 1 };
+              serverAutoStatus = { autoScheduled: true, isRunning: false, campaignId: cid, tickCount: 1 };
             } else {
-              serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
+              serverAutoStatus = { autoScheduled: false, isRunning: false, campaignId: '', tickCount: 0 };
             }
             updateAutoControlsUi_();
             scheduleAutoStatusPoll_();
@@ -2419,10 +2534,12 @@
         google.script.run
           .withSuccessHandler(function(res) {
             setPipelineBusy_(false);
-            serverAutoStatus = { autoScheduled: false, campaignId: '', tickCount: 0 };
+            const stopMsg = (res && res.message) ? res.message : 'Auto Pipeline stopped.';
+            lastAutoMessageShown = String(stopMsg);
+            serverAutoStatus = { autoScheduled: false, isRunning: false, campaignId: '', tickCount: 0 };
             updateAutoControlsUi_();
             scheduleAutoStatusPoll_();
-            showStatus('✅ ' + (res && res.message ? res.message : 'Auto Pipeline stopped.'), 'success');
+            showStatus('✅ ' + stopMsg, 'success');
           })
           .withFailureHandler(function(err) {
             setPipelineBusy_(false);
@@ -2441,6 +2558,11 @@
         }
         if (document.getElementById('campaignSelect').value === '__NEW_CAMPAIGN__' && !serverConfigsMap[cid]) {
           showStatus('⚠️ Please click "💾 Save Campaign Settings" first so "' + cid + '" is saved before running Discovery.', 'error');
+          return;
+        }
+        const campStatus = getCurrentCampaignStatus_();
+        if (isCampaignStatusFullyBlocked_(campStatus)) {
+          showStatus('🔒 Campaign "' + cid + '" has Status = "' + campStatus + '" in Campaigns (Column D). Change Status to "Active" in Campaigns and click 🔄 Refresh before running Discovery.', 'error');
           return;
         }
 
@@ -2479,6 +2601,11 @@
         }
         if (document.getElementById('campaignSelect').value === '__NEW_CAMPAIGN__' && !serverConfigsMap[cid]) {
           showStatus('⚠️ Please click "💾 Save Campaign Settings" first so "' + cid + '" is saved before running Persona Mapper.', 'error');
+          return;
+        }
+        const campStatus = getCurrentCampaignStatus_();
+        if (isCampaignStatusFullyBlocked_(campStatus)) {
+          showStatus('🔒 Campaign "' + cid + '" has Status = "' + campStatus + '" in Campaigns (Column D). Change Status to "Active" in Campaigns and click 🔄 Refresh before running Persona Mapper.', 'error');
           return;
         }
 

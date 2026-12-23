@@ -359,6 +359,9 @@ function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
   if (low.indexOf('runaway loop aborted') >= 0 || low.indexOf('daily api spend') >= 0 || low.indexOf('remaining daily budget') >= 0) {
     action = 'BUDGET_CAP_REACHED';
     target = 'Daily Spend Cap';
+  } else if (low.indexOf('marked inactive in lists & settings') >= 0 || low.indexOf('in campaigns (column d)') >= 0) {
+    action = 'CAMPAIGN_STATUS_BLOCKED';
+    target = 'Campaign Status Guard';
   } else if (low.indexOf('ownership') >= 0 || low.indexOf('fail-closed') >= 0 || low.indexOf('department') >= 0) {
     action = 'SERVICE_BYPASSED';
     target = 'Ownership Guard';
@@ -1622,6 +1625,13 @@ function executeCompanyDiscoveryBatch_(ss, campaignId, options) {
     resolvedCampaignId = config.id;
     resolvedClientName = config.department || '';
 
+    if (typeof assertCampaignRunnable_ === 'function') {
+      assertCampaignRunnable_(spreadsheet, config.id, {
+        allowDraft: true,
+        actionLabel: 'Company Discovery'
+      });
+    }
+
     const parsedLimit = Number(config.companyLimit);
     const companyLimit = (isFinite(parsedLimit) && parsedLimit > 0)
       ? Math.max(1, Math.floor(parsedLimit))
@@ -1852,6 +1862,13 @@ function runCompanyDiscoveryForSelectedCampaign() {
 
     resolvedCampaignId = config.id;
     resolvedClientName = config.department || '';
+
+    if (typeof assertCampaignRunnable_ === 'function') {
+      assertCampaignRunnable_(spreadsheet, config.id, {
+        allowDraft: true,
+        actionLabel: 'Company Discovery'
+      });
+    }
 
     const parsedLimit = Number(config.companyLimit);
     const companyLimit = (isFinite(parsedLimit) && parsedLimit > 0)

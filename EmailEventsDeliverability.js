@@ -1821,11 +1821,11 @@ function syncEmailDeliverabilityEvents() {
  * Silent Sidebar Entry Point (never blocks ControlPanel.html with a modal ui.alert).
  */
 function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   let resolvedClient = (clientFilter !== undefined && clientFilter !== null) ? String(clientFilter).trim() : '';
   let resolvedCamp = (campaignFilter !== undefined && campaignFilter !== null) ? String(campaignFilter).trim() : '';
 
   if (clientFilter === undefined && campaignFilter === undefined) {
-    const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
     resolvedCamp = (typeof getStudioActiveCampaignId_ === 'function') ? getStudioActiveCampaignId_() : '';
     if (resolvedCamp && typeof resolveCampaignClientName_ === 'function') {
       try {
@@ -1841,6 +1841,16 @@ function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
         };
       }
     }
+  }
+
+  if (resolvedClient && resolvedClient !== 'All Clients' &&
+      typeof isCampaignClientInactive_ === 'function' &&
+      isCampaignClientInactive_(ss, resolvedClient)) {
+    return {
+      success: false,
+      hasWarnings: true,
+      message: 'Client "' + resolvedClient + '" is marked Inactive in Lists & Settings. Reactivate the client to sync live mailbox events.'
+    };
   }
 
   return runEmailDeliverabilitySync_(true, {
@@ -2583,7 +2593,14 @@ function collectActiveMailboxTargets_(ss, sentEvents, queueInfo, scopeOpts) {
 
       campMeta[cid] = { clientName: clientName, provider: prov, mailbox: mailbox };
 
-      if (clientName && (filterByCamp || (status !== 'paused' && status !== 'archived'))) {
+      const isNonPollingStatus = (
+        status === 'paused' ||
+        status === 'completed' ||
+        status === 'draft' ||
+        status === 'archived' ||
+        status === 'inactive'
+      );
+      if (clientName && (filterByCamp || !isNonPollingStatus)) {
         const pLow = prov.toLowerCase();
         if (!prov || pLow.indexOf('gmail') >= 0 || pLow.indexOf('workspace') >= 0 || pLow.indexOf('draft') >= 0 || pLow.indexOf('direct') >= 0 || pLow.indexOf('microsoft') >= 0 || pLow.indexOf('m365') >= 0) {
           addTarget(clientName, prov || 'Gmail', mailbox, cid);

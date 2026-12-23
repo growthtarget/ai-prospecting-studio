@@ -141,6 +141,26 @@ function executePersonaMapperBatch_(spreadsheet, activeId, options) {
   const clientName = resolveVerifiedPersonaClientName_(spreadsheet, activeId, settings);
   settings['Department'] = clientName;
 
+  if (typeof assertCampaignRunnable_ === 'function') {
+    try {
+      assertCampaignRunnable_(spreadsheet, activeId, {
+        allowDraft: true,
+        actionLabel: 'Persona Mapping'
+      });
+    } catch (guardErr) {
+      const guardMsg = String(guardErr && guardErr.message ? guardErr.message : guardErr);
+      appendExecutionLogRow_(
+        spreadsheet,
+        activeId,
+        'CAMPAIGN_STATUS_BLOCKED',
+        'Campaign Status Guard',
+        'WARN',
+        '[' + clientName + '] ' + guardMsg
+      );
+      return { success: false, message: guardMsg };
+    }
+  }
+
   const providerChoice = String(settings['AI Provider'] || 'GEMINI').toUpperCase();
   const modelChoice = resolvePersonaAiModel_(providerChoice, settings['AI Model']);
   const providerLabel = providerChoice === 'OPENAI' ? 'OpenAI (' + modelChoice + ')' : 'Google Gemini (' + modelChoice + ')';
@@ -3033,6 +3053,12 @@ function verifySelectedProspectEmails() {
 
   try {
     uniqueCampaignIds.forEach(function(cid) {
+      if (typeof assertCampaignRunnable_ === 'function') {
+        assertCampaignRunnable_(ss, cid, {
+          allowDraft: true,
+          actionLabel: 'Email Verification'
+        });
+      }
       const st = settingsCache[cid];
       if (String(st['Email Verification Provider'] || 'ZeroBounce').trim().toLowerCase() === 'none') {
         throw new Error('Campaign "' + cid + '" Email Verification Provider is set to "None". Choose a verifier in Control Panel and Save.');

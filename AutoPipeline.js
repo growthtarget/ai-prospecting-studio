@@ -31,6 +31,8 @@
 
 const AUTO_PIPELINE_STATE_PROP_ = 'AUTO_PIPELINE_CONTINUATION_STATE';
 const AUTO_PIPELINE_LAST_RESULT_PROP_ = 'AUTO_PIPELINE_LAST_RESULT';
+const AUTO_PIPELINE_RUNNING_PROP_ = 'AUTO_PIPELINE_RUNNING_STATE';
+const AUTO_PIPELINE_RUNNING_TTL_MS_ = 6 * 60 * 1000; // 6 minutes (Apps Script max execution)
 const AUTO_PIPELINE_TRIGGER_HANDLER_ = 'runAutoPipelineContinuationTrigger';
 const AUTO_PIPELINE_MAX_RUNTIME_MS_ = 275000; // ~4.6 min per tick (safe inside 6-min Apps Script ceiling)
 const AUTO_PIPELINE_MAX_TICKS_ = 25;
@@ -129,6 +131,41 @@ function loadAutoPipelineLastResult_() {
   }
 }
 
+function setAutoPipelineRunningState_(campaignId, tickCount) {
+  try {
+    PropertiesService.getDocumentProperties().setProperty(
+      AUTO_PIPELINE_RUNNING_PROP_,
+      JSON.stringify({
+        campaignId: String(campaignId || '').trim(),
+        tickCount: Number(tickCount) || 1,
+        startedAt: Date.now()
+      })
+    );
+  } catch (e) {}
+}
+
+function loadAutoPipelineRunningState_() {
+  try {
+    const raw = PropertiesService.getDocumentProperties().getProperty(AUTO_PIPELINE_RUNNING_PROP_);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.startedAt) return null;
+    if ((Date.now() - Number(parsed.startedAt)) > AUTO_PIPELINE_RUNNING_TTL_MS_) {
+      clearAutoPipelineRunningState_();
+      return null;
+    }
+    return parsed;
+  } catch (e) {
+    return null;
+  }
+}
+
+function clearAutoPipelineRunningState_() {
+  try {
+    PropertiesService.getDocumentProperties().deleteProperty(AUTO_PIPELINE_RUNNING_PROP_);
+  } catch (e) {}
+}
+
 function stopAutoPipelineFromSidebar(campaignId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   const state = loadAutoPipelineContinuationState_();
@@ -178,13 +215,51 @@ function stopAutoPipelineForCampaign() {
 function getAutoPipelineStatusSnapshot() {
   const state = loadAutoPipelineContinuationState_();
   const hasTrigger = hasActiveAutoPipelineTrigger_();
+  const runningState = loadAutoPipelineRunningState_();
   const lastResult = loadAutoPipelineLastResult_();
-  if (!hasTrigger && state) {
-    clearAutoPipelineContinuation_();
-    return { autoScheduled: false, campaignId: '', tickCount: 0, lastResult: lastResult };
+  const isRunning = Boolean(runningState && runningState.campaignId);
+
+  if (isRunning) {
+    return {
+      autoScheduled: true,
+      isRunning: true,
+      campaignId: String(runningState.campaignId || (state && state.campaignId) || ''),
+      tickCount: Number(runningState.tickCount || (state && state.tickCount) || 0),
+      lastResult: lastResult
+    };
   }
+
+  if (!hasTrigger && state) {
+    const scheduledAt = Number(state.scheduledAt) || 0;
+    const ageSinceScheduleMs = scheduledAt ? (Date.now() - scheduledAt) : (9 * 60 * 1000);
+    const lastUpdatedAt = (lastResult && Number(lastResult.updatedAt)) || 0;
+    const alreadyStoppedInLastResult = Boolean(
+      lastResult && lastResult.autoScheduled === false && scheduledAt && lastUpdatedAt >= scheduledAt
+    );
+
+    if (!alreadyStoppedInLastResult && ageSinceScheduleMs >= 0 && ageSinceScheduleMs < (8 * 60 * 1000)) {
+      return {
+        autoScheduled: true,
+        isRunning: false,
+        campaignId: String(state.campaignId || ''),
+        tickCount: Number(state.tickCount) || 0,
+        lastResult: lastResult
+      };
+    }
+
+    clearAutoPipelineContinuation_();
+    return {
+      autoScheduled: false,
+      isRunning: false,
+      campaignId: '',
+      tickCount: 0,
+      lastResult: lastResult
+    };
+  }
+
   return {
     autoScheduled: Boolean(hasTrigger && state && state.campaignId),
+    isRunning: false,
     campaignId: state && state.campaignId ? String(state.campaignId) : '',
     tickCount: state && state.tickCount ? Number(state.tickCount) : 0,
     lastResult: lastResult
@@ -211,6 +286,8 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
   try {
     const tickStartMs = Date.now();
     const tickDeadlineMs = tickStartMs + AUTO_PIPELINE_MAX_RUNTIME_MS_;
+    const activeTickNum = (opts.state && opts.state.tickCount) ? ((Number(opts.state.tickCount) || 0) + 1) : 1;
+    setAutoPipelineRunningState_(campaignId, activeTickNum);
     const settings = getAutoPipelineSettings_(ss, campaignId);
 
     if (settings.workflowMode !== 'Auto') {
@@ -230,6 +307,39 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
         autoScheduled: false,
         message: 'Workflow Mode for campaign "' + settings.id + '" is set to Manual. Switch Workflow Mode to "Auto" and click Save Campaign Settings first.'
       };
+    }
+
+    if (typeof assertCampaignRunnable_ === 'function') {
+      try {
+        assertCampaignRunnable_(ss, settings.id, {
+          allowDraft: false,
+          actionLabel: 'Auto Pipeline'
+        });
+      } catch (guardErr) {
+        const guardMsg = String(guardErr && guardErr.message ? guardErr.message : guardErr);
+        clearAutoPipelineContinuation_();
+        saveAutoPipelineLastResult_({
+          campaignId: settings.id,
+          success: false,
+          autoScheduled: false,
+          hasWarnings: true,
+          message: guardMsg
+        });
+        logAutoPipelineEvent_(
+          ss,
+          settings.id,
+          isContinuation ? 'AUTO_PIPELINE_CANCELLED' : 'CAMPAIGN_STATUS_BLOCKED',
+          settings.clientName || 'Auto Orchestrator',
+          isContinuation ? 'INFO' : 'WARN',
+          guardMsg
+        );
+        return {
+          success: false,
+          autoScheduled: false,
+          hasWarnings: true,
+          message: guardMsg
+        };
+      }
     }
 
     const priorState = opts.state || loadAutoPipelineContinuationState_() || {};
@@ -488,6 +598,7 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
     logAutoPipelineEvent_(ss, campaignId, 'AUTO_PIPELINE_ERROR', 'Auto Orchestrator', 'ERROR', String(err && err.message ? err.message : err));
     return { success: false, autoScheduled: false, message: errText };
   } finally {
+    clearAutoPipelineRunningState_();
     try { lock.releaseLock(); } catch (eRel) {}
   }
 }
@@ -1440,6 +1551,8 @@ function isAutoPipelineFatalError_(msg) {
     low.indexOf('remaining daily budget') >= 0 ||
     low.indexOf('ownership mismatch') >= 0 ||
     low.indexOf('fail-closed') >= 0 ||
+    low.indexOf('marked inactive in lists & settings') >= 0 ||
+    low.indexOf('in campaigns (column d)') >= 0 ||
     low.indexOf('missing client credential') >= 0 ||
     low.indexOf('missing local agency credential') >= 0 ||
     low.indexOf('api_key_invalid') >= 0 ||

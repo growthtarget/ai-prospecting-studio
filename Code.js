@@ -660,6 +660,157 @@ function getInactiveClientsList_(ss) {
 }
 
 /**
+ * Checks whether a Client / Owner name is marked Inactive in "Lists & Settings".
+ */
+function isCampaignClientInactive_(ss, clientName) {
+  const clean = String(clientName || '').trim();
+  if (!clean) return false;
+  const inactiveClients = getInactiveClientsList_(ss) || [];
+  return inactiveClients.some(function(name) {
+    return clientNamesMatch_(name, clean);
+  });
+}
+
+/**
+ * Reads a campaign's Column D Status from "Campaigns" and whether its Client / Owner
+ * is marked Inactive in "Lists & Settings".
+ */
+function getCampaignOperationalState_(ss, campaignId) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const cid = String(campaignId || '').trim();
+  const cidLow = cid.toLowerCase();
+  let foundCampaign = false;
+  let campaignStatus = '';
+  let campaignDept = '';
+
+  if (spreadsheet && cid) {
+    const campSheet = spreadsheet.getSheetByName('Campaigns');
+    if (campSheet && campSheet.getLastRow() > 1) {
+      const cData = campSheet.getDataRange().getValues();
+      const headers = cData[0].map(function(h) { return normalizeStudioKey(h); });
+      const idIdx = headers.indexOf('CAMPAIGNID') >= 0 ? headers.indexOf('CAMPAIGNID') : 0;
+      const deptIdx = headers.indexOf('DEPARTMENT') >= 0 ? headers.indexOf('DEPARTMENT') : 2;
+      const statusIdx = headers.indexOf('STATUS') >= 0 ? headers.indexOf('STATUS') : 3;
+
+      for (let r = 1; r < cData.length; r++) {
+        if (String(cData[r][idIdx] || '').trim().toLowerCase() === cidLow) {
+          foundCampaign = true;
+          if (deptIdx >= 0) campaignDept = String(cData[r][deptIdx] || '').trim();
+          if (statusIdx >= 0) campaignStatus = String(cData[r][statusIdx] || '').trim();
+          break;
+        }
+      }
+    }
+  }
+
+  const resolvedClient = cid
+    ? (resolveCampaignClientName_(cid, campaignDept, spreadsheet, { throwOnMismatch: false }) || campaignDept)
+    : '';
+  const clientInactive = resolvedClient ? isCampaignClientInactive_(spreadsheet, resolvedClient) : false;
+
+  return {
+    campaignId: cid,
+    foundCampaign: foundCampaign,
+    clientName: resolvedClient,
+    clientInactive: clientInactive,
+    campaignStatus: campaignStatus || (foundCampaign ? 'Active' : '')
+  };
+}
+
+/**
+ * Shared safety guard enforced before running Discovery, Persona Mapping, Auto Mode,
+ * Draft Creation, or Live Email Dispatch:
+ * - Always blocks Inactive clients (from Lists & Settings).
+ * - Always blocks Paused / Completed / Archived / Inactive campaigns (Campaigns Col D).
+ * - Option A for Draft: allows setup & safe drafts (options.allowDraft !== false);
+ *   Auto Mode and Live Direct Send pass allowDraft: false.
+ */
+function assertCampaignRunnable_(ss, campaignId, options) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const opts = options || {};
+  const actionLabel = String(opts.actionLabel || 'this operation').trim();
+  const allowDraft = opts.allowDraft !== false;
+  const cid = String(campaignId || '').trim();
+
+  if (!cid) {
+    throw new Error('Cannot run ' + actionLabel + ': No Campaign ID provided.');
+  }
+
+  const verifiedClient = resolveCampaignClientName_(cid, '', spreadsheet, {
+    throwOnUnresolved: true,
+    throwOnMismatch: true
+  });
+  const state = getCampaignOperationalState_(spreadsheet, cid);
+  const clientName = verifiedClient || state.clientName;
+
+  if (isCampaignClientInactive_(spreadsheet, clientName)) {
+    throw new Error(
+      'Client "' + clientName + '" is marked Inactive in Lists & Settings. ' +
+      'Reactivate "' + clientName + '" in Lists & Settings before running ' + actionLabel + ' for "' + cid + '".'
+    );
+  }
+
+  const rawStatus = String(state.campaignStatus || '').trim();
+  const statusLow = rawStatus.toLowerCase();
+
+  if (statusLow === 'paused' || statusLow === 'completed' || statusLow === 'archived' || statusLow === 'inactive') {
+    throw new Error(
+      'Campaign "' + cid + '" has Status = "' + rawStatus + '" in Campaigns (Column D). ' +
+      'Change Status to "Active" before running ' + actionLabel + '.'
+    );
+  }
+
+  if (statusLow === 'draft' && !allowDraft) {
+    throw new Error(
+      'Campaign "' + cid + '" is still in "Draft" status in Campaigns (Column D). ' +
+      'Change Status to "Active" before running ' + actionLabel + '.'
+    );
+  }
+
+  return {
+    campaignId: cid,
+    clientName: clientName,
+    clientInactive: false,
+    campaignStatus: rawStatus || 'Active',
+    foundCampaign: state.foundCampaign
+  };
+}
+
+/**
+ * Cancels any scheduled Auto Pipeline continuation trigger if it belongs to
+ * campaignId or clientName, and logs AUTO_PIPELINE_CANCELLED.
+ */
+function cancelAutoPipelineIfMatching_(ss, campaignId, clientName, reasonMsg) {
+  if (typeof loadAutoPipelineContinuationState_ !== 'function' ||
+      typeof clearAutoPipelineContinuation_ !== 'function') {
+    return false;
+  }
+  const activeAuto = loadAutoPipelineContinuationState_();
+  if (!activeAuto || !activeAuto.campaignId) return false;
+
+  const autoCid = String(activeAuto.campaignId || '').trim();
+  const autoClient = String(activeAuto.clientName || '').trim() ||
+    resolveCampaignClientName_(autoCid, '', ss, { throwOnMismatch: false });
+
+  const campMatches = Boolean(campaignId && autoCid.toLowerCase() === String(campaignId).trim().toLowerCase());
+  const clientMatches = Boolean(clientName && autoClient && clientNamesMatch_(autoClient, clientName));
+  if (!campMatches && !clientMatches) return false;
+
+  clearAutoPipelineContinuation_();
+  if (typeof logAutoPipelineEvent_ === 'function') {
+    logAutoPipelineEvent_(
+      ss,
+      autoCid,
+      'AUTO_PIPELINE_CANCELLED',
+      autoClient || 'Auto Orchestrator',
+      'INFO',
+      String(reasonMsg || 'Scheduled Auto continuation cancelled.')
+    );
+  }
+  return true;
+}
+
+/**
  * Filters the "Campaigns" tab (Column C = Department / Client Owner) using native
  * Google Sheets FilterCriteria so only campaigns belonging to clientName are shown.
  */
@@ -1080,8 +1231,24 @@ function onEdit(e) {
     } else if (sheetName === 'Campaigns' && row > 1 && col === 4) {
       const editedCampId = String(sheet.getRange(row, 1).getValue()).trim();
       const activeCampId = getStudioActiveCampaignId_();
-      if (editedCampId && editedCampId === activeCampId) {
-        updateDashboardStatusOnly_(activeCampId, val);
+      const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+      if (editedCampId && val) {
+        const isActiveEdited = Boolean(activeCampId && editedCampId.toLowerCase() === activeCampId.toLowerCase());
+        updateDashboardStatusOnly_(editedCampId, val, isActiveEdited);
+
+        const statusLow = val.toLowerCase();
+        if (statusLow === 'paused' || statusLow === 'completed' || statusLow === 'archived' ||
+            statusLow === 'inactive' || statusLow === 'draft') {
+          const stopped = cancelAutoPipelineIfMatching_(
+            ss,
+            editedCampId,
+            '',
+            'Campaign "' + editedCampId + '" Status changed to "' + val + '" — cancelled scheduled Auto continuation trigger.'
+          );
+          if (stopped && ss && ss.toast) {
+            ss.toast('Stopped scheduled Auto Pipeline for ' + editedCampId + ' (' + val + ').', '⏹ Auto Pipeline Stopped', 4);
+          }
+        }
       }
     } else if (sheetName === 'Campaigns' && row > 1 && col === 2 && val) {
       const editedCampId = String(sheet.getRange(row, 1).getValue()).trim();
@@ -1232,8 +1399,23 @@ function onEdit(e) {
           if (typeof refreshDeliverabilityFilterDropdowns_ === 'function') {
             refreshDeliverabilityFilterDropdowns_(ss);
           }
+          let stoppedAuto = false;
+          if (isCampaignClientInactive_(ss, listVal)) {
+            stoppedAuto = cancelAutoPipelineIfMatching_(
+              ss,
+              '',
+              listVal,
+              'Client "' + listVal + '" marked Inactive in Lists & Settings — cancelled scheduled Auto continuation trigger.'
+            );
+          }
           if (ss && ss.toast) {
-            ss.toast('Lists & Settings organized & Client dropdowns updated.', '✅ Registry Updated', 3);
+            ss.toast(
+              stoppedAuto
+                ? ('Client "' + listVal + '" deactivated & scheduled Auto Pipeline stopped.')
+                : 'Lists & Settings organized & Client dropdowns updated.',
+              stoppedAuto ? '⏹ Client Deactivated' : '✅ Registry Updated',
+              4
+            );
           }
         }
       }
@@ -1309,28 +1491,43 @@ function syncStatusFromDashboard_(newStatus) {
     }
   }
 
-  updateDashboardStatusOnly_(activeCampId, newStatus);
+  updateDashboardStatusOnly_(activeCampId, newStatus, true);
+
+  const statusLow = String(newStatus || '').trim().toLowerCase();
+  if (statusLow === 'paused' || statusLow === 'completed' || statusLow === 'archived' ||
+      statusLow === 'inactive' || statusLow === 'draft') {
+    cancelAutoPipelineIfMatching_(
+      ss,
+      activeCampId,
+      '',
+      'Campaign "' + activeCampId + '" Status changed to "' + newStatus + '" on Dashboard — cancelled scheduled Auto continuation trigger.'
+    );
+  }
 }
 
 /**
  * Updates status indicators on Dashboard without touching other fields.
+ * Set updateHeaderCells = false when updating a non-active campaign row in Rollup only.
  */
-function updateDashboardStatusOnly_(cid, newStatus) {
+function updateDashboardStatusOnly_(cid, newStatus, updateHeaderCells) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
   if (!ss) return;
   const dashSheet = ss.getSheetByName('Dashboard');
   if (!dashSheet) return;
 
-  dashSheet.getRange('D1').setValue(newStatus);
-  dashSheet.getRange('C4').setValue(newStatus);
+  if (updateHeaderCells !== false) {
+    dashSheet.getRange('D1').setValue(newStatus);
+    dashSheet.getRange('C4').setValue(newStatus);
+  }
 
+  const targetCidLow = String(cid || '').trim().toLowerCase();
   const rollupLayout = findDashboardRollupLayout_(dashSheet);
   const lastRow = dashSheet.getLastRow();
   if (lastRow >= rollupLayout.dataStartRow) {
     const nowIso = formatStudioIsoTimestamp_();
     for (let r = rollupLayout.dataStartRow; r <= lastRow; r++) {
       const rowCampId = String(dashSheet.getRange(r, 1).getValue()).trim();
-      if (rowCampId === cid) {
+      if (rowCampId.toLowerCase() === targetCidLow) {
         dashSheet.getRange(r, 4).setValue(newStatus);
         dashSheet.getRange(r, 7).setNumberFormat('yyyy-mm-dd hh:mm:ss').setValue(nowIso);
         break;
@@ -1658,6 +1855,7 @@ function getSidebarInitialData() {
     if (!configsMap[cid].department) {
       configsMap[cid].department = resolveCampaignClientName_(cid, '', ss);
     }
+    configsMap[cid].status = String(configsMap[cid].status || 'Active').trim();
     configsMap[cid].humanApprovalRequired = true;
     configsMap[cid].autoSendEnabled = false;
     configsMap[cid].emailCta = String(configsMap[cid].emailCta || '').trim();
@@ -1672,7 +1870,10 @@ function getSidebarInitialData() {
     const dept = (configsMap[cid] && configsMap[cid].department)
       ? configsMap[cid].department
       : resolveCampaignClientName_(cid, '', ss);
-    campaignsList.push({ id: cid, name: campaignsMap[cid], department: dept });
+    const campStatus = (configsMap[cid] && configsMap[cid].status)
+      ? String(configsMap[cid].status).trim()
+      : 'Active';
+    campaignsList.push({ id: cid, name: campaignsMap[cid], department: dept, status: campStatus });
   }
 
   const autoPipelineStatus = (typeof getAutoPipelineStatusSnapshot === 'function')
@@ -2116,23 +2317,22 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
 
   filterOperationalSheetsByCampaign_(campId, clientOwner);
 
-  if (!isActivationOnly && workflowModeVal !== 'Auto' &&
-      typeof loadAutoPipelineContinuationState_ === 'function' &&
-      typeof clearAutoPipelineContinuation_ === 'function') {
-    const activeAuto = loadAutoPipelineContinuationState_();
-    if (activeAuto && String(activeAuto.campaignId || '').trim().toLowerCase() === campIdLower) {
-      clearAutoPipelineContinuation_();
-      if (typeof logAutoPipelineEvent_ === 'function') {
-        logAutoPipelineEvent_(
-          ss,
-          campId,
-          'AUTO_PIPELINE_CANCELLED',
-          clientOwner,
-          'INFO',
-          'Workflow Mode switched to Manual — cancelled scheduled Auto continuation trigger.'
-        );
-      }
-    }
+  const statusLowForAuto = String(status || '').trim().toLowerCase();
+  const isBlockedForAuto = (
+    statusLowForAuto === 'paused' ||
+    statusLowForAuto === 'completed' ||
+    statusLowForAuto === 'archived' ||
+    statusLowForAuto === 'inactive' ||
+    statusLowForAuto === 'draft' ||
+    isCampaignClientInactive_(ss, clientOwner)
+  );
+  if (isBlockedForAuto || (!isActivationOnly && workflowModeVal !== 'Auto')) {
+    const cancelReason = isCampaignClientInactive_(ss, clientOwner)
+      ? ('Client "' + clientOwner + '" is Inactive in Lists & Settings — cancelled scheduled Auto continuation trigger.')
+      : ((statusLowForAuto === 'paused' || statusLowForAuto === 'completed' || statusLowForAuto === 'archived' || statusLowForAuto === 'inactive' || statusLowForAuto === 'draft')
+        ? ('Campaign "' + campId + '" Status is "' + status + '" — cancelled scheduled Auto continuation trigger.')
+        : 'Workflow Mode switched to Manual — cancelled scheduled Auto continuation trigger.');
+    cancelAutoPipelineIfMatching_(ss, campId, '', cancelReason);
   }
 
   return {
