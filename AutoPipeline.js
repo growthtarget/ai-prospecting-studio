@@ -115,10 +115,28 @@ function runAutoPipelineContinuationTrigger() {
  */
 function saveAutoPipelineLastResult_(resultObj) {
   try {
-    PropertiesService.getDocumentProperties().setProperty(
-      AUTO_PIPELINE_LAST_RESULT_PROP_,
-      JSON.stringify(Object.assign({}, resultObj || {}, { updatedAt: Date.now() }))
-    );
+    const src = (resultObj && typeof resultObj === 'object') ? resultObj : {};
+    let msg = String(src.message || '').trim();
+    if (msg.length > 3000) {
+      msg = msg.slice(0, 2950) + '\n... (truncated for storage limit)';
+    }
+
+    const compact = {
+      campaignId: String(src.campaignId || '').trim(),
+      success: Boolean(src.success),
+      autoScheduled: Boolean(src.autoScheduled),
+      hasWarnings: Boolean(src.hasWarnings),
+      message: msg,
+      updatedAt: Date.now()
+    };
+
+    let serialized = JSON.stringify(compact);
+    while (serialized.length > 7500 && compact.message.length > 200) {
+      compact.message = compact.message.slice(0, Math.floor(compact.message.length * 0.7)) + '\n... (truncated)';
+      serialized = JSON.stringify(compact);
+    }
+
+    PropertiesService.getDocumentProperties().setProperty(AUTO_PIPELINE_LAST_RESULT_PROP_, serialized);
   } catch (e) {}
 }
 

@@ -6,6 +6,7 @@ function checkPropertiesStorage(options) {
   const opts = Object.assign({
     pruneThresholdPct: 70,
     dryRun: true,
+    minLogBytes: 1024, // Only log individual keys >= 1 KB (0 to log all)
     logTopKeys: 5
   }, options || {});
 
@@ -75,8 +76,12 @@ function checkPropertiesStorage(options) {
       }
     }
 
-    details.sort((a, b) => b.valBytes - a.valBytes);
-    details.slice(0, opts.logTopKeys).forEach((d) => {
+    const notableKeys = details
+      .filter((d) => d.valBytes >= opts.minLogBytes || d.isExpired)
+      .sort((a, b) => b.valBytes - a.valBytes)
+      .slice(0, opts.logTopKeys);
+
+    notableKeys.forEach((d) => {
       Logger.log(`  ${d.key}: ${d.valBytes} B${d.isExpired ? ' [EXPIRED]' : ''}`);
     });
   }
