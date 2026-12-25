@@ -1041,8 +1041,12 @@ function isValidRealPersonName_(rawName, title, companyName) {
   if (/(vice president|supply chain|decision maker|head of|general counsel|sustainability lead|esg lead|procurement lead|operations lead|team lead|project lead|technical evaluator|economic buyer)/i.test(lower)) return false;
 
   const honorifics = { 'dr': true, 'mr': true, 'mrs': true, 'ms': true, 'mx': true, 'prof': true, 'jr': true, 'sr': true, 'ii': true, 'iii': true, 'iv': true, 'phd': true, 'mba': true, 'cpa': true, 'pe': true, 'peng': true };
-  const nameTokens = lower.replace(/[.,'"()]+/g, ' ').split(/[\s\-]+/).filter(function(t) { return t && !honorifics[t]; });
+  const nameTokens = lower.replace(/['’]/g, '').replace(/[.,"()]+/g, ' ').split(/[\s\-]+/).filter(function(t) { return t && !honorifics[t]; });
   if (nameTokens.length < 2 || nameTokens.join('').replace(/[^a-z\u00C0-\u024F]/gi, '').length < 4) return false;
+
+  const firstLetters = nameTokens[0].replace(/[^a-z\u00C0-\u024F]/gi, '');
+  const lastLetters = nameTokens[nameTokens.length - 1].replace(/[^a-z\u00C0-\u024F]/gi, '');
+  if (firstLetters.length < 2 || lastLetters.length < 2) return false;
 
   const badTokens = { 'vp': true, 'svp': true, 'evp': true, 'avp': true, 'procurement': true, 'purchasing': true, 'sustainability': true, 'esg': true, 'compliance': true, 'director': true, 'leader': true, 'manager': true, 'officer': true, 'executive': true, 'coordinator': true, 'specialist': true, 'analyst': true, 'consultant': true, 'representative': true, 'buyer': true, 'evaluator': true, 'team': true, 'department': true, 'unknown': true, 'placeholder': true, 'anonymous': true, 'tbd': true, 'unnamed': true, 'unverified': true, 'cfo': true, 'ceo': true, 'coo': true, 'cto': true, 'cso': true, 'cio': true, 'cpo': true, 'chro': true, 'cmo': true, 'cro': true, 'chief': true, 'senior': true, 'principal': true };
   if (nameTokens.some(function(t) { return Boolean(badTokens[t]); })) return false;
@@ -2869,8 +2873,8 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
   parts.push(
     '', 'COMPANY PROFILE UNDER RESEARCH:', JSON.stringify(compactCompany), '',
     'STRICT RULES:',
-    '1. Identify up to ' + Math.max(1, Math.min(5, Number(settings['Personas Per Company']) || 2)) + ' real named human decision-makers.',
-    '2. NEVER use job titles/placeholders as "name" (never "VP Procurement", "Unknown", etc.). Omit if no real name can be confirmed.',
+    '1. Identify up to ' + Math.max(1, Math.min(5, Number(settings['Personas Per Company']) || 2)) + ' real named human decision-makers with FULL first AND FULL last names (at least 2 letters each).',
+    '2. NEVER use job titles, placeholders, or abbreviated initial names (never "Liv C.", "John S.", "M. Smith", "VP Procurement", "Unknown", etc.) as "name". Skip abbreviated LinkedIn profiles and select candidates with full names instead.',
     '3. NEVER invent "linkedinUrl" or output bare linkedin.com / /search/ URLs; set "" if unverified.',
     '4. Match proven domain patterns or "@domain" clues; set emailDiscoveryMethod to "Published", "Public biography", "Pattern Match", or "Not Found".',
     ctaRuleLine,

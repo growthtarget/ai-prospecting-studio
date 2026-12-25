@@ -491,6 +491,7 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
 
     let autoScheduled = false;
     let triggerErrorNote = '';
+    let slotReleaseRes = { releasedCount: 0, releasedNames: [] };
 
     if (hasMoreWork) {
       const nextState = {
@@ -510,6 +511,9 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
       }
     } else {
       clearAutoPipelineContinuation_();
+      if (!stoppedByError) {
+        slotReleaseRes = autoReleaseDeadEndCompaniesForCampaign_(ss, settings.id, settings);
+      }
     }
 
     if (typeof updateDashboardForActiveCampaign === 'function' &&
@@ -527,6 +531,7 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
       ' | Lead Triage (G/Y/R): ' + personaTriageStats.green + '/' + personaTriageStats.yellow + '/' + personaTriageStats.red +
       (personaTriageStats.deferredCount > 0 ? (' (Deferred: ' + personaTriageStats.deferredCount + ')') : '') +
       ' | Drafts Created: ' + draftsCreatedCount +
+      (slotReleaseRes.releasedCount > 0 ? (' | Slots Freed (0 valid leads): ' + slotReleaseRes.releasedCount) : '') +
       (autoScheduled ? ' | Next batch scheduled in ~60s.' : (stoppedByError ? (' | Stopped: ' + errorReason.slice(0, 160)) : ' | Complete.'));
 
     logAutoPipelineEvent_(
@@ -570,6 +575,13 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
       userMsg += ' More batches remain — next batch scheduled automatically in ~60 seconds (click "⏹ Stop Auto" anytime to cancel).';
     } else if (!triggerErrorNote) {
       userMsg += ' Auto Pipeline run finished! Review any Yellow items in sheets or inspect drafts in Gmail.';
+    }
+
+    if (slotReleaseRes.releasedCount > 0) {
+      const releasedPreview = slotReleaseRes.releasedNames.slice(0, 3).join(', ') +
+        (slotReleaseRes.releasedNames.length > 3 ? ', ...' : '');
+      userMsg += ' Freed ' + slotReleaseRes.releasedCount + ' dead-end company slot(s) with 0 valid contacts (' +
+        releasedPreview + ') for your next run.';
     }
 
     if (warnings.length > 0) {
@@ -869,6 +881,159 @@ function autoTriageCompaniesForCampaign_(ss, campaignId, settings, options) {
   }
 
   return stats;
+}
+
+/**
+ * Option A Slot Cleanup: At the end of an Auto Pipeline run, marks any company
+ * whose Step 2 finished with "0 Personas" or "(0 valid email)" — and has ZERO
+ * usable or pending-review leads in Prospect Review Queue — as Disqualified /
+ * Rejected so its Discovery Limit slot opens for the next run (while staying in
+ * the campaign exclusion list so it is never re-discovered). Never triggers extra
+ * AI calls in the current run.
+ */
+function autoReleaseDeadEndCompaniesForCampaign_(ss, campaignId, settings) {
+  const result = { releasedCount: 0, releasedNames: [] };
+  if (!ss || !campaignId) return result;
+
+  const dbSheet = ss.getSheetByName('Company Database');
+  if (!dbSheet || dbSheet.getLastRow() <= 1) return result;
+
+  const targetCidLow = String(campaignId || '').trim().toLowerCase();
+
+  // 1. Collect all companies that STILL have at least one non-rejected/non-suppressed lead
+  const protectedCompIds = {};
+  const protectedCompNames = {};
+  const qSheet = ss.getSheetByName('Prospect Review Queue');
+  if (qSheet && qSheet.getLastRow() > 1) {
+    const qLastCol = qSheet.getLastColumn();
+    const qHeaders = qSheet.getRange(1, 1, 1, qLastCol).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+    const qCampCol = qHeaders.indexOf('Campaign ID');
+    const qCompIdCol = qHeaders.indexOf('Company ID');
+    const qCompNameCol = qHeaders.indexOf('Company Name');
+    const qRevCol = qHeaders.indexOf('Review Status');
+    const qApprCol = qHeaders.indexOf('Human Approval Status');
+    const qSendCol = qHeaders.indexOf('Send Status');
+
+    if (qCampCol >= 0) {
+      const qRows = qSheet.getRange(2, 1, qSheet.getLastRow() - 1, qLastCol).getValues();
+      for (let r = 0; r < qRows.length; r++) {
+        if (String(qRows[r][qCampCol] || '').trim().toLowerCase() !== targetCidLow) continue;
+        const revLow = qRevCol >= 0 ? String(qRows[r][qRevCol] || '').trim().toLowerCase() : '';
+        const apprLow = qApprCol >= 0 ? String(qRows[r][qApprCol] || '').trim().toLowerCase() : '';
+        const sendLow = qSendCol >= 0 ? String(qRows[r][qSendCol] || '').trim().toLowerCase() : '';
+        const isDeadLead = (
+          revLow === 'rejected' ||
+          apprLow.indexOf('rejected') === 0 ||
+          sendLow === 'suppressed - not sent'
+        );
+        if (!isDeadLead) {
+          const cidVal = qCompIdCol >= 0 ? String(qRows[r][qCompIdCol] || '').trim().toLowerCase() : '';
+          const cnameVal = qCompNameCol >= 0 ? normalizeAutoCompanyKey_(qRows[r][qCompNameCol]) : '';
+          if (cidVal) protectedCompIds[cidVal] = true;
+          if (cnameVal) protectedCompNames[cnameVal] = true;
+        }
+      }
+    }
+  }
+
+  // 2. Index Company Intelligence rows for matching updates
+  const intelSheet = ss.getSheetByName('Company Intelligence');
+  const intelById = {};
+  const intelByName = {};
+  let iHumanCol = -1, iRatCol = -1;
+  if (intelSheet && intelSheet.getLastRow() > 1) {
+    const iLastCol = intelSheet.getLastColumn();
+    const iHeaders = intelSheet.getRange(1, 1, 1, iLastCol).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+    const iCampCol = iHeaders.indexOf('Campaign ID');
+    const iCompIdCol = iHeaders.indexOf('Company ID');
+    const iNameCol = iHeaders.indexOf('Company Name');
+    iHumanCol = iHeaders.indexOf('Human Review Status');
+    iRatCol = iHeaders.indexOf('Company Score Rationale');
+    if (iCampCol >= 0 && iHumanCol >= 0) {
+      const iRows = intelSheet.getRange(2, 1, intelSheet.getLastRow() - 1, iLastCol).getValues();
+      for (let r = 0; r < iRows.length; r++) {
+        if (String(iRows[r][iCampCol] || '').trim().toLowerCase() !== targetCidLow) continue;
+        const entry = {
+          rowNum: r + 2,
+          humanStatus: String(iRows[r][iHumanCol] || '').trim(),
+          rationale: iRatCol >= 0 ? String(iRows[r][iRatCol] || '') : ''
+        };
+        const cidVal = iCompIdCol >= 0 ? String(iRows[r][iCompIdCol] || '').trim().toLowerCase() : '';
+        const cnameVal = iNameCol >= 0 ? normalizeAutoCompanyKey_(iRows[r][iNameCol]) : '';
+        if (cidVal) intelById[cidVal] = entry;
+        if (cnameVal) intelByName[cnameVal] = entry;
+      }
+    }
+  }
+
+  // 3. Scan Company Database for dead-end Qualified rows (0 Personas or 0 valid email)
+  const dbLastCol = dbSheet.getLastColumn();
+  const dbHeaders = dbSheet.getRange(1, 1, 1, dbLastCol).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+  const dbCampCol = dbHeaders.indexOf('Campaign ID');
+  const dbIdCol = dbHeaders.indexOf('Company ID');
+  const dbNameCol = dbHeaders.indexOf('Company Name');
+  const dbStatusCol = dbHeaders.indexOf('Status') >= 0 ? dbHeaders.indexOf('Status') : dbHeaders.indexOf('Qualification result');
+  const dbMapCol = dbHeaders.indexOf('Persona Mapping Status');
+  if (dbCampCol < 0 || dbStatusCol < 0 || dbMapCol < 0) return result;
+
+  const dbRows = dbSheet.getRange(2, 1, dbSheet.getLastRow() - 1, dbLastCol).getValues();
+  for (let r = 0; r < dbRows.length; r++) {
+    if (String(dbRows[r][dbCampCol] || '').trim().toLowerCase() !== targetCidLow) continue;
+    const statusLow = String(dbRows[r][dbStatusCol] || '').trim().toLowerCase();
+    if (statusLow !== 'qualified' && statusLow !== 'approved' && statusLow !== 'verified') continue;
+
+    const mapStatus = String(dbRows[r][dbMapCol] || '').trim();
+    if (!mapStatus || mapStatus.toLowerCase().indexOf('failed run') >= 0) continue;
+
+    const isDeadEndOutcome = /\b0\s*personas?\b|\bno\s+qualifying\s+personas?\b|\(0\s*valid\s*email\)/i.test(mapStatus);
+    if (!isDeadEndOutcome) continue;
+
+    const compId = dbIdCol >= 0 ? String(dbRows[r][dbIdCol] || '').trim() : '';
+    const compName = dbNameCol >= 0 ? String(dbRows[r][dbNameCol] || '').trim() : '';
+    const compIdLow = compId.toLowerCase();
+    const normCompName = normalizeAutoCompanyKey_(compName);
+
+    if ((compIdLow && protectedCompIds[compIdLow]) || (normCompName && protectedCompNames[normCompName])) {
+      continue;
+    }
+
+    const intelMatch = (compIdLow && intelById[compIdLow]) || (normCompName && intelByName[normCompName]) || null;
+    if (intelMatch && intelMatch.humanStatus.toLowerCase() !== 'accepted') {
+      continue;
+    }
+
+    const dbRowNum = r + 2;
+    const targetDb = resolveAutoCellValidation_(dbSheet, dbRowNum, dbStatusCol + 1, 'Disqualified');
+    dbSheet.getRange(dbRowNum, dbStatusCol + 1).setValue(targetDb);
+    applyAutoTriageCellColor_(dbSheet, dbRowNum, [dbStatusCol + 1], 'red');
+
+    if (intelMatch && intelSheet && iHumanCol >= 0) {
+      const targetHuman = resolveAutoCellValidation_(intelSheet, intelMatch.rowNum, iHumanCol + 1, 'Rejected');
+      intelSheet.getRange(intelMatch.rowNum, iHumanCol + 1).setValue(targetHuman);
+      applyAutoTriageCellColor_(intelSheet, intelMatch.rowNum, [iHumanCol + 1], 'red');
+      if (iRatCol >= 0) {
+        const note = '[Auto-Red] 0 reachable contacts (' + mapStatus + ') — slot freed for next run.';
+        intelSheet.getRange(intelMatch.rowNum, iRatCol + 1).setValue(mergeAutoTriageNote_(intelMatch.rationale, note));
+      }
+    }
+
+    result.releasedCount++;
+    result.releasedNames.push(compName || compId || ('Row ' + dbRowNum));
+  }
+
+  if (result.releasedCount > 0) {
+    logAutoPipelineEvent_(
+      ss,
+      campaignId,
+      'AUTO_COMPANY_SLOT_RELEASED',
+      'Dead-End Slot Cleanup',
+      'INFO',
+      '[' + ((settings && settings.clientName) || 'Auto') + '] Released ' + result.releasedCount +
+        ' dead-end company slot(s) (0 valid contacts) for next run: ' + result.releasedNames.join(', ')
+    );
+  }
+
+  return result;
 }
 
 // ============================================================================

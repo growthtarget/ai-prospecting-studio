@@ -18,13 +18,13 @@ function extractFirstAndLastTokens_(personName) {
     'jr': true, 'sr': true, 'ii': true, 'iii': true, 'iv': true,
     'phd': true, 'mba': true, 'cpa': true, 'pe': true, 'peng': true, 'ceng': true, 'miet': true, 'cem': true
   };
-  const tokens = stripDiacriticsAndPunct_(personName).replace(/[.,'"()]+/g, ' ').split(/\s+/).filter(function(t) { return t && !honorifics[t]; });
+  const tokens = stripDiacriticsAndPunct_(personName).replace(/['’]/g, '').replace(/[.,"()]+/g, ' ').split(/\s+/).filter(function(t) { return t && !honorifics[t]; });
   if (tokens.length < 2) return null;
   const firstRaw = tokens[0].replace(/[^a-z0-9-]/g, '');
   const lastRaw = tokens[tokens.length - 1].replace(/[^a-z0-9-]/g, '');
   const firstAlpha = firstRaw.replace(/-/g, ''), lastNoHyphen = lastRaw.replace(/-/g, '');
   const lastFirstPart = lastRaw.split('-')[0] || lastNoHyphen;
-  if (!firstAlpha || !lastNoHyphen) return null;
+  if (firstAlpha.length < 2 || lastNoHyphen.length < 2) return null;
   return { first: firstAlpha, firstInitial: firstAlpha.charAt(0), last: lastNoHyphen, lastHyphen: lastRaw, lastFirstPart: lastFirstPart };
 }
 
@@ -1015,8 +1015,12 @@ function prepareEmailIntelligence_(persona, company, settings, spreadsheet, supp
     }
   }
 
-  const normalizedMethod = /inferred/i.test(method) ? 'Pattern Match' : method;
+  let normalizedMethod = /inferred/i.test(method) ? 'Pattern Match' : method;
   const isPublishedEmail = /publish|public|biography/i.test(normalizedMethod) && Boolean(sourceUrl);
+  if (candidate && !isPublishedEmail && /pattern/i.test(normalizedMethod) && !extractFirstAndLastTokens_(persona.name || '')) {
+    candidate = '';
+    normalizedMethod = 'Not Found';
+  }
   const rules = suppressionRules || { domains: [], emails: [] };
   const rolePrefixes = ['info@', 'support@', 'sales@', 'admin@', 'billing@', 'contact@', 'help@', 'office@', 'jobs@', 'careers@'];
 
