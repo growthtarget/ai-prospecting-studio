@@ -1590,8 +1590,11 @@ function appendExecutionLogRow_(ss, campaignId, action, target, status, details)
 function handleServiceBypassWarning_(runtimeState, serviceLabel, clientName, campaignId, reasonDetail, isExhaustedCredits, customAction) {
   if (!runtimeState) return;
   if (!runtimeState.warnedServices) runtimeState.warnedServices = {};
-  const actionType = customAction || (isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED');
-  const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + actionType;
+  const isAuthFailed = (customAction === 'AUTH_FAILED');
+  const actionType = (customAction && !isAuthFailed)
+    ? customAction
+    : (isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED');
+  const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + actionType + (isAuthFailed ? '||AUTH' : '');
   if (runtimeState.warnedServices[dedupKey]) return;
   runtimeState.warnedServices[dedupKey] = true;
 
@@ -1599,6 +1602,9 @@ function handleServiceBypassWarning_(runtimeState, serviceLabel, clientName, cam
   if (isExhaustedCredits && typeof notifyServiceCreditsExhausted_ === 'function') {
     const res = notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail);
     warningText = (res && res.warning) ? res.warning : ('⚠️ ' + serviceLabel + ' out of credits — bypassed cleanly.');
+  } else if (isAuthFailed && typeof notifyServiceAuthFailed_ === 'function') {
+    const authRes = notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDetail);
+    warningText = (authRes && authRes.warning) ? authRes.warning : ('⚠️ AUTH FAILED (401/403) [' + clientName + ' / ' + serviceLabel + ']: ' + reasonDetail);
   } else if (actionType === 'LOW_CREDITS_WARNING') {
     warningText = '⚠️ LOW CREDITS [' + clientName + ' / ' + serviceLabel + ']: ' + reasonDetail;
   } else {
@@ -1649,42 +1655,53 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
       return String(row['Campaign ID'] || '').trim().toLowerCase() === targetCid;
     });
     if (campMatch) {
-      if (campMatch['Campaign Config JSON']) {
+      if (campMatch['Campaign Config JSON'] && String(campMatch['Campaign Config JSON']).trim() !== '') {
+        const rawCampJson = String(campMatch['Campaign Config JSON']).trim();
+        let p = null;
         try {
-          const p = JSON.parse(campMatch['Campaign Config JSON']);
-          if (p && typeof p === 'object') {
-            if (p.department) settings['Department'] = String(p.department).trim();
-            if (p.customBusinessNeeds) settings['Custom Business Needs'] = String(p.customBusinessNeeds).trim();
-            if (p.emailCta) settings['Email CTA'] = String(p.emailCta).trim();
-            if (p.senderName) settings['Sender Name'] = String(p.senderName).trim();
-            if (p.senderTitle) settings['Sender Title'] = String(p.senderTitle).trim();
-            if (p.senderCompany) settings['Sender Company'] = String(p.senderCompany).trim();
-            if (p.senderEmail) settings['Sender Email'] = String(p.senderEmail).trim();
-            if (p.searchProvider) settings['Search Provider'] = String(p.searchProvider).trim();
-            if (p.searchEndpoint) settings['Search Endpoint'] = String(p.searchEndpoint).trim();
-            if (p.b2bDbProvider) settings['B2B DB Provider'] = String(p.b2bDbProvider).trim();
-            if (p.b2bDbEndpoint) settings['B2B DB Endpoint'] = String(p.b2bDbEndpoint).trim();
-            if (p.aiProvider) settings['AI Provider'] = String(p.aiProvider).trim().toUpperCase();
-            if (p.aiModel) settings['AI Model'] = String(p.aiModel).trim();
-            if (p.emailVerifier) settings['Email Verification Provider'] = String(p.emailVerifier).trim();
-            if (p.titles) settings['Persona Titles'] = String(p.titles).trim();
-            if (p.limit) settings['Max Companies Per Run'] = Number(p.limit);
-            if (p.minCompanyScore !== undefined && p.minCompanyScore !== '') settings['Minimum Company Opportunity Score'] = Number(p.minCompanyScore);
-            if (p.minPersonaScore !== undefined && p.minPersonaScore !== '') settings['Minimum Persona Confidence'] = p.minPersonaScore;
-            if (p.minEmailPriorityScore !== undefined && p.minEmailPriorityScore !== '') settings['Minimum Email Priority Score'] = Number(p.minEmailPriorityScore);
-            if (p.evidencePeriodMonths) settings['Evidence Period Months'] = Number(p.evidencePeriodMonths);
-            if (p.personasPerCompany) settings['Personas Per Company'] = Number(p.personasPerCompany);
-            if (p.incEsgObligations !== undefined && p.incEsgObligations !== '') settings['Include ESG Reporting Obligations'] = toBoolean_(p.incEsgObligations);
-            if (p.incEsgMaturity !== undefined && p.incEsgMaturity !== '') settings['Include ESG Reporting Maturity'] = toBoolean_(p.incEsgMaturity);
-            if (p.incSupplyChain !== undefined && p.incSupplyChain !== '') settings['Include Supply Chain Complexity'] = toBoolean_(p.incSupplyChain);
-            if (p.incScope3 !== undefined && p.incScope3 !== '') settings['Include Scope 3 Exposure'] = toBoolean_(p.incScope3);
-            if (p.incDataChallenges !== undefined && p.incDataChallenges !== '') settings['Include Sustainability Data Challenges'] = toBoolean_(p.incDataChallenges);
-            if (p.incDigital !== undefined && p.incDigital !== '') settings['Include Digital Transformation'] = toBoolean_(p.incDigital);
-            if (p.incEsgGovernance !== undefined && p.incEsgGovernance !== '') settings['Include ESG Governance'] = toBoolean_(p.incEsgGovernance);
-            if (p.incTriggers !== undefined && p.incTriggers !== '') settings['Include Business Triggers'] = toBoolean_(p.incTriggers);
-            if (p.incEvaluater !== undefined && p.incEvaluater !== '') settings['Include eValuater Solution Fit'] = toBoolean_(p.incEvaluater);
-          }
-        } catch (e) {}
+          p = JSON.parse(rawCampJson);
+        } catch (jsonErr) {
+          const errMsg = 'Campaign "' + campaignId + '" has malformed JSON in Campaigns Col AA ("Campaign Config JSON"): ' +
+            jsonErr.message + '. Open the Campaign Control Panel and click "💾 Save Campaign Settings" to repair it before running.';
+          appendExecutionLogRow_(spreadsheet, campaignId, 'CAMPAIGN_CONFIG_ERROR', 'Campaign Config JSON', 'ERROR', errMsg);
+          throw new Error(errMsg);
+        }
+        if (!p || typeof p !== 'object' || Array.isArray(p)) {
+          const badStructMsg = 'Campaign "' + campaignId + '" has invalid JSON structure in Campaigns Col AA ("Campaign Config JSON"). ' +
+            'Open the Campaign Control Panel and click "💾 Save Campaign Settings" to repair it before running.';
+          appendExecutionLogRow_(spreadsheet, campaignId, 'CAMPAIGN_CONFIG_ERROR', 'Campaign Config JSON', 'ERROR', badStructMsg);
+          throw new Error(badStructMsg);
+        }
+        if (p.department) settings['Department'] = String(p.department).trim();
+        if (p.customBusinessNeeds) settings['Custom Business Needs'] = String(p.customBusinessNeeds).trim();
+        if (p.emailCta) settings['Email CTA'] = String(p.emailCta).trim();
+        if (p.senderName) settings['Sender Name'] = String(p.senderName).trim();
+        if (p.senderTitle) settings['Sender Title'] = String(p.senderTitle).trim();
+        if (p.senderCompany) settings['Sender Company'] = String(p.senderCompany).trim();
+        if (p.senderEmail) settings['Sender Email'] = String(p.senderEmail).trim();
+        if (p.searchProvider) settings['Search Provider'] = String(p.searchProvider).trim();
+        if (p.searchEndpoint) settings['Search Endpoint'] = String(p.searchEndpoint).trim();
+        if (p.b2bDbProvider) settings['B2B DB Provider'] = String(p.b2bDbProvider).trim();
+        if (p.b2bDbEndpoint) settings['B2B DB Endpoint'] = String(p.b2bDbEndpoint).trim();
+        if (p.aiProvider) settings['AI Provider'] = String(p.aiProvider).trim().toUpperCase();
+        if (p.aiModel) settings['AI Model'] = String(p.aiModel).trim();
+        if (p.emailVerifier) settings['Email Verification Provider'] = String(p.emailVerifier).trim();
+        if (p.titles) settings['Persona Titles'] = String(p.titles).trim();
+        if (p.limit) settings['Max Companies Per Run'] = Number(p.limit);
+        if (p.minCompanyScore !== undefined && p.minCompanyScore !== '') settings['Minimum Company Opportunity Score'] = Number(p.minCompanyScore);
+        if (p.minPersonaScore !== undefined && p.minPersonaScore !== '') settings['Minimum Persona Confidence'] = p.minPersonaScore;
+        if (p.minEmailPriorityScore !== undefined && p.minEmailPriorityScore !== '') settings['Minimum Email Priority Score'] = Number(p.minEmailPriorityScore);
+        if (p.evidencePeriodMonths) settings['Evidence Period Months'] = Number(p.evidencePeriodMonths);
+        if (p.personasPerCompany) settings['Personas Per Company'] = Number(p.personasPerCompany);
+        if (p.incEsgObligations !== undefined && p.incEsgObligations !== '') settings['Include ESG Reporting Obligations'] = toBoolean_(p.incEsgObligations);
+        if (p.incEsgMaturity !== undefined && p.incEsgMaturity !== '') settings['Include ESG Reporting Maturity'] = toBoolean_(p.incEsgMaturity);
+        if (p.incSupplyChain !== undefined && p.incSupplyChain !== '') settings['Include Supply Chain Complexity'] = toBoolean_(p.incSupplyChain);
+        if (p.incScope3 !== undefined && p.incScope3 !== '') settings['Include Scope 3 Exposure'] = toBoolean_(p.incScope3);
+        if (p.incDataChallenges !== undefined && p.incDataChallenges !== '') settings['Include Sustainability Data Challenges'] = toBoolean_(p.incDataChallenges);
+        if (p.incDigital !== undefined && p.incDigital !== '') settings['Include Digital Transformation'] = toBoolean_(p.incDigital);
+        if (p.incEsgGovernance !== undefined && p.incEsgGovernance !== '') settings['Include ESG Governance'] = toBoolean_(p.incEsgGovernance);
+        if (p.incTriggers !== undefined && p.incTriggers !== '') settings['Include Business Triggers'] = toBoolean_(p.incTriggers);
+        if (p.incEvaluater !== undefined && p.incEvaluater !== '') settings['Include eValuater Solution Fit'] = toBoolean_(p.incEvaluater);
       }
       if (campMatch['Campaign Name']) settings['Campaign Name'] = String(campMatch['Campaign Name']).trim();
       if (campMatch['Department'] && !settings['Department']) settings['Department'] = String(campMatch['Department']).trim();

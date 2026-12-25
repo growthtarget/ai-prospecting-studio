@@ -300,7 +300,7 @@ function callConfiguredSearchApi_(searchProviderName, apiKey, searchEndpoint, qu
     }
     if (runtimeState) {
       if (exhausted || code === 401 || code === 403) runtimeState.searchExhausted = true;
-      handleServiceBypassWarning_(runtimeState, serviceLogName, clientName, campaignId, (operationLabel || 'GoogleSearch') + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted);
+      handleServiceBypassWarning_(runtimeState, serviceLogName, clientName, campaignId, (operationLabel || 'GoogleSearch') + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted, (!exhausted && (code === 401 || code === 403)) ? 'AUTH_FAILED' : undefined);
     }
     return [];
   }
@@ -541,7 +541,7 @@ function handleB2bHttpFailure_(providerName, op, code, text, errRaw, targetLabel
   logB2bUsage_(campaignId, clientName, providerName, op, code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'Target: ' + targetLabel + ' | HTTP ' + code + ': ' + errText.slice(0, 130), reservationId);
   if (runtimeState) {
     if (exhausted || code === 401 || code === 403) runtimeState.b2bExhausted[providerName] = true;
-    handleServiceBypassWarning_(runtimeState, providerName, clientName, campaignId, op + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 140) + ')', exhausted);
+    handleServiceBypassWarning_(runtimeState, providerName, clientName, campaignId, op + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 140) + ')', exhausted, (!exhausted && (code === 401 || code === 403)) ? 'AUTH_FAILED' : undefined);
   }
 }
 
@@ -1289,7 +1289,7 @@ function callConfiguredEmailVerifier_(email, settings, spreadsheet, runtimeState
       logVerif(svcLabel, code, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', String(errMsg || text).slice(0, 180));
       if (runtimeState) {
         if (exhausted || code === 401 || code === 403) runtimeState.verifierExhausted = true;
-        handleServiceBypassWarning_(runtimeState, svcLabel, clientName, campaignId, 'HTTP ' + code + ': ' + String(errMsg || text).slice(0, 130), exhausted);
+        handleServiceBypassWarning_(runtimeState, svcLabel, clientName, campaignId, 'HTTP ' + code + ': ' + String(errMsg || text).slice(0, 130), exhausted, (!exhausted && (code === 401 || code === 403)) ? 'AUTH_FAILED' : undefined);
       }
       return { configured: !exhausted, outOfCredits: exhausted, status: 'unverified', subStatus: '', provider: svcLabel, notes: exhausted ? (svcLabel + ' out of credits — bypassed.') : (svcLabel + ' bypassed (HTTP ' + code + ')') };
     }
@@ -1516,7 +1516,8 @@ function runPreRunServiceCreditChecks_(spreadsheet, settings, runtimeState, b2bP
         if (sBal && sBal.supported) {
           if (!sBal.ok) {
             runtimeState.searchExhausted = true;
-            handleServiceBypassWarning_(runtimeState, searchProv, clientName, activeId, 'Auth check failed (' + sBal.error + ') — bypassed.', false);
+            const isSearchAuth = (sBal.httpStatus === 401 || sBal.httpStatus === 403 || /\b(?:401|403|auth|rejected|invalid.*key|unauthorized|forbidden)\b/i.test(String(sBal.error || '')));
+            handleServiceBypassWarning_(runtimeState, searchProv, clientName, activeId, 'Auth check failed (' + sBal.error + ') — bypassed.', false, isSearchAuth ? 'AUTH_FAILED' : undefined);
           } else if (sBal.credits !== null && sBal.credits <= 0 && !sBal.autoRenew) {
             runtimeState.searchExhausted = true;
             handleServiceBypassWarning_(runtimeState, searchProv, clientName, activeId, '0 search credits left ($0.00 check) — bypassed.', true);
@@ -1534,7 +1535,8 @@ function runPreRunServiceCreditChecks_(spreadsheet, settings, runtimeState, b2bP
         if (bBal && bBal.supported) {
           if (!bBal.ok) {
             runtimeState.b2bExhausted[prov.name] = true;
-            handleServiceBypassWarning_(runtimeState, prov.name, clientName, activeId, 'Auth check failed (' + bBal.error + ') — bypassed.', false);
+            const isB2bAuth = (bBal.httpStatus === 401 || bBal.httpStatus === 403 || /\b(?:401|403|auth|rejected|invalid.*key|unauthorized|forbidden)\b/i.test(String(bBal.error || '')));
+            handleServiceBypassWarning_(runtimeState, prov.name, clientName, activeId, 'Auth check failed (' + bBal.error + ') — bypassed.', false, isB2bAuth ? 'AUTH_FAILED' : undefined);
           } else if (bBal.credits !== null && bBal.credits <= 0) {
             runtimeState.b2bExhausted[prov.name] = true;
             handleServiceBypassWarning_(runtimeState, prov.name, clientName, activeId, '0 credits remaining ($0.00 check) — bypassed.', true);
@@ -1553,7 +1555,8 @@ function runPreRunServiceCreditChecks_(spreadsheet, settings, runtimeState, b2bP
         if (vBal && vBal.supported) {
           if (!vBal.ok) {
             runtimeState.verifierExhausted = true;
-            handleServiceBypassWarning_(runtimeState, verifierProv, clientName, activeId, 'Auth check failed (' + vBal.error + ') — bypassed.', false);
+            const isVerifAuth = /\b(?:401|403|auth|invalid.*key|unauthorized|forbidden)\b/i.test(String(vBal.error || ''));
+            handleServiceBypassWarning_(runtimeState, verifierProv, clientName, activeId, 'Auth check failed (' + vBal.error + ') — bypassed.', false, isVerifAuth ? 'AUTH_FAILED' : undefined);
           } else if (!vBal.unlimited && vBal.credits !== null) {
             if (vBal.credits <= 0) {
               runtimeState.verifierExhausted = true;

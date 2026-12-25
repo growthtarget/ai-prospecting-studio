@@ -510,8 +510,19 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
     }
 
     const err = new Error('Gemini API Error (' + statusCode + ' on ' + model + '): ' + safeRawErr);
+    const isGroundingOnly403 = (
+      enableGroundingTool &&
+      statusCode === 403 && (
+        lowerErr.indexOf('grounding') >= 0 ||
+        lowerErr.indexOf('google_search') >= 0 ||
+        lowerErr.indexOf('search_retrieval') >= 0
+      )
+    );
 
-    if (lowerErr.indexOf('api key not valid') >= 0 || lowerErr.indexOf('api_key_invalid') >= 0) {
+    if (statusCode === 401 ||
+        (statusCode === 403 && !isGroundingOnly403) ||
+        lowerErr.indexOf('api key not valid') >= 0 ||
+        lowerErr.indexOf('api_key_invalid') >= 0) {
       err.isApiKeyInvalid = true;
       throw err;
     }
@@ -525,11 +536,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
           lowerErr.indexOf('mime') >= 0 ||
           lowerErr.indexOf('tool') >= 0
         )) ||
-        (statusCode === 403 && (
-          lowerErr.indexOf('grounding') >= 0 ||
-          lowerErr.indexOf('search') >= 0 ||
-          lowerErr.indexOf('permission') >= 0
-        )) ||
+        isGroundingOnly403 ||
         (statusCode === 429 && (
           lowerErr.indexOf('search') >= 0 ||
           lowerErr.indexOf('grounding') >= 0 ||
@@ -557,7 +564,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
       lowerErr.indexOf('free tier') >= 0
     ));
 
-    if (statusCode === 503 || statusCode === 429 || statusCode === 404 || statusCode === 403 || statusCode >= 500 || modelTierOrMissing400) {
+    if (statusCode === 503 || statusCode === 429 || statusCode === 404 || statusCode >= 500 || modelTierOrMissing400) {
       err.isModelFallbackEligible = true;
     }
 

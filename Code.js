@@ -1701,10 +1701,10 @@ function getSidebarInitialData() {
 
       let campaignObj = { id: cid, name: name, status: 'Active' };
 
-      if (jsonIdx >= 0 && campData[i][jsonIdx]) {
+      if (jsonIdx >= 0 && campData[i][jsonIdx] && String(campData[i][jsonIdx]).trim() !== '') {
         try {
-          const parsed = JSON.parse(campData[i][jsonIdx]);
-          if (parsed && typeof parsed === 'object') {
+          const parsed = JSON.parse(String(campData[i][jsonIdx]).trim());
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             campaignObj = Object.assign(campaignObj, parsed);
             if (parsed.senderEmail) campaignObj.senderEmail = String(parsed.senderEmail).trim();
             if (parsed.replyToEmail) campaignObj.replyToEmail = String(parsed.replyToEmail).trim();
@@ -1713,8 +1713,16 @@ function getSidebarInitialData() {
             if (parsed.b2bDbProvider) campaignObj.b2bDbProvider = String(parsed.b2bDbProvider).trim();
             if (parsed.b2bDbEndpoint) campaignObj.b2bDbEndpoint = String(parsed.b2bDbEndpoint).trim();
             if (parsed.personasPerCompany) campaignObj.personasPerCompany = parseSafeCampaignNumeric_(parsed.personasPerCompany) || 2;
+          } else {
+            campaignObj._jsonCorrupt = true;
+            campaignObj._jsonError = 'Campaign Config JSON is not a valid JSON object.';
+            Logger.log('Malformed Campaign Config JSON structure for ' + cid);
           }
-        } catch (e) {}
+        } catch (e) {
+          campaignObj._jsonCorrupt = true;
+          campaignObj._jsonError = String(e && e.message ? e.message : e);
+          Logger.log('Malformed Campaign Config JSON for ' + cid + ': ' + campaignObj._jsonError);
+        }
       }
 
       if (deptIdx >= 0 && campData[i][deptIdx]) campaignObj.department = String(campData[i][deptIdx]).trim();
@@ -1917,11 +1925,16 @@ function selectAndActivateCampaign(cid) {
 
   studioDirectSaveCampaignPipeline(config, true);
 
+  const corruptWarning = config._jsonCorrupt
+    ? (' ⚠️ Warning: Campaign Config JSON in Campaigns Col AA is malformed (' + (config._jsonError || 'parse error') + ') — click "💾 Save Campaign Settings" to repair it before running.')
+    : '';
+
   return {
     success: true,
     campaignId: cid,
     config: config,
-    message: 'Active campaign set to ' + cid + ' and synced to Dashboard, Campaigns, Persona Mapper Settings, Email Deliverability & Agent Settings!'
+    hasWarnings: Boolean(config._jsonCorrupt),
+    message: 'Active campaign set to ' + cid + ' and synced to Dashboard, Campaigns, Persona Mapper Settings, Email Deliverability & Agent Settings!' + corruptWarning
   };
 }
 
@@ -3666,6 +3679,19 @@ function updateSelectedCompanyStatus_(targetStateInput) {
   const label = mappedState.dbStatus === 'Qualified'
     ? 'Qualified / Accepted'
     : 'Disqualified / Rejected';
+  if (typeof appendExecutionLogRow_ === 'function') {
+    const reviewerEmail = getSafeReviewerEmail_();
+    const campForLog = Object.keys(touchedCampaigns)[0] || activeCampId || 'UNSPECIFIED';
+    const sampleCos = syncUpdates.slice(0, 4).map(function(u) {
+      return u.companyName || u.companyId;
+    }).filter(Boolean).join(', ');
+    const auditDetails = 'Reviewer: ' + reviewerEmail +
+      ' | Tab: ' + sheetName +
+      ' | Marked ' + targetRows.length + ' company row(s) as ' + label +
+      (sampleCos ? (' (' + sampleCos + (syncUpdates.length > 4 ? ', ...' : '') + ')') : '') +
+      ' | Synced ' + partnerCount + ' row(s) in ' + partnerSheetName;
+    appendExecutionLogRow_(ss, campForLog, 'MANUAL_COMPANY_TRIAGE', label, 'SUCCESS', auditDetails);
+  }
   const rowLabel = targetRows.length <= 6
     ? targetRows.join(', ')
     : (targetRows.slice(0, 4).join(', ') + '...');
@@ -4133,6 +4159,25 @@ function updateSelectedProspectStatus(statusText) {
 
   if (personaSyncUpdates.length > 0) {
     syncQueueReviewStatusToPersonaLeads_(ss, personaSyncUpdates);
+  }
+
+  if (updatedRows.length > 0 && typeof appendExecutionLogRow_ === 'function') {
+    const campForLog = (personaSyncUpdates[0] && personaSyncUpdates[0].campaignId) || getStudioActiveCampaignId_() || 'UNSPECIFIED';
+    const sampleContacts = personaSyncUpdates.slice(0, 4).map(function(u) {
+      return u.email || u.name;
+    }).filter(Boolean).join(', ');
+    const auditDetails = 'Reviewer: ' + user +
+      ' | Marked ' + updatedRows.length + ' prospect(s) as "' + statusText + '"' +
+      (skippedDetails.length > 0 ? (' (Skipped ' + skippedDetails.length + ')') : '') +
+      (sampleContacts ? (' | Contacts: ' + sampleContacts + (personaSyncUpdates.length > 4 ? ', ...' : '')) : '');
+    appendExecutionLogRow_(
+      ss,
+      campForLog,
+      'MANUAL_PROSPECT_TRIAGE',
+      statusText,
+      skippedDetails.length > 0 ? 'WARN' : 'SUCCESS',
+      auditDetails
+    );
   }
 
   SpreadsheetApp.flush();

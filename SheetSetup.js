@@ -889,7 +889,7 @@ function setupCompanyDatabaseTab_(ss) {
   ensureTrailingHeaders_(sheet, headers);
   styleHeaderRow(sheet);
 
-  sheet.getRange('H2:H1000').setNumberFormat('yyyy-mm-dd');
+  sheet.getRange('H2:H').setNumberFormat('yyyy-mm-dd');
   sheet.setColumnWidth(11, 210);
 }
 
@@ -1292,18 +1292,21 @@ function setupReviewQueueTabDropdowns(ss) {
   ensureTrailingHeaders_(sheet, allHeaders);
   styleHeaderRow(sheet);
 
-  applyDropdownToRange(sheet.getRange('M2:M1000'), ['Tier 1', 'Tier 2', 'Tier 3'], false);
-  applyDropdownToRange(sheet.getRange('R2:R1000'), ['Needs Review', 'Approved', 'Rejected'], false);
-  applyDropdownToRange(sheet.getRange('V2:V1000'), ['Approved', 'Approved (Auto-Pilot)', 'Needs Review', 'Pending Review', 'Rejected (Suppression Guard)', 'Rejected'], false);
-  applyDropdownToRange(sheet.getRange('Y2:Y1000'), ['Queued', 'Draft Created in Gmail', 'Draft Created', 'Sent', 'Pushed to Sequencer', 'Suppressed - Not Sent', 'Draft Failed'], false);
-  applyDropdownToRange(sheet.getRange('AP2:AP1000'), ['Passed', 'Failed - Suppressed', 'Failed - Role Based', 'Failed - Invalid Syntax'], false);
-  applyDropdownToRange(sheet.getRange('AQ2:AQ1000'), ['Clear', 'Blocked: Email in Lists & Settings', 'Blocked: Domain in Lists & Settings', 'Blocked: Role-Based Account', 'Blocked: Bad Email Syntax'], false);
+  ['M2:M', 'R2:R', 'V2:V', 'Y2:Y', 'AP2:AP', 'AQ2:AQ'].forEach(function(r) {
+    sheet.getRange(r).clearDataValidations();
+  });
+  applyDropdownToRange(sheet.getRange('M2:M'), ['Tier 1', 'Tier 2', 'Tier 3'], false);
+  applyDropdownToRange(sheet.getRange('R2:R'), ['Needs Review', 'Approved', 'Rejected'], false);
+  applyDropdownToRange(sheet.getRange('V2:V'), ['Approved', 'Approved (Auto-Pilot)', 'Needs Review', 'Pending Review', 'Rejected (Suppression Guard)', 'Rejected'], false);
+  applyDropdownToRange(sheet.getRange('Y2:Y'), ['Queued', 'Draft Created in Gmail', 'Draft Created', 'Sent', 'Pushed to Sequencer', 'Suppressed - Not Sent', 'Draft Failed'], false);
+  applyDropdownToRange(sheet.getRange('AP2:AP'), ['Passed', 'Failed - Suppressed', 'Failed - Role Based', 'Failed - Invalid Syntax'], false);
+  applyDropdownToRange(sheet.getRange('AQ2:AQ'), ['Clear', 'Blocked: Email in Lists & Settings', 'Blocked: Domain in Lists & Settings', 'Blocked: Role-Based Account', 'Blocked: Bad Email Syntax'], false);
 
-  sheet.getRange('U2:U1000').setNumberFormat('yyyy-mm-dd hh:mm:ss');
-  sheet.getRange('X2:X1000').setNumberFormat('yyyy-mm-dd hh:mm:ss');
-  sheet.getRange('Z2:Z1000').setNumberFormat('yyyy-mm-dd hh:mm:ss');
-  sheet.getRange('AK2:AK1000').setNumberFormat('yyyy-mm-dd');
-  sheet.getRange('AR2:AR1000').setNumberFormat('yyyy-mm-dd');
+  sheet.getRange('U2:U').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  sheet.getRange('X2:X').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  sheet.getRange('Z2:Z').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  sheet.getRange('AK2:AK').setNumberFormat('yyyy-mm-dd');
+  sheet.getRange('AR2:AR').setNumberFormat('yyyy-mm-dd');
 
   const finalHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
     return String(h || '').trim();
@@ -1315,7 +1318,10 @@ function setupReviewQueueTabDropdowns(ss) {
   const basisCol = finalHeaders.indexOf('Lawful Basis / Provenance') + 1;
 
   if (dispatchCol > 0) {
-    applyDropdownToRange(sheet.getRange(2, dispatchCol, 999, 1), [
+    const dispatchLetter = colIndexToA1Letter_(dispatchCol);
+    const dispatchRange = sheet.getRange(dispatchLetter + '2:' + dispatchLetter);
+    dispatchRange.clearDataValidations();
+    applyDropdownToRange(dispatchRange, [
       'Workspace Gmail (Drafts Only)',
       'Workspace Gmail (Direct Send)',
       'Google Workspace (Drafts Only)',
@@ -1329,11 +1335,13 @@ function setupReviewQueueTabDropdowns(ss) {
     sheet.setColumnWidth(dispatchCol, 210);
   }
   if (threadCol > 0) {
-    sheet.getRange(2, threadCol, 999, 1).setNumberFormat('@');
+    const threadLetter = colIndexToA1Letter_(threadCol);
+    sheet.getRange(threadLetter + '2:' + threadLetter).setNumberFormat('@');
     sheet.setColumnWidth(threadCol, 240);
   }
   if (draftAtCol > 0) {
-    sheet.getRange(2, draftAtCol, 999, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    const draftAtLetter = colIndexToA1Letter_(draftAtCol);
+    sheet.getRange(draftAtLetter + '2:' + draftAtLetter).setNumberFormat('yyyy-mm-dd hh:mm:ss');
     sheet.setColumnWidth(draftAtCol, 160);
   }
   if (jurisCol > 0) {
@@ -1366,13 +1374,16 @@ function setupCompanyIntelligenceTabDropdowns(ss) {
   }
   styleHeaderRow(sheet);
 
-  sheet.getRange('U2:U1000').setNumberFormat('yyyy-mm-dd');
-  sheet.getRange('X2:X1000').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  sheet.getRange('U2:U').setNumberFormat('yyyy-mm-dd');
+  sheet.getRange('X2:X').setNumberFormat('yyyy-mm-dd hh:mm:ss');
 
-  applyDropdownToRange(sheet.getRange('J2:J1000'), ['Early Stage', 'Developing / Spreadsheet-reliant', 'Developing', 'Mature', 'Advanced', 'N/A'], false);
-  applyDropdownToRange(sheet.getRange('Q2:Q1000'), ['High', 'Medium', 'Low', 'Disqualified - Direct Competitor'], false);
-  applyDropdownToRange(sheet.getRange('V2:V1000'), ['Verified', 'Unverified', 'Disqualified', 'Needs review'], false);
-  applyDropdownToRange(sheet.getRange('W2:W1000'), ['Accepted', 'Pending', 'Rejected'], false);
+  ['J2:J', 'Q2:Q', 'V2:V', 'W2:W'].forEach(function(r) {
+    sheet.getRange(r).clearDataValidations();
+  });
+  applyDropdownToRange(sheet.getRange('J2:J'), ['Early Stage', 'Developing / Spreadsheet-reliant', 'Developing', 'Mature', 'Advanced', 'N/A'], false);
+  applyDropdownToRange(sheet.getRange('Q2:Q'), ['High', 'Medium', 'Low', 'Disqualified - Direct Competitor'], false);
+  applyDropdownToRange(sheet.getRange('V2:V'), ['Verified', 'Unverified', 'Disqualified', 'Needs review'], false);
+  applyDropdownToRange(sheet.getRange('W2:W'), ['Accepted', 'Pending', 'Rejected'], false);
 }
 
 /**
@@ -1397,14 +1408,17 @@ function setupPersonaLeadsTabDropdowns(ss) {
   }
   styleHeaderRow(sheet);
 
-  sheet.getRange('L2:L1000').setNumberFormat('yyyy-mm-dd');
-  sheet.getRange('T2:T1000').setNumberFormat('yyyy-mm-dd hh:mm:ss');
-  sheet.getRange('Z2:Z1000').setNumberFormat('yyyy-mm-dd');
+  sheet.getRange('L2:L').setNumberFormat('yyyy-mm-dd');
+  sheet.getRange('T2:T').setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  sheet.getRange('Z2:Z').setNumberFormat('yyyy-mm-dd');
 
-  applyDropdownToRange(sheet.getRange('I2:I1000'), ['Economic Buyer', 'Technical Evaluator', 'Key Decision Maker', 'Influencer', 'Disqualified / Competitor'], false);
-  applyDropdownToRange(sheet.getRange('O2:O1000'), ['Verified', 'Unverified', 'Pending', 'Disqualified'], false);
-  applyDropdownToRange(sheet.getRange('S2:S1000'), ['Ready for Outreach', 'Needs Review', 'Approved', 'Rejected'], false);
-  applyDropdownToRange(sheet.getRange('Y2:Y1000'), ['valid', 'risky', 'invalid', 'catch-all', 'unverified'], false);
+  ['I2:I', 'O2:O', 'S2:S', 'Y2:Y'].forEach(function(r) {
+    sheet.getRange(r).clearDataValidations();
+  });
+  applyDropdownToRange(sheet.getRange('I2:I'), ['Economic Buyer', 'Technical Evaluator', 'Key Decision Maker', 'Influencer', 'Disqualified / Competitor'], false);
+  applyDropdownToRange(sheet.getRange('O2:O'), ['Verified', 'Unverified', 'Pending', 'Disqualified'], false);
+  applyDropdownToRange(sheet.getRange('S2:S'), ['Ready for Outreach', 'Needs Review', 'Approved', 'Rejected'], false);
+  applyDropdownToRange(sheet.getRange('Y2:Y'), ['valid', 'risky', 'invalid', 'catch-all', 'unverified'], false);
 }
 
 /**
@@ -1963,6 +1977,20 @@ function styleHeaderRow(sheet) {
       .setBorder(true, true, true, true, true, true, '#dadce0', SpreadsheetApp.BorderStyle.SOLID);
     sheet.setFrozenRows(1);
   }
+}
+
+/**
+ * Helper: Converts a 1-based column number (e.g. 46) into an A1 column letter (e.g. "AT").
+ */
+function colIndexToA1Letter_(colNum) {
+  let n = Number(colNum) || 0;
+  let letter = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letter;
 }
 
 /**

@@ -1842,6 +1842,61 @@ function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, re
 }
 
 /**
+ * Dispatches a cooldown-protected (6 hour) email warning when any Search API, B2B DB,
+ * or Email Verifier fails authentication/permission (HTTP 401/403) so the operator
+ * is alerted instead of silently falling back to higher-cost AI Grounding.
+ */
+function notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDetail) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  let cleanClient = '';
+  try {
+    cleanClient = resolveTrackerClientName_(ss, campaignId, clientName, {
+      throwOnMismatch: false,
+      allowExplicitClientWhenUnregistered: true
+    });
+  } catch (e) {}
+  cleanClient = cleanClient || String(clientName || '').trim() || 'Unresolved Client';
+
+  const cleanService = String(serviceLabel || 'External Service').trim();
+  const reason = sanitizeTrackerDetails_(reasonDetail || 'Authentication or permission check failed (401/403).').trim();
+  const warningText = '⚠️ AUTH FAILED (401/403) [' + cleanClient + ' / ' + cleanService + ']: ' +
+    reason + ' Service bypassed automatically for this run.';
+
+  try {
+    const cooldownKey = 'AUTH_FAILED_' +
+      (normalizeTrackerClientKey_(cleanClient) || 'UNRESOLVED') + '_' +
+      cleanService.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const cache = CacheService.getScriptCache();
+    if (cache && cache.get(cooldownKey)) {
+      return { alerted: false, throttled: true, warning: warningText };
+    }
+
+    const alertEmail = getClientAlertEmail_(cleanClient);
+    if (alertEmail) {
+      const subject = '⚠️ API Key / Auth Failed (401/403): ' + cleanService + ' bypassed [' + cleanClient + ']';
+      const body =
+        'Hello,\n\n' +
+        'AI Prospecting Studio detected an authentication or permission failure (HTTP 401/403) for "' +
+        cleanService + '" under client "' + cleanClient + '" (Campaign: ' + (campaignId || 'Active') + ').\n\n' +
+        'Details: ' + reason + '\n\n' +
+        'What Happened:\n' +
+        '- The workflow bypassed "' + cleanService + '" for this run and continued via fallback (which may use higher-cost AI Grounding or hold emails as "unverified").\n\n' +
+        'Recommended Action:\n' +
+        '1. Check the API key for "' + cleanService + '" in Project Settings > Script Properties.\n' +
+        '2. Run "🩺 Test Connections & Budget ($0.00 Dry-Run)" in the Control Panel to confirm it passes.\n\n' +
+        '- AI Prospecting Studio System';
+      MailApp.sendEmail(alertEmail, subject, body);
+      if (cache) cache.put(cooldownKey, '1', 21600);
+      Logger.log('>>> Auth failure warning email sent to ' + alertEmail + ': ' + warningText);
+      return { alerted: true, throttled: false, warning: warningText };
+    }
+  } catch (err) {
+    Logger.log('>>> Warning in notifyServiceAuthFailed_: ' + err.toString());
+  }
+  return { alerted: false, throttled: false, warning: warningText };
+}
+
+/**
  * Performs a $0.00 read-only credit balance check for ZeroBounce, MillionVerifier, or NeverBounce.
  */
 function fetchVerifierCreditBalance_(provider, apiKey) {

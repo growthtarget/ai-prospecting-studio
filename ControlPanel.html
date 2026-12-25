@@ -1822,7 +1822,11 @@
         populateFormWithData(localData);
         refreshDeliverabilitySnapshot_();
         refreshBudgetSnapshot_();
-        showStatus((statusPrefix || '') + 'Loaded configuration for ' + cid, 'info');
+        if (localData._jsonCorrupt) {
+          showStatus('⚠️ Campaign "' + cid + '" has malformed JSON in Campaigns Col AA. Review settings and click "💾 Save Campaign Settings" to repair it before running.', 'warn');
+        } else {
+          showStatus((statusPrefix || '') + 'Loaded configuration for ' + cid, 'info');
+        }
 
         if (!skipSync) {
           setPipelineBusy_(true);
@@ -1837,7 +1841,11 @@
                 }
                 refreshDeliverabilitySnapshot_();
                 refreshBudgetSnapshot_();
-                showStatus('✅ ' + (statusPrefix || '') + cid + ' is now active on Dashboard and across all tabs!', 'success');
+                if (res.hasWarnings || (res.config && res.config._jsonCorrupt)) {
+                  showStatus('⚠️ ' + res.message, 'warn');
+                } else {
+                  showStatus('✅ ' + (statusPrefix || '') + cid + ' is now active on Dashboard and across all tabs!', 'success');
+                }
               }
             })
             .withFailureHandler(function(err) {
@@ -2481,6 +2489,10 @@
           showStatus('🔒 Campaign "' + cid + '" has Status = "' + campStatus + '" in Campaigns (Column D). Change Status to "Active" in Campaigns and click 🔄 Refresh before running Auto Pipeline.', 'error');
           return;
         }
+        if (serverConfigsMap[cid]._jsonCorrupt) {
+          showStatus('⚠️ Campaign "' + cid + '" has malformed JSON in Campaigns Col AA. Review settings and click "💾 Save Campaign Settings" to repair it before running Auto Pipeline.', 'error');
+          return;
+        }
         const savedMode = String(serverConfigsMap[cid].workflowMode || 'Manual');
         const selectedMode = document.getElementById('workflowModeSelect').value;
         const savedCritic = Boolean(serverConfigsMap[cid].aiCriticEnabled);
@@ -2565,6 +2577,10 @@
           showStatus('🔒 Campaign "' + cid + '" has Status = "' + campStatus + '" in Campaigns (Column D). Change Status to "Active" in Campaigns and click 🔄 Refresh before running Discovery.', 'error');
           return;
         }
+        if (serverConfigsMap[cid] && serverConfigsMap[cid]._jsonCorrupt) {
+          showStatus('⚠️ Campaign "' + cid + '" has malformed JSON in Campaigns Col AA. Review settings and click "💾 Save Campaign Settings" to repair it before running Discovery.', 'error');
+          return;
+        }
 
         setPipelineBusy_(true);
         showStatus('🔍 Agent 1 is discovering target companies... Please wait (buttons locked until complete).', 'info');
@@ -2606,6 +2622,10 @@
         const campStatus = getCurrentCampaignStatus_();
         if (isCampaignStatusFullyBlocked_(campStatus)) {
           showStatus('🔒 Campaign "' + cid + '" has Status = "' + campStatus + '" in Campaigns (Column D). Change Status to "Active" in Campaigns and click 🔄 Refresh before running Persona Mapper.', 'error');
+          return;
+        }
+        if (serverConfigsMap[cid] && serverConfigsMap[cid]._jsonCorrupt) {
+          showStatus('⚠️ Campaign "' + cid + '" has malformed JSON in Campaigns Col AA. Review settings and click "💾 Save Campaign Settings" to repair it before running Persona Mapper.', 'error');
           return;
         }
 

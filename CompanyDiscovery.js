@@ -199,8 +199,11 @@ function isDiscoveryCreditExhaustedResponse_(httpCode, responseText, parsedError
 function handleDiscoveryServiceBypass_(runtimeState, serviceLabel, clientName, campaignId, reasonDetail, isExhaustedCredits, customAction) {
   if (!runtimeState) return;
   if (!runtimeState.warnedServices) runtimeState.warnedServices = {};
-  const actionType = customAction || (isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED');
-  const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + actionType;
+  const isAuthFailed = (customAction === 'AUTH_FAILED');
+  const actionType = (customAction && !isAuthFailed)
+    ? customAction
+    : (isExhaustedCredits ? 'OUT_OF_CREDITS_BYPASS' : 'SERVICE_BYPASSED');
+  const dedupKey = String(serviceLabel || '').toLowerCase() + '||' + actionType + (isAuthFailed ? '||AUTH' : '');
   if (runtimeState.warnedServices[dedupKey]) return;
   runtimeState.warnedServices[dedupKey] = true;
 
@@ -208,6 +211,9 @@ function handleDiscoveryServiceBypass_(runtimeState, serviceLabel, clientName, c
   if (isExhaustedCredits && typeof notifyServiceCreditsExhausted_ === 'function') {
     const res = notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail);
     warningText = (res && res.warning) ? res.warning : ('⚠️ ' + serviceLabel + ' out of credits — bypassed cleanly.');
+  } else if (isAuthFailed && typeof notifyServiceAuthFailed_ === 'function') {
+    const authRes = notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDetail);
+    warningText = (authRes && authRes.warning) ? authRes.warning : ('⚠️ AUTH FAILED (401/403) [' + clientName + ' / ' + serviceLabel + ']: ' + reasonDetail);
   } else if (actionType === 'COMPANY_NEEDS_REVIEW') {
     warningText = '⚠️ ' + reasonDetail;
   } else {
@@ -362,6 +368,9 @@ function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
   } else if (low.indexOf('marked inactive in lists & settings') >= 0 || low.indexOf('in campaigns (column d)') >= 0) {
     action = 'CAMPAIGN_STATUS_BLOCKED';
     target = 'Campaign Status Guard';
+  } else if (low.indexOf('campaign config json') >= 0 || low.indexOf('malformed json') >= 0) {
+    action = 'CAMPAIGN_CONFIG_ERROR';
+    target = 'Campaign Config JSON';
   } else if (low.indexOf('ownership') >= 0 || low.indexOf('fail-closed') >= 0 || low.indexOf('department') >= 0) {
     action = 'SERVICE_BYPASSED';
     target = 'Ownership Guard';
@@ -496,7 +505,8 @@ function runDiscoveryServiceCreditChecks_(ss, config, runtimeState, b2bPlan) {
         if (sBal && sBal.supported) {
           if (!sBal.ok) {
             runtimeState.searchExhausted = true;
-            handleDiscoveryServiceBypass_(runtimeState, searchProv, clientName, campaignId, 'Auth/account check failed (' + sBal.error + ') — bypassed.', false);
+            const isSearchAuth = (sBal.httpStatus === 401 || sBal.httpStatus === 403 || /\b(?:401|403|auth|rejected|invalid.*key|unauthorized|forbidden)\b/i.test(String(sBal.error || '')));
+            handleDiscoveryServiceBypass_(runtimeState, searchProv, clientName, campaignId, 'Auth/account check failed (' + sBal.error + ') — bypassed.', false, isSearchAuth ? 'AUTH_FAILED' : undefined);
           } else if (sBal.credits !== null && sBal.credits <= 0 && !sBal.autoRenew) {
             runtimeState.searchExhausted = true;
             handleDiscoveryServiceBypass_(runtimeState, searchProv, clientName, campaignId, '0 search credits remaining ($0.00 pre-check) — bypassed.', true);
@@ -514,7 +524,8 @@ function runDiscoveryServiceCreditChecks_(ss, config, runtimeState, b2bPlan) {
         if (bBal && bBal.supported) {
           if (!bBal.ok) {
             runtimeState.b2bExhausted[prov.name] = true;
-            handleDiscoveryServiceBypass_(runtimeState, prov.name, clientName, campaignId, 'Auth/account check failed (' + bBal.error + ') — bypassed.', false);
+            const isB2bAuth = (bBal.httpStatus === 401 || bBal.httpStatus === 403 || /\b(?:401|403|auth|rejected|invalid.*key|unauthorized|forbidden)\b/i.test(String(bBal.error || '')));
+            handleDiscoveryServiceBypass_(runtimeState, prov.name, clientName, campaignId, 'Auth/account check failed (' + bBal.error + ') — bypassed.', false, isB2bAuth ? 'AUTH_FAILED' : undefined);
           } else if (bBal.credits !== null && bBal.credits <= 0) {
             runtimeState.b2bExhausted[prov.name] = true;
             handleDiscoveryServiceBypass_(runtimeState, prov.name, clientName, campaignId, '0 credits remaining ($0.00 pre-check) — bypassed.', true);
@@ -998,7 +1009,7 @@ function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
     logDiscoveryB2bUsage_(campaignId, clientName, 'Apollo Company Search', 'ApolloCompanySearch', resp.code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + resp.code + ': ' + errText.slice(0, 130), '');
     if (runtimeState) {
       if (exhausted || resp.code === 401 || resp.code === 403) runtimeState.b2bExhausted['Apollo.io'] = true;
-      handleDiscoveryServiceBypass_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloCompanySearch bypassed (HTTP ' + resp.code + ': ' + errText.slice(0, 130) + ')', exhausted);
+      handleDiscoveryServiceBypass_(runtimeState, 'Apollo.io', clientName, campaignId, 'ApolloCompanySearch bypassed (HTTP ' + resp.code + ': ' + errText.slice(0, 130) + ')', exhausted, (!exhausted && (resp.code === 401 || resp.code === 403)) ? 'AUTH_FAILED' : undefined);
     }
     return [];
   }
@@ -1079,7 +1090,7 @@ function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState) {
     logDiscoveryB2bUsage_(campaignId, clientName, 'Hunter Discover', 'HunterDiscover', code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + code + ': ' + errText.slice(0, 130), '');
     if (runtimeState) {
       if (exhausted || code === 401 || code === 403) runtimeState.b2bExhausted['Hunter.io'] = true;
-      handleDiscoveryServiceBypass_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDiscover bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted);
+      handleDiscoveryServiceBypass_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDiscover bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted, (!exhausted && (code === 401 || code === 403)) ? 'AUTH_FAILED' : undefined);
     }
     return [];
   }
@@ -1213,7 +1224,7 @@ function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
     logDiscoveryB2bUsage_(campaignId, clientName, 'PDL Company', 'PdlCompanySearch', code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + code + ': ' + errText.slice(0, 130), reservationId);
     if (runtimeState) {
       if (exhausted || code === 401 || code === 403) runtimeState.b2bExhausted['People Data Labs'] = true;
-      handleDiscoveryServiceBypass_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlCompanySearch bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted);
+      handleDiscoveryServiceBypass_(runtimeState, 'People Data Labs', clientName, campaignId, 'PdlCompanySearch bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted, (!exhausted && (code === 401 || code === 403)) ? 'AUTH_FAILED' : undefined);
     }
     return [];
   }
@@ -1288,7 +1299,7 @@ function callCustomB2bCompanySearch_(apiKey, endpointUrl, config, targetCount, e
     logDiscoveryB2bUsage_(campaignId, clientName, 'Custom B2B', 'CustomB2bCompanySearch', code, 0, 0, exhausted ? 'OUT_OF_CREDITS' : 'ERROR', 'HTTP ' + code + ': ' + errText.slice(0, 130), reservationId);
     if (runtimeState) {
       if (exhausted || code === 401 || code === 403) runtimeState.b2bExhausted['Custom B2B'] = true;
-      handleDiscoveryServiceBypass_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bCompanySearch bypassed (HTTP ' + code + ')', exhausted);
+      handleDiscoveryServiceBypass_(runtimeState, 'Custom B2B', clientName, campaignId, 'CustomB2bCompanySearch bypassed (HTTP ' + code + ')', exhausted, (!exhausted && (code === 401 || code === 403)) ? 'AUTH_FAILED' : undefined);
     }
     return [];
   }
@@ -1491,7 +1502,7 @@ function callDiscoverySearchApi_(searchProviderName, apiKey, searchEndpoint, que
     }
     if (runtimeState) {
       if (exhausted || code === 401 || code === 403) runtimeState.searchExhausted = true;
-      handleDiscoveryServiceBypass_(runtimeState, serviceLogName, clientName, campaignId, (opLabel || 'Search') + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted);
+      handleDiscoveryServiceBypass_(runtimeState, serviceLogName, clientName, campaignId, (opLabel || 'Search') + ' bypassed (HTTP ' + code + ': ' + errText.slice(0, 130) + ')', exhausted, (!exhausted && (code === 401 || code === 403)) ? 'AUTH_FAILED' : undefined);
     }
     return [];
   }
@@ -3357,6 +3368,31 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
     incEvaluater: true
   };
 
+  const campMatch = (campaignsSheet && campaignsSheet.getLastRow() > 1)
+    ? getDiscoverySheetRecords_(campaignsSheet).find(function(row) {
+      return String(row['Campaign ID'] || '').trim().toLowerCase() === targetId.toLowerCase();
+    })
+    : null;
+
+  if (campMatch && campMatch['Campaign Config JSON'] && String(campMatch['Campaign Config JSON']).trim() !== '') {
+    const rawCampJson = String(campMatch['Campaign Config JSON']).trim();
+    let parsedCheck = null;
+    try {
+      parsedCheck = JSON.parse(rawCampJson);
+    } catch (jsonErr) {
+      throw new Error(
+        'Campaign "' + targetId + '" has malformed JSON in Campaigns Col AA ("Campaign Config JSON"): ' +
+        jsonErr.message + '. Open the Campaign Control Panel and click "💾 Save Campaign Settings" to repair it before running.'
+      );
+    }
+    if (!parsedCheck || typeof parsedCheck !== 'object' || Array.isArray(parsedCheck)) {
+      throw new Error(
+        'Campaign "' + targetId + '" has invalid JSON structure in Campaigns Col AA ("Campaign Config JSON"). ' +
+        'Open the Campaign Control Panel and click "💾 Save Campaign Settings" to repair it before running.'
+      );
+    }
+  }
+
   let hydratedFromSidebar = false;
   if (typeof getSidebarInitialData === 'function') {
     try {
@@ -3396,10 +3432,7 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
     } catch (e) {}
   }
 
-  if (!hydratedFromSidebar && campaignsSheet && campaignsSheet.getLastRow() > 1) {
-    const campMatch = getDiscoverySheetRecords_(campaignsSheet).find(function(row) {
-      return String(row['Campaign ID'] || '').trim().toLowerCase() === targetId.toLowerCase();
-    });
+  if (!hydratedFromSidebar && campMatch) {
     if (campMatch) {
       if (campMatch['Campaign Config JSON']) {
         try {
