@@ -8,14 +8,14 @@
  * CAPABILITIES:
  * 1. Generates & Synchronizes ALL 15 Project Tabs for the Pilot Run (Client: "Pilot Acme"):
  *    - Cold-start safe: Automatically seeds canonical headers across all 13 core tabs
- *      plus EmailEvents & Email Deliverability (including Queue AT:AX tracking & provenance cols).
- *    - Updates "Campaign Configuration" strictly preserving the locked 38 parameters.
- *    - Generates 43-column row in "Persona Mapper Settings" for PILOT-CMP-001.
+ *      plus EmailEvents & Email Deliverability (including Queue AT:BB tracking, provenance & sequence cols).
+ *    - Updates "Campaign Configuration" preserving the 31-parameter schema (w/ 60/40 weights).
+ *    - Generates 30-column row in "Persona Mapper Settings" for PILOT-CMP-001.
  *    - Populates "Dashboard" with the complete 13-row KPI table (Rows 4-16 including
  *      Search API Configured & B2B Contact DB Configured) and Row 17/18/19+ Rollup.
  *    - Populates "Campaigns" (28 master cols w/ Col AA JSON), "Company Database" (11 cols incl. Col J/K),
- *      "Company Intelligence" (25 cols), "Persona Leads" (29 cols),
- *      "Research Evidence" (9 canonical cols), "Prospect Review Queue" (50 cols A:AX),
+ *      "Company Intelligence" (16 cols A:P), "Persona Leads" (29 cols),
+ *      "Research Evidence" (9 canonical cols), "Prospect Review Queue" (54 cols A:BB),
  *      "EmailEvents" (11 cols), and logs client-tagged token/credit usage to "API_Usage_Log".
  * 2. Creates Safe Gmail Drafts (via Pilot Acme Relay if configured, or local sandbox Gmail)
  *    while enforcing the Option 2A Human Review Status = "Accepted" gate.
@@ -47,7 +47,10 @@ const PILOT_CONFIG = {
   WORKFLOW_MODE: 'Manual',
   AI_CRITIC_ENABLED: false,
   EMAIL_CTA: 'Open to me sending over a quick 1-page example of how we structure this for {{company}}?',
+  PRESET_NEED: 'esg_reporting',
   CUSTOM_BUSINESS_NEEDS: 'Automated Scope 3 emissions reporting, supplier audit evidence collection, and CSRD compliance readiness',
+  WEIGHT_BUSINESS_NEED_FIT: 60,
+  WEIGHT_ICP_FIT: 40,
   PREV_CAMPAIGN_PROP: 'PILOT_PREVIOUS_ACTIVE_CAMPAIGN_ID',
   TABS: {
     DASHBOARD: 'Dashboard',
@@ -256,7 +259,7 @@ function validateRequiredTabs(ss) {
         sheet.appendRow(['Category', 'Setting Key', 'Value', 'Status / Description']);
       }
     } else if (name === PILOT_CONFIG.TABS.REVIEW_QUEUE) {
-      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 50) &&
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 54) &&
           typeof setupReviewQueueTabDropdowns === 'function') {
         setupReviewQueueTabDropdowns(ss);
       } else {
@@ -266,7 +269,7 @@ function validateRequiredTabs(ss) {
         }
       }
     } else if (name === PILOT_CONFIG.TABS.PERSONA_SETTINGS) {
-      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 43) &&
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() !== 30) &&
           typeof setupPersonaMapperSettingsTabDropdowns_ === 'function') {
         setupPersonaMapperSettingsTabDropdowns_(ss);
       } else {
@@ -274,6 +277,21 @@ function validateRequiredTabs(ss) {
         if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
           sheet.appendRow(def.headers);
         }
+      }
+    } else if (name === PILOT_CONFIG.TABS.COMPANY_INTELLIGENCE) {
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() !== 16) &&
+          typeof setupCompanyIntelligenceTabDropdowns === 'function') {
+        setupCompanyIntelligenceTabDropdowns(ss);
+      } else {
+        const def = definitions.find(function(d) { return d.name === name; });
+        if (sheet.getLastRow() === 0 && def && Array.isArray(def.headers) && def.headers.length > 0) {
+          sheet.appendRow(def.headers);
+        }
+      }
+    } else if (name === PILOT_CONFIG.TABS.CAMPAIGN_CONFIG) {
+      if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastRow() > 32) &&
+          typeof setupCampaignConfigurationTab === 'function') {
+        setupCampaignConfigurationTab(ss);
       }
     } else if (name === PILOT_CONFIG.TABS.COMPANY_DATABASE) {
       if ((isNewSheet || sheet.getLastRow() === 0 || sheet.getLastColumn() < 11) &&
@@ -371,11 +389,15 @@ function writePilotDeliverabilityEvents_(ss, config) {
 }
 
 /**
- * Updates "Campaign Configuration" without adding extra rows (preserves locked 38 parameters).
+ * Updates "Campaign Configuration" preserving the 31-parameter schema (with 60/40 weights).
  */
 function updateCampaignConfigurationTab(ss, config) {
   const sheet = ss.getSheetByName(PILOT_CONFIG.TABS.CAMPAIGN_CONFIG);
   if (!sheet) return;
+
+  if (sheet.getLastRow() > 1 && typeof setupCampaignConfigurationTab === 'function') {
+    setupCampaignConfigurationTab(ss);
+  }
 
   const updates = {
     'CAMPAIGN_ID': config.CAMPAIGN_ID,
@@ -405,20 +427,17 @@ function updateCampaignConfigurationTab(ss, config) {
     'SENDER_NAME': config.SENDER_NAME,
     'SENDER_TITLE': config.SENDER_TITLE,
     'SENDER_COMPANY': config.SENDER_COMPANY,
-    'INCLUDE_ESG_OBLIGATIONS': 'TRUE',
-    'INCLUDE_ESG_MATURITY': 'TRUE',
-    'INCLUDE_SUPPLY_CHAIN': 'TRUE',
-    'INCLUDE_SCOPE3': 'TRUE',
-    'INCLUDE_DATA_CHALLENGES': 'TRUE',
-    'INCLUDE_DIGITAL': 'TRUE',
-    'INCLUDE_ESG_GOVERNANCE': 'TRUE',
-    'INCLUDE_TRIGGERS': 'TRUE',
-    'INCLUDE_EVALUATER': 'TRUE',
+    'BUSINESS_NEED_FIT_WEIGHT': Number(config.WEIGHT_BUSINESS_NEED_FIT) || 60,
+    'ICP_FIT_WEIGHT': Number(config.WEIGHT_ICP_FIT) || 40,
     'HUMAN_APPROVAL_REQUIRED': 'TRUE',
     'AUTO_SEND_ENABLED': 'FALSE'
   };
 
-  const integerKeys = ['MAX_COMPANIES', 'EVIDENCE_PERIOD_MONTHS', 'MIN_COMPANY_SCORE', 'MIN_PERSONA_SCORE', 'MIN_EMAIL_PRIORITY_SCORE'];
+  const integerKeys = [
+    'MAX_COMPANIES', 'EVIDENCE_PERIOD_MONTHS', 'MIN_COMPANY_SCORE',
+    'MIN_PERSONA_SCORE', 'MIN_EMAIL_PRIORITY_SCORE',
+    'BUSINESS_NEED_FIT_WEIGHT', 'ICP_FIT_WEIGHT'
+  ];
 
   if (sheet.getLastRow() <= 1) {
     const rows = [['Parameter', 'Configured Value', 'Description']];
@@ -461,16 +480,18 @@ function generatePersonaMapperSettingsRow(ss, config) {
 
   const headers = [
     'Campaign ID','Campaign Name','Persona Mapper Enabled','AI Provider','AI Model','Persona Titles',
-    'Search Keywords','Campaign Focus','Evidence Period Months','Research Depth','Include ESG Reporting Obligations',
-    'Include ESG Reporting Maturity','Include Supply Chain Complexity','Include Scope 3 Exposure','Include Sustainability Data Challenges',
-    'Include Digital Transformation','Include ESG Governance','Include Business Triggers','Include eValuater Solution Fit',
-    'Weight ESG Reporting Relevance','Weight Supply Chain Complexity','Weight Sustainability Data Needs','Weight Digital Transformation Relevance',
-    'Weight Business Triggers','Weight eValuater Solution Fit','Minimum Company Opportunity Score','Minimum Persona Confidence',
+    'Search Keywords','Campaign Focus','Evidence Period Months','Research Depth','Weight Business Need Fit',
+    'Weight ICP Fit','Minimum Company Opportunity Score','Minimum Persona Confidence',
     'Minimum Email Priority Score','Human Approval Required','Auto Send Enabled','Email Priority Weight Company Score',
     'Email Priority Weight Persona Fit','Email Priority Weight Buying Signal','Notes','Max Companies Per Run',
     'Email Verification Provider','Email Verification Endpoint','Email Sender Provider','Email Sender Endpoint',
     'Search Provider','B2B DB Provider','Sender Email','Personas Per Company'
   ];
+
+  if (sheet.getLastRow() > 0 && sheet.getLastColumn() !== headers.length &&
+      typeof setupPersonaMapperSettingsTabDropdowns_ === 'function') {
+    setupPersonaMapperSettingsTabDropdowns_(ss);
+  }
 
   if (sheet.getLastRow() === 0) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
@@ -483,12 +504,6 @@ function generatePersonaMapperSettingsRow(ss, config) {
   } else if (sheet.getLastColumn() < headers.length) {
     if (typeof ensureTrailingHeaders_ === 'function') {
       ensureTrailingHeaders_(sheet, headers);
-    } else {
-      const existingHdrs = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
-      const missingHdrs = headers.filter(function(h) { return existingHdrs.indexOf(h) < 0; });
-      if (missingHdrs.length > 0) {
-        sheet.getRange(1, sheet.getLastColumn() + 1, 1, missingHdrs.length).setValues([missingHdrs]);
-      }
     }
   }
 
@@ -499,42 +514,62 @@ function generatePersonaMapperSettingsRow(ss, config) {
     }
   }
 
-  const row = [
-    config.CAMPAIGN_ID,
-    config.CAMPAIGN_NAME,
-    'TRUE',
-    'GEMINI',
-    'gemini-3.8-flash',
-    'VP of Technology, Head of Engineering, Director of Sustainability, CISO, VP Procurement',
-    'Scope 3, CSRD, AWS Cloud, compliance automation, supplier audits',
-    config.CUSTOM_BUSINESS_NEEDS,
-    12,
-    config.RESEARCH_DEPTH,
-    'TRUE', 'TRUE', 'TRUE', 'TRUE', 'TRUE', 'TRUE', 'TRUE', 'TRUE', 'TRUE',
-    '20%', '15%', '15%', '15%', '20%', '15%',
-    config.MIN_COMPANY_SCORE,
-    config.MIN_PERSONA_SCORE,
-    80,
-    'TRUE',
-    'FALSE',
-    '40%', '35%', '25%',
-    'Automated pilot configuration',
-    config.COMPANY_LIMIT,
-    'ZeroBounce',
-    'https://api.zerobounce.net/v2/validate',
-    'Workspace Gmail (Drafts Only)',
-    '',
-    config.SEARCH_PROVIDER || 'None (AI Grounding Only)',
-    config.B2B_DB_PROVIDER || 'None',
-    config.SENDER_EMAIL || '',
-    2
-  ];
+  const rowValuesByHeader = {
+    'Campaign ID': config.CAMPAIGN_ID,
+    'Campaign Name': config.CAMPAIGN_NAME,
+    'Persona Mapper Enabled': 'TRUE',
+    'AI Provider': 'GEMINI',
+    'AI Model': 'gemini-3.8-flash',
+    'Persona Titles': 'VP of Technology, Head of Engineering, Director of Sustainability, CISO, VP Procurement',
+    'Search Keywords': 'Scope 3, CSRD, AWS Cloud, compliance automation, supplier audits',
+    'Campaign Focus': 'Scope 3 vendor compliance and operational resilience',
+    'Evidence Period Months': 12,
+    'Research Depth': config.RESEARCH_DEPTH,
+    'Weight Business Need Fit': Number(config.WEIGHT_BUSINESS_NEED_FIT) || 60,
+    'Weight ICP Fit': Number(config.WEIGHT_ICP_FIT) || 40,
+    'Minimum Company Opportunity Score': config.MIN_COMPANY_SCORE,
+    'Minimum Persona Confidence': config.MIN_PERSONA_SCORE,
+    'Minimum Email Priority Score': 80,
+    'Human Approval Required': 'TRUE',
+    'Auto Send Enabled': 'FALSE',
+    'Email Priority Weight Company Score': '40%',
+    'Email Priority Weight Persona Fit': '35%',
+    'Email Priority Weight Buying Signal': '25%',
+    'Notes': config.CUSTOM_BUSINESS_NEEDS,
+    'Max Companies Per Run': config.COMPANY_LIMIT,
+    'Email Verification Provider': 'ZeroBounce',
+    'Email Verification Endpoint': 'https://api.zerobounce.net/v2/validate',
+    'Email Sender Provider': 'Workspace Gmail (Drafts Only)',
+    'Email Sender Endpoint': '',
+    'Search Provider': config.SEARCH_PROVIDER || 'None (AI Grounding Only)',
+    'B2B DB Provider': config.B2B_DB_PROVIDER || 'None',
+    'Sender Email': config.SENDER_EMAIL || '',
+    'Personas Per Company': 2
+  };
+
+  const finalHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+  const row = finalHeaders.map(function(h) {
+    return Object.prototype.hasOwnProperty.call(rowValuesByHeader, h) ? rowValuesByHeader[h] : '';
+  });
 
   const targetRow = sheet.getLastRow() + 1;
-  sheet.getRange(targetRow, 9).setNumberFormat('0');
-  sheet.getRange(targetRow, 26, 1, 3).setNumberFormat('0');
-  sheet.getRange(targetRow, 35).setNumberFormat('0');
-  sheet.getRange(targetRow, 43).setNumberFormat('0');
+  [
+    'Evidence Period Months',
+    'Weight Business Need Fit',
+    'Weight ICP Fit',
+    'Minimum Company Opportunity Score',
+    'Minimum Persona Confidence',
+    'Minimum Email Priority Score',
+    'Max Companies Per Run',
+    'Personas Per Company'
+  ].forEach(function(numHdr) {
+    const colIdx = finalHeaders.indexOf(numHdr);
+    if (colIdx >= 0) {
+      sheet.getRange(targetRow, colIdx + 1).setNumberFormat('0');
+    }
+  });
   sheet.getRange(targetRow, 1, 1, row.length).setValues([row]);
 }
 
@@ -561,7 +596,9 @@ function writePilotCampaign(ss, config) {
     campaignFocus: 'Scope 3 vendor compliance and operational resilience',
     searchKeywords: 'Scope 3, CSRD, AWS Cloud, compliance automation, supplier audits',
     customBusinessNeeds: config.CUSTOM_BUSINESS_NEEDS,
-    presetNeed: '',
+    presetNeed: config.PRESET_NEED || '',
+    weightBusinessNeedFit: Number(config.WEIGHT_BUSINESS_NEED_FIT) || 60,
+    weightIcpFit: Number(config.WEIGHT_ICP_FIT) || 40,
     aiProvider: 'GEMINI',
     aiModel: 'gemini-3.8-flash',
     searchProvider: config.SEARCH_PROVIDER || 'None (AI Grounding Only)',
@@ -726,24 +763,15 @@ function getPilotCompaniesData(config) {
       'Country': 'United States',
       'Industry': 'Freight & Logistics',
       'Company Size': '180 employees',
-      'ESG Frameworks': 'CSRD, CDP, GHG Protocol Scope 1-3',
-      'Reporting Obligations': 'Mandatory Tier 1 Scope 3 Reporting',
-      'ESG Reporting Maturity': 'Developing / Spreadsheet-reliant',
-      'Supply Chain Profile': 'Multi-tier supplier & carrier network',
-      'Scope 3 Exposure': 'High (Freight fleet emissions)',
-      'Sustainability Data Needs': 'Automated primary carrier data ingestion',
-      'Digital Transformation Signals': 'Migrated core services to AWS; active modernization sprint',
-      'ESG Governance': 'Director of Sustainability reporting to COO',
-      'Business Triggers': 'Active Trigger: ' + config.CUSTOM_BUSINESS_NEEDS.slice(0, 80),
-      'eValuater Solution Fit': 'High',
-      'Company Opportunity Score': 94,
-      'Company Opportunity': 'Urgent bottleneck: manual evidence collection pulling engineering bandwidth (Client: ' + config.DEPARTMENT + ')',
+      'Business Triggers': 'Published 2026 corporate Scope 3 disclosure citing multi-tier carrier data collection and supplier audit evidence gaps.',
+      'Company Opportunity Score': 92,
+      'Company Opportunity': 'High - Multi-tier fleet emissions disclosure & supplier audit bottleneck',
       'Evidence URLs': 'https://example.com/apex-operations-audit',
       'Evidence Checked Date': dateStr,
       'Verification Status': 'Verified',
       'Human Review Status': 'Accepted',
       'Last Enriched At': nowStr,
-      'Company Score Rationale': 'High alignment with ' + config.DEPARTMENT + ' campaign criteria.'
+      'Company Score Rationale': '[Business Need Fit: 95/100 (60%) + ICP Fit: 88/100 (40%) = 92/100] High alignment with ' + config.DEPARTMENT + ' criteria.'
     },
     {
       'Campaign ID': config.CAMPAIGN_ID,
@@ -753,24 +781,15 @@ function getPilotCompaniesData(config) {
       'Country': 'Canada',
       'Industry': 'Industrial Equipment',
       'Company Size': '140 employees',
-      'ESG Frameworks': 'SEC Climate Disclosure, ISSB',
-      'Reporting Obligations': 'Customer Tier-1 vendor disclosures',
-      'ESG Reporting Maturity': 'Early Stage',
-      'Supply Chain Profile': 'Global Tier-1 vendor network',
-      'Scope 3 Exposure': 'High (Upstream supplier footprint)',
-      'Sustainability Data Needs': 'Automated vendor ESG data collection',
-      'Digital Transformation Signals': 'Deploying continuous CI/CD pipelines',
-      'ESG Governance': 'Head of Compliance & Procurement',
-      'Business Triggers': 'Customer audit deadline causing procurement backlog',
-      'eValuater Solution Fit': 'High',
+      'Business Triggers': 'Customer Tier-1 vendor audit deadline causing procurement and sustainability reporting backlog.',
       'Company Opportunity Score': 88,
-      'Company Opportunity': 'High supplier friction; manual evidence follow-ups delaying release cycles (Automates compliance workflow)',
+      'Company Opportunity': 'High - Tier-1 customer audit deadline driving workflow automation need',
       'Evidence URLs': 'https://example.com/novus-systems-report',
       'Evidence Checked Date': dateStr,
       'Verification Status': 'Verified',
       'Human Review Status': 'Accepted',
       'Last Enriched At': nowStr,
-      'Company Score Rationale': 'Qualified mid-market company matching buying signals.'
+      'Company Score Rationale': '[Business Need Fit: 90/100 (60%) + ICP Fit: 85/100 (40%) = 88/100] Qualified mid-market account matching buying signals.'
     },
     {
       'Campaign ID': config.CAMPAIGN_ID,
@@ -780,31 +799,26 @@ function getPilotCompaniesData(config) {
       'Country': 'United States',
       'Industry': 'Direct Industry Competitor',
       'Company Size': '90 employees',
-      'ESG Frameworks': 'N/A',
-      'Reporting Obligations': 'N/A',
-      'ESG Reporting Maturity': 'N/A',
-      'Supply Chain Profile': 'N/A',
-      'Scope 3 Exposure': 'N/A',
-      'Sustainability Data Needs': 'None',
-      'Digital Transformation Signals': 'Competitor domain detected',
-      'ESG Governance': 'Internal Leadership',
-      'Business Triggers': 'Competitor alert',
-      'eValuater Solution Fit': 'Disqualified - Direct Competitor',
-      'Company Opportunity Score': 30,
-      'Company Opportunity': 'Competitor Organization - Do Not Contact',
+      'Business Triggers': 'Competitor domain detected',
+      'Company Opportunity Score': 0,
+      'Company Opportunity': 'Disqualified - Direct Competitor',
       'Evidence URLs': 'https://competitor-esg.com',
       'Evidence Checked Date': dateStr,
       'Verification Status': 'Verified',
       'Human Review Status': 'Rejected',
       'Last Enriched At': nowStr,
-      'Company Score Rationale': 'Disqualified: Domain listed on competitor suppression list.'
+      'Company Score Rationale': 'Disqualified: Direct Competitor (Domain listed on competitor suppression list).'
     }
   ];
 }
 
 function writePilotCompanyIntelligence(ss, companies) {
   const sheet = ss.getSheetByName(PILOT_CONFIG.TABS.COMPANY_INTELLIGENCE);
-  if (!sheet || sheet.getLastColumn() < 1) return;
+  if (!sheet) return;
+  if (sheet.getLastColumn() !== 16 && typeof setupCompanyIntelligenceTabDropdowns === 'function') {
+    setupCompanyIntelligenceTabDropdowns(ss);
+  }
+  if (sheet.getLastColumn() < 1) return;
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   const rows = companies.map(function(c) { return buildRowFromHeaders(headers, c); });
   const startRow = sheet.getLastRow() + 1;
@@ -1202,14 +1216,24 @@ function processSecurityApprovalAndDrafts(personas, enrichedCompanies, suppressi
         : ((companyCountryMap[p['Company ID']] || '').toLowerCase() === 'united states' ? 'USA (CAN-SPAM)' : 'Unknown'),
       'Lawful Basis / Provenance': String(p['Email Discovery Method'] || '').toLowerCase().indexOf('pattern') >= 0
         ? 'Pattern Match (Corporate Domain)'
-        : 'Public Web Source'
+        : 'Public Web Source',
+      'Sequence Step': 0,
+      'Sequence Status': complianceStatus === 'Passed' ? 'Draft Only (Awaiting Email 1)' : '',
+      'Next Follow-Up Due': '',
+      'Reply / Sequence Note': complianceStatus === 'Passed'
+        ? 'Pilot Email 1 staged — sequence starts after manual send is synced.'
+        : ('Blocked before Email 1: ' + (sendError || suppressionCheck))
     };
   });
 }
 
 function writePilotReviewQueue(ss, queueItems) {
   const sheet = ss.getSheetByName(PILOT_CONFIG.TABS.REVIEW_QUEUE);
-  if (!sheet || sheet.getLastColumn() < 1) return;
+  if (!sheet) return;
+  if (sheet.getLastColumn() < 54 && typeof setupReviewQueueTabDropdowns === 'function') {
+    setupReviewQueueTabDropdowns(ss);
+  }
+  if (sheet.getLastColumn() < 1) return;
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
   const rows = queueItems.map(function(item) { return buildRowFromHeaders(headers, item); });
   const startRow = sheet.getLastRow() + 1;
@@ -1818,20 +1842,17 @@ function resetCampaignConfigurationToStandby_(cfgSheet) {
     'SENDER_NAME': '',
     'SENDER_TITLE': '',
     'SENDER_COMPANY': '',
-    'INCLUDE_ESG_OBLIGATIONS': 'TRUE',
-    'INCLUDE_ESG_MATURITY': 'TRUE',
-    'INCLUDE_SUPPLY_CHAIN': 'TRUE',
-    'INCLUDE_SCOPE3': 'TRUE',
-    'INCLUDE_DATA_CHALLENGES': 'TRUE',
-    'INCLUDE_DIGITAL': 'TRUE',
-    'INCLUDE_ESG_GOVERNANCE': 'TRUE',
-    'INCLUDE_TRIGGERS': 'TRUE',
-    'INCLUDE_EVALUATER': 'TRUE',
+    'BUSINESS_NEED_FIT_WEIGHT': 60,
+    'ICP_FIT_WEIGHT': 40,
     'HUMAN_APPROVAL_REQUIRED': 'TRUE',
     'AUTO_SEND_ENABLED': 'FALSE'
   };
 
-  const integerKeys = ['MAX_COMPANIES', 'EVIDENCE_PERIOD_MONTHS', 'MIN_COMPANY_SCORE', 'MIN_PERSONA_SCORE', 'MIN_EMAIL_PRIORITY_SCORE'];
+  const integerKeys = [
+    'MAX_COMPANIES', 'EVIDENCE_PERIOD_MONTHS', 'MIN_COMPANY_SCORE',
+    'MIN_PERSONA_SCORE', 'MIN_EMAIL_PRIORITY_SCORE',
+    'BUSINESS_NEED_FIT_WEIGHT', 'ICP_FIT_WEIGHT'
+  ];
   const data = cfgSheet.getDataRange().getValues();
 
   for (let r = 1; r < data.length; r++) {
@@ -1923,7 +1944,7 @@ function cleanupPilotDataFromRealSheets() {
   // Step 6: Remove only Pilot rows from Dashboard -> Campaign Performance Rollup (preserve real campaigns)
   cleanupPilotEntriesFromDashboardRollup_(ss, pilotIdsMap);
 
-  // Step 7: Remove any legacy stray GEMINI_MODEL/STATUS rows if Campaign Configuration exceeded 38 params
+  // Step 7: Remove any legacy stray GEMINI_MODEL/STATUS rows if Campaign Configuration exceeded 31 params
   const cfgSheet = ss.getSheetByName(PILOT_CONFIG.TABS.CAMPAIGN_CONFIG);
   let activeCfgId = '';
   let activeCfgDept = '';
@@ -1931,7 +1952,7 @@ function cleanupPilotDataFromRealSheets() {
     const cfgData = cfgSheet.getDataRange().getValues();
     for (let r = cfgData.length - 1; r >= 1; r--) {
       const param = String(cfgData[r][0] || '').trim().toUpperCase();
-      if (cfgData.length > 39 && (param === 'GEMINI_MODEL' || param === 'STATUS')) {
+      if (cfgData.length > 32 && (param === 'GEMINI_MODEL' || param === 'STATUS')) {
         cfgSheet.deleteRow(r + 1);
       }
     }

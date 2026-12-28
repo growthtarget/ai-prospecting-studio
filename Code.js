@@ -10,9 +10,9 @@
  */
 
 /**
- * 39 Core Canonical Header Columns for Persona Mapper Settings (Cols A:AM)
+ * 26 Core Canonical Header Columns for Persona Mapper Settings (Cols A:Z)
  */
-const PERSONA_MAPPER_39_HEADERS = [
+const PERSONA_MAPPER_26_CORE_HEADERS = [
   'Campaign ID',
   'Campaign Name',
   'Persona Mapper Enabled',
@@ -23,21 +23,8 @@ const PERSONA_MAPPER_39_HEADERS = [
   'Campaign Focus',
   'Evidence Period Months',
   'Research Depth',
-  'Include ESG Reporting Obligations',
-  'Include ESG Reporting Maturity',
-  'Include Supply Chain Complexity',
-  'Include Scope 3 Exposure',
-  'Include Sustainability Data Challenges',
-  'Include Digital Transformation',
-  'Include ESG Governance',
-  'Include Business Triggers',
-  'Include eValuater Solution Fit',
-  'Weight ESG Reporting Relevance',
-  'Weight Supply Chain Complexity',
-  'Weight Sustainability Data Needs',
-  'Weight Digital Transformation Relevance',
-  'Weight Business Triggers',
-  'Weight eValuater Solution Fit',
+  'Weight Business Need Fit',
+  'Weight ICP Fit',
   'Minimum Company Opportunity Score',
   'Minimum Persona Confidence',
   'Minimum Email Priority Score',
@@ -55,14 +42,78 @@ const PERSONA_MAPPER_39_HEADERS = [
 ];
 
 /**
- * Extended 43 Header Columns for Persona Mapper Settings (39 Core + 4 Trailing AN:AQ)
+ * Extended 30 Header Columns for Persona Mapper Settings (26 Core + 4 Trailing AA:AD)
  */
-const PERSONA_MAPPER_43_HEADERS = PERSONA_MAPPER_39_HEADERS.concat([
+const PERSONA_MAPPER_30_HEADERS = PERSONA_MAPPER_26_CORE_HEADERS.concat([
   'Search Provider',
   'B2B DB Provider',
   'Sender Email',
   'Personas Per Company'
 ]);
+
+/**
+ * Retired ESG / eValuater JSON keys stripped when re-saving campaigns.
+ */
+const RETIRED_CAMPAIGN_CONFIG_KEYS_ = [
+  'incEsgObligations', 'incEsgMaturity', 'incSupplyChain', 'incScope3',
+  'incDataChallenges', 'incDigital', 'incEsgGovernance', 'incTriggers', 'incEvaluater',
+  'weightEsgReporting', 'weightSupplyChain', 'weightDataChallenges',
+  'weightDigital', 'weightTriggers', 'weightEvaluaterFit'
+];
+
+/**
+ * Validates and normalizes Business Need Fit (%) and ICP Fit (%) weights.
+ * When allowDefaultFallback is true, missing/invalid legacy values resolve to 60 / 40.
+ * When allowDefaultFallback is false (explicit save), values must be 0..100 and total 100.
+ */
+function resolveValidatedCompanyFitWeights_(rawBn, rawIcp, allowDefaultFallback) {
+  function parseRawWeight(v) {
+    if (v === undefined || v === null || v === '') return NaN;
+    if (typeof v === 'number') return isFinite(v) ? v : NaN;
+    const s = String(v).trim();
+    if (!s) return NaN;
+    const n = Number(s.replace(/%$/, '').trim());
+    return isFinite(n) ? n : NaN;
+  }
+
+  const bnProvided = (rawBn !== undefined && rawBn !== null && String(rawBn).trim() !== '');
+  const icpProvided = (rawIcp !== undefined && rawIcp !== null && String(rawIcp).trim() !== '');
+
+  if (!bnProvided && !icpProvided) {
+    return { bn: 60, icp: 40 };
+  }
+
+  if (!bnProvided || !icpProvided) {
+    if (allowDefaultFallback) return { bn: 60, icp: 40 };
+    throw new Error('Both Business Need Fit (%) and ICP Fit (%) must be provided and total 100%.');
+  }
+
+  let bn = parseRawWeight(rawBn);
+  let icp = parseRawWeight(rawIcp);
+  const bnStr = String(rawBn).trim();
+  const icpStr = String(rawIcp).trim();
+
+  if (isFinite(bn) && isFinite(icp) && bn >= 0 && bn <= 1 && icp >= 0 && icp <= 1 &&
+      !bnStr.endsWith('%') && !icpStr.endsWith('%') && Math.abs((bn + icp) - 1) < 0.01) {
+    bn = Math.round(bn * 100);
+    icp = Math.round(icp * 100);
+  }
+
+  if (!isFinite(bn) || bn < 0 || bn > 100) {
+    if (allowDefaultFallback) return { bn: 60, icp: 40 };
+    throw new Error('Business Need Fit (%) must be a number between 0 and 100.');
+  }
+  if (!isFinite(icp) || icp < 0 || icp > 100) {
+    if (allowDefaultFallback) return { bn: 60, icp: 40 };
+    throw new Error('ICP Fit (%) must be a number between 0 and 100.');
+  }
+  if (Math.abs((bn + icp) - 100) > 0.001) {
+    if (allowDefaultFallback) return { bn: 60, icp: 40 };
+    throw new Error('Business Need Fit (%) and ICP Fit (%) must total 100% (got ' + (bn + icp) + '%).');
+  }
+
+  return { bn: bn, icp: icp };
+}
 
 /**
  * Master 28 Canonical Header Columns for Campaigns Tab (LOCKED SCHEMA)
@@ -618,7 +669,7 @@ function getRegisteredClientsList_(ss) {
     }
   }
   if (clients.length > 0) return clients;
-  return hasAnyClientRow ? ['Growth Target'] : ['Growth Target', 'Pilot Acme'];
+  return ['Growth Target'];
 }
 
 /**
@@ -1202,9 +1253,6 @@ function onOpen() {
     .addItem('⏱️ Enable Hourly Deliverability Sync', 'installDeliverabilitySyncTrigger')
     .addSeparator()
     .addItem('❓ Check Spreadsheet Setup', 'runStudioSpreadsheetAudit')
-    .addSeparator()
-    .addItem('🧪 Run Authentic Pilot Pipeline', 'triggerPilotRun')
-    .addItem('🧹 Clean Up Pilot Test Data', 'triggerPilotCleanup')
     .addToUi();
 }
 
@@ -1713,6 +1761,9 @@ function getSidebarInitialData() {
             if (parsed.b2bDbProvider) campaignObj.b2bDbProvider = String(parsed.b2bDbProvider).trim();
             if (parsed.b2bDbEndpoint) campaignObj.b2bDbEndpoint = String(parsed.b2bDbEndpoint).trim();
             if (parsed.personasPerCompany) campaignObj.personasPerCompany = parseSafeCampaignNumeric_(parsed.personasPerCompany) || 2;
+            RETIRED_CAMPAIGN_CONFIG_KEYS_.forEach(function(oldKey) {
+              delete campaignObj[oldKey];
+            });
           } else {
             campaignObj._jsonCorrupt = true;
             campaignObj._jsonError = 'Campaign Config JSON is not a valid JSON object.';
@@ -1773,16 +1824,44 @@ function getSidebarInitialData() {
   if (pSheet && pSheet.getLastRow() > 1) {
     const pData = pSheet.getDataRange().getValues();
     const pHeaders = pData[0].map(function(h) { return normalizeStudioKey(h); });
-    const pSearchCol = pHeaders.indexOf('SEARCHPROVIDER');
-    const pB2bCol = pHeaders.indexOf('B2BDBPROVIDER');
-    const pSenderEmailCol = pHeaders.indexOf('SENDEREMAIL');
-    const pPerCoCol = pHeaders.indexOf('PERSONASPERCOMPANY');
+    const pCol = function(normName, fallbackIdx) {
+      const idx = pHeaders.indexOf(normName);
+      return idx >= 0 ? idx : fallbackIdx;
+    };
+
+    const pIdCol = pCol('CAMPAIGNID', 0);
+    const pNameCol = pCol('CAMPAIGNNAME', 1);
+    const pAiProvCol = pCol('AIPROVIDER', 3);
+    const pAiModCol = pCol('AIMODEL', 4);
+    const pTitlesCol = pCol('PERSONATITLES', 5);
+    const pKeywordsCol = pCol('SEARCHKEYWORDS', 6);
+    const pFocusCol = pCol('CAMPAIGNFOCUS', 7);
+    const pEvCol = pCol('EVIDENCEPERIODMONTHS', 8);
+    const pDepthCol = pCol('RESEARCHDEPTH', 9);
+    const pBnWeightCol = pCol('WEIGHTBUSINESSNEEDFIT', -1);
+    const pIcpWeightCol = pCol('WEIGHTICPFIT', -1);
+    const pMinCompCol = pCol('MINIMUMCOMPANYOPPORTUNITYSCORE', -1);
+    const pMinPersCol = pCol('MINIMUMPERSONACONFIDENCE', -1);
+    const pMinEmailCol = pCol('MINIMUMEMAILPRIORITYSCORE', -1);
+    const pEmailCoWCol = pCol('EMAILPRIORITYWEIGHTCOMPANYSCORE', -1);
+    const pEmailPersWCol = pCol('EMAILPRIORITYWEIGHTPERSONAFIT', -1);
+    const pEmailSigWCol = pCol('EMAILPRIORITYWEIGHTBUYINGSIGNAL', -1);
+    const pNotesCol = pCol('NOTES', -1);
+    const pMaxCoCol = pCol('MAXCOMPANIESPERRUN', -1);
+    const pVerifProvCol = pCol('EMAILVERIFICATIONPROVIDER', -1);
+    const pVerifEndCol = pCol('EMAILVERIFICATIONENDPOINT', -1);
+    const pSendProvCol = pCol('EMAILSENDERPROVIDER', -1);
+    const pSendEndCol = pCol('EMAILSENDERENDPOINT', -1);
+    const pSearchCol = pCol('SEARCHPROVIDER', -1);
+    const pB2bCol = pCol('B2BDBPROVIDER', -1);
+    const pSenderEmailCol = pCol('SENDEREMAIL', -1);
+    const pPerCoCol = pCol('PERSONASPERCOMPANY', -1);
 
     for (let i = 1; i < pData.length; i++) {
-      const cid = String(pData[i][0] || '').trim();
+      const cid = String(pData[i][pIdCol] || '').trim();
       if (!cid) continue;
 
-      const name = String(pData[i][1] || cid).trim();
+      const name = String((pNameCol >= 0 ? pData[i][pNameCol] : '') || cid).trim();
       campaignsMap[cid] = name;
 
       configsMap[cid] = configsMap[cid] || { id: cid, name: name };
@@ -1790,42 +1869,33 @@ function getSidebarInitialData() {
 
       c.id = cid;
       if (!c.name || c.name === cid) c.name = name;
-      c.aiProvider = String(c.aiProvider || pData[i][3] || 'GEMINI');
-      c.aiModel = String(c.aiModel || pData[i][4] || 'gemini-3.8-flash');
-      if (pData[i][5] && !c.titles) c.titles = String(pData[i][5]);
-      if (pData[i][6] && !c.searchKeywords) c.searchKeywords = String(pData[i][6]);
-      if (pData[i][7] && !c.campaignFocus) c.campaignFocus = String(pData[i][7]);
-      c.evidencePeriodMonths = Number(c.evidencePeriodMonths || parseSafeCampaignNumeric_(pData[i][8])) || 12;
-      c.researchDepth = String(c.researchDepth || pData[i][9] || 'Deep Persona');
-      if (c.incEsgObligations === undefined && pData[i][10] !== '') c.incEsgObligations = String(pData[i][10]).toUpperCase() !== 'FALSE';
-      if (c.incEsgMaturity === undefined && pData[i][11] !== '') c.incEsgMaturity = String(pData[i][11]).toUpperCase() !== 'FALSE';
-      if (c.incSupplyChain === undefined && pData[i][12] !== '') c.incSupplyChain = String(pData[i][12]).toUpperCase() !== 'FALSE';
-      if (c.incScope3 === undefined && pData[i][13] !== '') c.incScope3 = String(pData[i][13]).toUpperCase() !== 'FALSE';
-      if (c.incDataChallenges === undefined && pData[i][14] !== '') c.incDataChallenges = String(pData[i][14]).toUpperCase() !== 'FALSE';
-      if (c.incDigital === undefined && pData[i][15] !== '') c.incDigital = String(pData[i][15]).toUpperCase() !== 'FALSE';
-      if (c.incEsgGovernance === undefined && pData[i][16] !== '') c.incEsgGovernance = String(pData[i][16]).toUpperCase() !== 'FALSE';
-      if (c.incTriggers === undefined && pData[i][17] !== '') c.incTriggers = String(pData[i][17]).toUpperCase() !== 'FALSE';
-      if (c.incEvaluater === undefined && pData[i][18] !== '') c.incEvaluater = String(pData[i][18]).toUpperCase() !== 'FALSE';
-      if (!c.weightEsgReporting && pData[i][19]) c.weightEsgReporting = String(pData[i][19]);
-      if (!c.weightSupplyChain && pData[i][20]) c.weightSupplyChain = String(pData[i][20]);
-      if (!c.weightDataChallenges && pData[i][21]) c.weightDataChallenges = String(pData[i][21]);
-      if (!c.weightDigital && pData[i][22]) c.weightDigital = String(pData[i][22]);
-      if (!c.weightTriggers && pData[i][23]) c.weightTriggers = String(pData[i][23]);
-      if (!c.weightEvaluaterFit && pData[i][24]) c.weightEvaluaterFit = String(pData[i][24]);
-      c.minCompanyScore = Number(c.minCompanyScore || parseSafeCampaignNumeric_(pData[i][25])) || 80;
-      c.minPersonaScore = Number(c.minPersonaScore || parseSafeCampaignNumeric_(pData[i][26])) || 85;
-      c.minEmailPriorityScore = Number(c.minEmailPriorityScore || parseSafeCampaignNumeric_(pData[i][27])) || 80;
+      c.aiProvider = String(c.aiProvider || (pAiProvCol >= 0 ? pData[i][pAiProvCol] : '') || 'GEMINI');
+      c.aiModel = String(c.aiModel || (pAiModCol >= 0 ? pData[i][pAiModCol] : '') || 'gemini-3.8-flash');
+      if (pTitlesCol >= 0 && pData[i][pTitlesCol] && !c.titles) c.titles = String(pData[i][pTitlesCol]);
+      if (pKeywordsCol >= 0 && pData[i][pKeywordsCol] && !c.searchKeywords) c.searchKeywords = String(pData[i][pKeywordsCol]);
+      if (pFocusCol >= 0 && pData[i][pFocusCol] && !c.campaignFocus) c.campaignFocus = String(pData[i][pFocusCol]);
+      c.evidencePeriodMonths = Number(c.evidencePeriodMonths || (pEvCol >= 0 ? parseSafeCampaignNumeric_(pData[i][pEvCol]) : 0)) || 12;
+      c.researchDepth = String(c.researchDepth || (pDepthCol >= 0 ? pData[i][pDepthCol] : '') || 'Deep Persona');
+      if (c.weightBusinessNeedFit === undefined && pBnWeightCol >= 0 && pData[i][pBnWeightCol] !== '') {
+        c.weightBusinessNeedFit = pData[i][pBnWeightCol];
+      }
+      if (c.weightIcpFit === undefined && pIcpWeightCol >= 0 && pData[i][pIcpWeightCol] !== '') {
+        c.weightIcpFit = pData[i][pIcpWeightCol];
+      }
+      c.minCompanyScore = Number(c.minCompanyScore || (pMinCompCol >= 0 ? parseSafeCampaignNumeric_(pData[i][pMinCompCol]) : 0)) || 80;
+      c.minPersonaScore = Number(c.minPersonaScore || (pMinPersCol >= 0 ? parseSafeCampaignNumeric_(pData[i][pMinPersCol]) : 0)) || 85;
+      c.minEmailPriorityScore = Number(c.minEmailPriorityScore || (pMinEmailCol >= 0 ? parseSafeCampaignNumeric_(pData[i][pMinEmailCol]) : 0)) || 80;
       c.humanApprovalRequired = true;
       c.autoSendEnabled = false;
-      if (!c.weightEmailCompanyScore && pData[i][30]) c.weightEmailCompanyScore = String(pData[i][30]);
-      if (!c.weightEmailPersonaFit && pData[i][31]) c.weightEmailPersonaFit = String(pData[i][31]);
-      if (!c.weightEmailBuyingSignal && pData[i][32]) c.weightEmailBuyingSignal = String(pData[i][32]);
-      if (pData[i][33] && !c.customBusinessNeeds) c.customBusinessNeeds = String(pData[i][33]);
-      c.limit = Number(c.limit || parseSafeCampaignNumeric_(pData[i][34])) || 5;
-      c.emailVerifier = String(c.emailVerifier || pData[i][35] || 'ZeroBounce');
-      if (pData[i][36] && !c.emailEndpoint) c.emailEndpoint = String(pData[i][36]);
-      c.emailSenderProvider = String(c.emailSenderProvider || pData[i][37] || 'Workspace Gmail (Drafts Only)');
-      if (pData[i][38] && !c.emailSenderEndpoint) c.emailSenderEndpoint = String(pData[i][38]);
+      if (!c.weightEmailCompanyScore && pEmailCoWCol >= 0 && pData[i][pEmailCoWCol]) c.weightEmailCompanyScore = String(pData[i][pEmailCoWCol]);
+      if (!c.weightEmailPersonaFit && pEmailPersWCol >= 0 && pData[i][pEmailPersWCol]) c.weightEmailPersonaFit = String(pData[i][pEmailPersWCol]);
+      if (!c.weightEmailBuyingSignal && pEmailSigWCol >= 0 && pData[i][pEmailSigWCol]) c.weightEmailBuyingSignal = String(pData[i][pEmailSigWCol]);
+      if (pNotesCol >= 0 && pData[i][pNotesCol] && !c.customBusinessNeeds) c.customBusinessNeeds = String(pData[i][pNotesCol]);
+      c.limit = Number(c.limit || (pMaxCoCol >= 0 ? parseSafeCampaignNumeric_(pData[i][pMaxCoCol]) : 0)) || 5;
+      c.emailVerifier = String(c.emailVerifier || (pVerifProvCol >= 0 ? pData[i][pVerifProvCol] : '') || 'ZeroBounce');
+      if (pVerifEndCol >= 0 && pData[i][pVerifEndCol] && !c.emailEndpoint) c.emailEndpoint = String(pData[i][pVerifEndCol]);
+      c.emailSenderProvider = String(c.emailSenderProvider || (pSendProvCol >= 0 ? pData[i][pSendProvCol] : '') || 'Workspace Gmail (Drafts Only)');
+      if (pSendEndCol >= 0 && pData[i][pSendEndCol] && !c.emailSenderEndpoint) c.emailSenderEndpoint = String(pData[i][pSendEndCol]);
       if (pSearchCol >= 0 && pData[i][pSearchCol] && (!c.searchProvider || c.searchProvider === 'None (AI Grounding Only)')) {
         c.searchProvider = String(pData[i][pSearchCol]).trim();
       }
@@ -1857,6 +1927,12 @@ function getSidebarInitialData() {
     if (!c.replyToEmail && (activeConfigDict['REPLYTOEMAIL'] || activeConfigDict['REPLYTO'])) {
       c.replyToEmail = String(activeConfigDict['REPLYTOEMAIL'] || activeConfigDict['REPLYTO']).trim();
     }
+    if (c.weightBusinessNeedFit === undefined && activeConfigDict['BUSINESSNEEDFITWEIGHT'] !== undefined && activeConfigDict['BUSINESSNEEDFITWEIGHT'] !== '') {
+      c.weightBusinessNeedFit = activeConfigDict['BUSINESSNEEDFITWEIGHT'];
+    }
+    if (c.weightIcpFit === undefined && activeConfigDict['ICPFITWEIGHT'] !== undefined && activeConfigDict['ICPFITWEIGHT'] !== '') {
+      c.weightIcpFit = activeConfigDict['ICPFITWEIGHT'];
+    }
   }
 
   for (let cid in configsMap) {
@@ -1866,6 +1942,13 @@ function getSidebarInitialData() {
     configsMap[cid].status = String(configsMap[cid].status || 'Active').trim();
     configsMap[cid].humanApprovalRequired = true;
     configsMap[cid].autoSendEnabled = false;
+    const normFitWeights = resolveValidatedCompanyFitWeights_(
+      configsMap[cid].weightBusinessNeedFit,
+      configsMap[cid].weightIcpFit,
+      true
+    );
+    configsMap[cid].weightBusinessNeedFit = normFitWeights.bn;
+    configsMap[cid].weightIcpFit = normFitWeights.icp;
     configsMap[cid].emailCta = String(configsMap[cid].emailCta || '').trim();
     configsMap[cid].workflowMode = String(configsMap[cid].workflowMode || '').trim().toLowerCase() === 'auto' ? 'Auto' : 'Manual';
     configsMap[cid].aiCriticEnabled = (
@@ -2025,22 +2108,43 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       : (existingJson.replyToEmail || senderEmailVal || '')
   ).trim();
 
-  // Locate Persona Mapper Settings row early so manual Personas Per Company edits are preserved if omitted by caller
+  const rawBnWeight = payload.weightBusinessNeedFit !== undefined
+    ? payload.weightBusinessNeedFit
+    : existingJson.weightBusinessNeedFit;
+  const rawIcpWeight = payload.weightIcpFit !== undefined
+    ? payload.weightIcpFit
+    : existingJson.weightIcpFit;
+  const fitWeights = resolveValidatedCompanyFitWeights_(
+    rawBnWeight,
+    rawIcpWeight,
+    Boolean(isActivationOnly)
+  );
+
+  // Locate & align Persona Mapper Settings early so manual Personas Per Company edits are preserved
   let pSheet = findPersonaMapperSettingsSheet(ss);
   if (!pSheet) pSheet = ss.insertSheet('Persona Mapper Settings');
 
+  if (typeof setupPersonaMapperSettingsTabDropdowns_ === 'function') {
+    const pPreHdrs = pSheet.getLastRow() > 0 && pSheet.getLastColumn() > 0
+      ? pSheet.getRange(1, 1, 1, pSheet.getLastColumn()).getDisplayValues()[0].map(function(h) { return normalizeStudioKey(h); })
+      : [];
+    if (pPreHdrs.length === 0 || pPreHdrs.indexOf('WEIGHTBUSINESSNEEDFIT') < 0 || pPreHdrs.indexOf('INCLUDEESGOBLIGATIONS') >= 0) {
+      setupPersonaMapperSettingsTabDropdowns_(ss);
+    }
+  }
+
   if (pSheet.getLastRow() <= 0) {
-    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_43_HEADERS.length).setValues([PERSONA_MAPPER_43_HEADERS]);
-    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_43_HEADERS.length)
+    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_30_HEADERS.length).setValues([PERSONA_MAPPER_30_HEADERS]);
+    pSheet.getRange(1, 1, 1, PERSONA_MAPPER_30_HEADERS.length)
       .setFontWeight('bold')
       .setFontColor('#174ea6')
       .setBackground('#e8f0fe');
     pSheet.setFrozenRows(1);
   } else if (typeof ensureTrailingHeaders_ === 'function') {
-    ensureTrailingHeaders_(pSheet, PERSONA_MAPPER_43_HEADERS);
+    ensureTrailingHeaders_(pSheet, PERSONA_MAPPER_30_HEADERS);
   } else {
     const curHdrs = pSheet.getRange(1, 1, 1, pSheet.getLastColumn()).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
-    const missHdrs = PERSONA_MAPPER_43_HEADERS.filter(function(h) { return curHdrs.indexOf(h) < 0; });
+    const missHdrs = PERSONA_MAPPER_30_HEADERS.filter(function(h) { return curHdrs.indexOf(h) < 0; });
     if (missHdrs.length > 0) {
       pSheet.getRange(1, pSheet.getLastColumn() + 1, 1, missHdrs.length).setValues([missHdrs]);
     }
@@ -2126,15 +2230,8 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
     ['SENDER_NAME', payload.senderName || '', 'Display name for outreach email signature'],
     ['SENDER_TITLE', payload.senderTitle || '', 'Sender job title for email signature'],
     ['SENDER_COMPANY', payload.senderCompany || '', 'Sender company name for email signature'],
-    ['INCLUDE_ESG_OBLIGATIONS', payload.incEsgObligations !== false ? 'TRUE' : 'FALSE', 'Evaluate CSRD/GRI obligations'],
-    ['INCLUDE_ESG_MATURITY', payload.incEsgMaturity !== false ? 'TRUE' : 'FALSE', 'Evaluate ESG reporting maturity'],
-    ['INCLUDE_SUPPLY_CHAIN', payload.incSupplyChain !== false ? 'TRUE' : 'FALSE', 'Evaluate supply chain complexity'],
-    ['INCLUDE_SCOPE3', payload.incScope3 !== false ? 'TRUE' : 'FALSE', 'Evaluate Scope 3 emissions exposure'],
-    ['INCLUDE_DATA_CHALLENGES', payload.incDataChallenges !== false ? 'TRUE' : 'FALSE', 'Evaluate sustainability data challenges'],
-    ['INCLUDE_DIGITAL', payload.incDigital !== false ? 'TRUE' : 'FALSE', 'Evaluate digital transformation & AI adoption'],
-    ['INCLUDE_ESG_GOVERNANCE', payload.incEsgGovernance !== false ? 'TRUE' : 'FALSE', 'Evaluate ESG board oversight'],
-    ['INCLUDE_TRIGGERS', payload.incTriggers !== false ? 'TRUE' : 'FALSE', 'Evaluate commercial buying triggers'],
-    ['INCLUDE_EVALUATER', payload.incEvaluater !== false ? 'TRUE' : 'FALSE', 'Evaluate eValuater solution fit'],
+    ['BUSINESS_NEED_FIT_WEIGHT', fitWeights.bn, 'Business Need Fit percentage weight (0-100; Business Need + ICP must total 100)'],
+    ['ICP_FIT_WEIGHT', fitWeights.icp, 'ICP Fit percentage weight (0-100; Business Need + ICP must total 100)'],
     ['HUMAN_APPROVAL_REQUIRED', 'TRUE', 'Always enforced: requires Approved status in Prospect Review Queue before dispatch'],
     ['AUTO_SEND_ENABLED', 'FALSE', 'Disabled (manual dispatch only — trigger Drafts/Send from Studio menu)']
   ];
@@ -2142,13 +2239,23 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   const currentConfigRows = configSheet.getLastRow();
   if (currentConfigRows > 0) {
     configSheet.getRange(1, 1, Math.max(currentConfigRows, configRows.length), 3).clearContent();
+    if (currentConfigRows > 1) {
+      configSheet.getRange(2, 2, Math.max(currentConfigRows - 1, configRows.length - 1), 1).clearDataValidations();
+    }
   }
   configSheet.getRange(1, 1, configRows.length, 3).setValues(configRows);
-  configSheet.getRange(1, 1, 1, 3)
-    .setFontWeight('bold')
-    .setFontColor('#174ea6')
-    .setBackground('#e8f0fe');
-  configSheet.setFrozenRows(1);
+  if (currentConfigRows > configRows.length) {
+    configSheet.deleteRows(configRows.length + 1, currentConfigRows - configRows.length);
+  }
+  if (typeof setupCampaignConfigurationTab === 'function') {
+    setupCampaignConfigurationTab(ss);
+  } else {
+    configSheet.getRange(1, 1, 1, 3)
+      .setFontWeight('bold')
+      .setFontColor('#174ea6')
+      .setBackground('#e8f0fe');
+    configSheet.setFrozenRows(1);
+  }
   SpreadsheetApp.flush();
 
   let campSheet = ss.getSheetByName('Campaigns');
@@ -2195,6 +2302,8 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
     const normalizedPayload = Object.assign({}, existingJson, payload, {
       id: campId,
       department: clientOwner,
+      weightBusinessNeedFit: fitWeights.bn,
+      weightIcpFit: fitWeights.icp,
       humanApprovalRequired: true,
       autoSendEnabled: false,
       emailCta: emailCtaVal,
@@ -2207,6 +2316,9 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
       senderEmail: senderEmailVal,
       replyToEmail: replyToEmailVal,
       personasPerCompany: personasPerCompanyVal
+    });
+    RETIRED_CAMPAIGN_CONFIG_KEYS_.forEach(function(oldKey) {
+      delete normalizedPayload[oldKey];
     });
 
     const campMasterRow = [
@@ -2248,55 +2360,62 @@ function studioDirectSaveCampaignPipeline(payload, isActivationOnly) {
   }
 
   if (!isActivationOnly || !pFound) {
-    const pRow = [
-      campId,
-      campName,
-      'TRUE',
-      payload.aiProvider || 'GEMINI',
-      payload.aiModel || 'gemini-3.8-flash',
-      payload.titles || '',
-      payload.searchKeywords || '',
-      payload.campaignFocus || '',
-      Number(payload.evidencePeriodMonths) || 12,
-      payload.researchDepth || 'Deep Persona',
-      payload.incEsgObligations !== false ? 'TRUE' : 'FALSE',
-      payload.incEsgMaturity !== false ? 'TRUE' : 'FALSE',
-      payload.incSupplyChain !== false ? 'TRUE' : 'FALSE',
-      payload.incScope3 !== false ? 'TRUE' : 'FALSE',
-      payload.incDataChallenges !== false ? 'TRUE' : 'FALSE',
-      payload.incDigital !== false ? 'TRUE' : 'FALSE',
-      payload.incEsgGovernance !== false ? 'TRUE' : 'FALSE',
-      payload.incTriggers !== false ? 'TRUE' : 'FALSE',
-      payload.incEvaluater !== false ? 'TRUE' : 'FALSE',
-      payload.weightEsgReporting || '20%',
-      payload.weightSupplyChain || '15%',
-      payload.weightDataChallenges || '15%',
-      payload.weightDigital || '15%',
-      payload.weightTriggers || '20%',
-      payload.weightEvaluaterFit || '15%',
-      Number(payload.minCompanyScore) || 80,
-      Number(payload.minPersonaScore) || 85,
-      Number(payload.minEmailPriorityScore) || 80,
-      'TRUE',
-      'FALSE',
-      payload.weightEmailCompanyScore || '40%',
-      payload.weightEmailPersonaFit || '35%',
-      payload.weightEmailBuyingSignal || '25%',
-      payload.customBusinessNeeds || '',
-      maxCompaniesPerRunVal,
-      payload.emailVerifier || 'ZeroBounce',
-      payload.emailEndpoint || '',
-      payload.emailSenderProvider || 'Workspace Gmail (Drafts Only)',
-      payload.emailSenderEndpoint || '',
-      searchProvider,
-      b2bDbProvider,
-      senderEmailVal,
-      personasPerCompanyVal
-    ];
+    const pRowValuesByNormHeader = {
+      'CAMPAIGNID': campId,
+      'CAMPAIGNNAME': campName,
+      'PERSONAMAPPERENABLED': 'TRUE',
+      'AIPROVIDER': payload.aiProvider || 'GEMINI',
+      'AIMODEL': payload.aiModel || 'gemini-3.8-flash',
+      'PERSONATITLES': payload.titles || '',
+      'SEARCHKEYWORDS': payload.searchKeywords || '',
+      'CAMPAIGNFOCUS': payload.campaignFocus || '',
+      'EVIDENCEPERIODMONTHS': Number(payload.evidencePeriodMonths) || 12,
+      'RESEARCHDEPTH': payload.researchDepth || 'Deep Persona',
+      'WEIGHTBUSINESSNEEDFIT': fitWeights.bn,
+      'WEIGHTICPFIT': fitWeights.icp,
+      'MINIMUMCOMPANYOPPORTUNITYSCORE': Number(payload.minCompanyScore) || 80,
+      'MINIMUMPERSONACONFIDENCE': Number(payload.minPersonaScore) || 85,
+      'MINIMUMEMAILPRIORITYSCORE': Number(payload.minEmailPriorityScore) || 80,
+      'HUMANAPPROVALREQUIRED': 'TRUE',
+      'AUTOSENDENABLED': 'FALSE',
+      'EMAILPRIORITYWEIGHTCOMPANYSCORE': payload.weightEmailCompanyScore || '40%',
+      'EMAILPRIORITYWEIGHTPERSONAFIT': payload.weightEmailPersonaFit || '35%',
+      'EMAILPRIORITYWEIGHTBUYINGSIGNAL': payload.weightEmailBuyingSignal || '25%',
+      'NOTES': payload.customBusinessNeeds || '',
+      'MAXCOMPANIESPERRUN': maxCompaniesPerRunVal,
+      'EMAILVERIFICATIONPROVIDER': payload.emailVerifier || 'ZeroBounce',
+      'EMAILVERIFICATIONENDPOINT': payload.emailEndpoint || '',
+      'EMAILSENDERPROVIDER': payload.emailSenderProvider || 'Workspace Gmail (Drafts Only)',
+      'EMAILSENDERENDPOINT': payload.emailSenderEndpoint || '',
+      'SEARCHPROVIDER': searchProvider,
+      'B2BDBPROVIDER': b2bDbProvider,
+      'SENDEREMAIL': senderEmailVal,
+      'PERSONASPERCOMPANY': personasPerCompanyVal
+    };
 
-    pSheet.getRange(pTargetRow, 26, 1, 3).setNumberFormat('0');
-    pSheet.getRange(pTargetRow, 35).setNumberFormat('0');
-    pSheet.getRange(pTargetRow, 43).setNumberFormat('0');
+    const pFinalNormHeaders = pSheet.getRange(1, 1, 1, pSheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+      return normalizeStudioKey(h);
+    });
+    const pRow = pFinalNormHeaders.map(function(nh) {
+      return Object.prototype.hasOwnProperty.call(pRowValuesByNormHeader, nh) ? pRowValuesByNormHeader[nh] : '';
+    });
+
+    [
+      'EVIDENCEPERIODMONTHS',
+      'WEIGHTBUSINESSNEEDFIT',
+      'WEIGHTICPFIT',
+      'MINIMUMCOMPANYOPPORTUNITYSCORE',
+      'MINIMUMPERSONACONFIDENCE',
+      'MINIMUMEMAILPRIORITYSCORE',
+      'MAXCOMPANIESPERRUN',
+      'PERSONASPERCOMPANY'
+    ].forEach(function(numNormKey) {
+      const idx = pFinalNormHeaders.indexOf(numNormKey);
+      if (idx >= 0) {
+        pSheet.getRange(pTargetRow, idx + 1).setNumberFormat('0');
+      }
+    });
+
     pSheet.getRange(pTargetRow, 1, 1, pRow.length).setValues([pRow]);
     SpreadsheetApp.flush();
   }
@@ -2783,10 +2902,11 @@ function ensureCompanyDatabaseCampaignIdColumn_(sheet) {
 
     const lastRow = sheet.getLastRow();
     if (lastRow >= 2) {
+      const fallbackCid = getStudioActiveCampaignId_() || 'UNASSIGNED';
       const colJVals = sheet.getRange(2, 10, lastRow - 1, 1).getValues();
       for (let r = 0; r < colJVals.length; r++) {
         if (!colJVals[r][0]) {
-          sheet.getRange(r + 2, 10).setValue('PILOT-CMP-001');
+          sheet.getRange(r + 2, 10).setValue(fallbackCid);
         }
       }
     }
@@ -3000,16 +3120,15 @@ function executeMasterPersonaMapperSync() {
     { allowExplicitClientWhenUnregistered: true }
   );
 
-  function parseConfigBool(rawVal, fallbackBool) {
-    if (rawVal === undefined || rawVal === null || rawVal === '') {
-      return fallbackBool !== false;
-    }
-    if (typeof rawVal === 'boolean') return rawVal;
-    const s = String(rawVal).trim().toUpperCase();
-    if (s === 'FALSE' || s === 'NO' || s === '0' || s === 'DISABLED') return false;
-    if (s === 'TRUE' || s === 'YES' || s === '1' || s === 'ENABLED') return true;
-    return fallbackBool !== false;
-  }
+  const fitWeights = resolveValidatedCompanyFitWeights_(
+    dict['BUSINESSNEEDFITWEIGHT'] !== undefined && dict['BUSINESSNEEDFITWEIGHT'] !== ''
+      ? dict['BUSINESSNEEDFITWEIGHT']
+      : savedExt.weightBusinessNeedFit,
+    dict['ICPFITWEIGHT'] !== undefined && dict['ICPFITWEIGHT'] !== ''
+      ? dict['ICPFITWEIGHT']
+      : savedExt.weightIcpFit,
+    false
+  );
 
   const payload = {
     id: cid,
@@ -3029,21 +3148,8 @@ function executeMasterPersonaMapperSync() {
     searchKeywords: String(dict['SEARCHKEYWORDS'] || ''),
     presetNeed: savedExt.presetNeed || '',
     customBusinessNeeds: String(dict['CUSTOMBUSINESSNEEDS'] || ''),
-    incEsgObligations: parseConfigBool(dict['INCLUDEESGOBLIGATIONS'], savedExt.incEsgObligations),
-    incEsgMaturity: parseConfigBool(dict['INCLUDEESGMATURITY'], savedExt.incEsgMaturity),
-    incSupplyChain: parseConfigBool(dict['INCLUDESUPPLYCHAIN'], savedExt.incSupplyChain),
-    incScope3: parseConfigBool(dict['INCLUDESCOPE3'], savedExt.incScope3),
-    incDataChallenges: parseConfigBool(dict['INCLUDEDATACHALLENGES'], savedExt.incDataChallenges),
-    incDigital: parseConfigBool(dict['INCLUDEDIGITAL'], savedExt.incDigital),
-    incEsgGovernance: parseConfigBool(dict['INCLUDEESGGOVERNANCE'], savedExt.incEsgGovernance),
-    incTriggers: parseConfigBool(dict['INCLUDETRIGGERS'], savedExt.incTriggers),
-    incEvaluater: parseConfigBool(dict['INCLUDEEVALUATER'], savedExt.incEvaluater),
-    weightEsgReporting: savedExt.weightEsgReporting || '20%',
-    weightSupplyChain: savedExt.weightSupplyChain || '15%',
-    weightDataChallenges: savedExt.weightDataChallenges || '15%',
-    weightDigital: savedExt.weightDigital || '15%',
-    weightTriggers: savedExt.weightTriggers || '20%',
-    weightEvaluaterFit: savedExt.weightEvaluaterFit || '15%',
+    weightBusinessNeedFit: fitWeights.bn,
+    weightIcpFit: fitWeights.icp,
     weightEmailCompanyScore: savedExt.weightEmailCompanyScore || '40%',
     weightEmailPersonaFit: savedExt.weightEmailPersonaFit || '35%',
     weightEmailBuyingSignal: savedExt.weightEmailBuyingSignal || '25%',
@@ -3619,7 +3725,7 @@ function updateSelectedCompanyStatus_(targetStateInput) {
   const compIdCol = resolveCompCol(['Company ID'], sheetName === 'Company Database' ? 1 : 3);
   const compNameCol = resolveCompCol(['Company Name'], sheetName === 'Company Database' ? 2 : 4);
   const dbStatusCol = resolveCompCol(['Status', 'Qualification Result'], sheetName === 'Company Database' ? 9 : 0);
-  const intelHumanCol = resolveCompCol(['Human Review Status'], sheetName === 'Company Intelligence' ? 23 : 0);
+  const intelHumanCol = resolveCompCol(['Human Review Status'], sheetName === 'Company Intelligence' ? 14 : 0);
 
   if (sheetName === 'Company Database' && dbStatusCol <= 0) {
     throw new Error('Could not locate "Status" column in Company Database.');
@@ -4219,21 +4325,7 @@ function updateSelectedProspectStatus(statusText) {
   ss.toast(toastMsg, 'Status Updated', 4);
 }
 
-function triggerPilotRun() {
-  if (typeof runPilotOnRealSheets === 'function') {
-    runPilotOnRealSheets();
-  } else {
-    Logger.log('runPilotOnRealSheets() function not found in PilotSandboxRunner.gs.');
-  }
-}
-
-function triggerPilotCleanup() {
-  if (typeof cleanupPilotDataFromRealSheets === 'function') {
-    cleanupPilotDataFromRealSheets();
-  } else {
-    Logger.log('cleanupPilotDataFromRealSheets() function not found in PilotSandboxRunner.gs.');
-  }
-}
+// Retired PilotSandboxRunner menu wrappers removed.
 
 function triggerSetupAllDropdowns() {
   if (typeof setupAllSheetsAndDropdowns === 'function') {

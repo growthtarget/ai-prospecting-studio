@@ -595,12 +595,13 @@ function runOfflineSampleChecks() {
     const coGreen = classifyCompanyAutoTriageRow_({
       dbStatus: 'Qualified',
       verificationStatus: 'Verified',
-      solutionFit: 'High',
+      companyOpportunity: 'High',
+      rationale: '[Business Need Fit: 88/100 (60%) + ICP Fit: 88/100 (40%) = 88/100] Not a direct competitor — strong fit.',
       score: 88,
       country: 'Canada',
       industry: 'Energy'
     }, 80);
-    assert(coGreen.lane === 'green' && coGreen.humanStatus === 'Accepted' && coGreen.dbStatus === 'Qualified', 'Company Auto-Triage approves Green qualified/verified account');
+    assert(coGreen.lane === 'green' && coGreen.humanStatus === 'Accepted' && coGreen.dbStatus === 'Qualified', 'Company Auto-Triage approves Green account and ignores "Not a direct competitor" wording');
 
     const coYellowNeedsRev = classifyCompanyAutoTriageRow_({
       dbStatus: 'Needs Review',
@@ -650,12 +651,33 @@ function runOfflineSampleChecks() {
     const coRedCompetitor = classifyCompanyAutoTriageRow_({
       dbStatus: 'Qualified',
       verificationStatus: 'Verified',
-      solutionFit: 'Disqualified - Direct Competitor',
+      companyOpportunity: 'Disqualified - Direct Competitor',
       score: 95,
       country: 'Canada',
       industry: 'Energy'
     }, 80);
-    assert(coRedCompetitor.lane === 'red' && coRedCompetitor.humanStatus === 'Rejected' && coRedCompetitor.dbStatus === 'Disqualified', 'Company Auto-Triage rejects Direct Competitor into Red');
+    assert(coRedCompetitor.lane === 'red' && coRedCompetitor.humanStatus === 'Rejected' && coRedCompetitor.dbStatus === 'Disqualified', 'Company Auto-Triage rejects Direct Competitor (Company Opportunity) into Red');
+
+    const coRedCompetitorFlag = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      isDirectCompetitor: true,
+      score: 95,
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coRedCompetitorFlag.lane === 'red' && coRedCompetitorFlag.humanStatus === 'Rejected', 'Company Auto-Triage rejects isDirectCompetitor=true into Red');
+
+    const coRedCompetitorRat = classifyCompanyAutoTriageRow_({
+      dbStatus: 'Qualified',
+      verificationStatus: 'Verified',
+      companyOpportunity: 'High',
+      rationale: 'Disqualified: Direct Competitor.',
+      score: 95,
+      country: 'Canada',
+      industry: 'Energy'
+    }, 80);
+    assert(coRedCompetitorRat.lane === 'red' && coRedCompetitorRat.humanStatus === 'Rejected', 'Company Auto-Triage rejects Disqualified: Direct Competitor rationale into Red');
 
     const coRedLowScore = classifyCompanyAutoTriageRow_({
       dbStatus: 'Qualified',
@@ -731,7 +753,299 @@ function runOfflineSampleChecks() {
     assert(pRedInvalid.lane === 'red' && pRedInvalid.reviewStatus === 'Rejected' && pRedInvalid.sendStatus === 'Suppressed - Not Sent', 'Persona Auto-Triage rejects invalid/suppressed email into Red');
   }
 
-  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation & Provider Bypasses.';
+  // 10. Test Stage 1: Cleaned Schemas, 60/40 Weights, Shared JS Scoring & Email 1 Path A/B
+  if (typeof APP_CONFIG === 'object' && Array.isArray(APP_CONFIG.sheetDefinitions)) {
+    const intelDef = APP_CONFIG.sheetDefinitions.find(function(d) { return d.name === 'Company Intelligence'; });
+    const pmSetDef = APP_CONFIG.sheetDefinitions.find(function(d) { return d.name === 'Persona Mapper Settings'; });
+    assert(intelDef && intelDef.headers.length === 16, 'Config.js Company Intelligence schema has 16 cleaned columns');
+    assert(
+      intelDef &&
+      intelDef.headers.indexOf('Business Triggers') >= 0 &&
+      intelDef.headers.indexOf('ESG Frameworks') < 0 &&
+      intelDef.headers.indexOf('Supply Chain Profile') < 0 &&
+      intelDef.headers.indexOf('Digital Transformation Signals') < 0 &&
+      intelDef.headers.indexOf('eValuater Solution Fit') < 0,
+      'Config.js Company Intelligence removes all 9 retired ESG/Supply Chain/Digital/eValuater columns'
+    );
+    assert(pmSetDef && pmSetDef.headers.length === 30, 'Config.js Persona Mapper Settings schema has 30 cleaned columns');
+    assert(
+      pmSetDef &&
+      pmSetDef.headers.indexOf('Weight Business Need Fit') >= 0 &&
+      pmSetDef.headers.indexOf('Weight ICP Fit') >= 0 &&
+      pmSetDef.headers.every(function(h) { return h.indexOf('Include ') !== 0; }) &&
+      pmSetDef.headers.indexOf('Weight ESG Reporting Relevance') < 0 &&
+      pmSetDef.headers.indexOf('Weight eValuater Solution Fit') < 0,
+      'Config.js Persona Mapper Settings replaces retired Include/Weight columns with Business Need Fit & ICP Fit'
+    );
+  }
+
+  if (typeof PERSONA_MAPPER_HEADERS_ === 'object') {
+    assert(PERSONA_MAPPER_HEADERS_.companies.length === 16, 'PersonaMapper.js companies header list has 16 columns');
+    assert(PERSONA_MAPPER_HEADERS_.settings.length === 30, 'PersonaMapper.js settings header list has 30 columns');
+  }
+  if (typeof PERSONA_MAPPER_30_HEADERS !== 'undefined') {
+    assert(PERSONA_MAPPER_30_HEADERS.length === 30, 'Code.js PERSONA_MAPPER_30_HEADERS has 30 columns');
+  }
+
+  if (typeof resolveValidatedCompanyFitWeights_ === 'function') {
+    const defW = resolveValidatedCompanyFitWeights_(undefined, undefined, true);
+    assert(defW.bn === 60 && defW.icp === 40, 'Missing weights default to 60/40');
+    const emptyStrict = resolveValidatedCompanyFitWeights_('', '', false);
+    assert(emptyStrict.bn === 60 && emptyStrict.icp === 40, 'Empty pair defaults cleanly to 60/40');
+    const customW = resolveValidatedCompanyFitWeights_(70, 30, false);
+    assert(customW.bn === 70 && customW.icp === 30, 'Valid 70/30 weights accepted');
+    const zeroHundredW = resolveValidatedCompanyFitWeights_(0, 100, false);
+    assert(zeroHundredW.bn === 0 && zeroHundredW.icp === 100, 'Boundary 0/100 weights accepted');
+    const oneNinetyNineW = resolveValidatedCompanyFitWeights_(1, 99, false);
+    assert(oneNinetyNineW.bn === 1 && oneNinetyNineW.icp === 99, 'Boundary 1/99 weights are not mis-scaled');
+    const legacyDecW = resolveValidatedCompanyFitWeights_(0.6, 0.4, false);
+    assert(legacyDecW.bn === 60 && legacyDecW.icp === 40, 'Legacy 0.6/0.4 decimal weights normalize to 60/40');
+    const pctStrW = resolveValidatedCompanyFitWeights_('75%', '25%', false);
+    assert(pctStrW.bn === 75 && pctStrW.icp === 25, 'Percent string weights normalize to 75/25');
+    const badFallback = resolveValidatedCompanyFitWeights_(60, 50, true);
+    assert(badFallback.bn === 60 && badFallback.icp === 40, 'Invalid legacy pair falls back to 60/40 when allowed');
+
+    let threwBadSum = false;
+    try { resolveValidatedCompanyFitWeights_(60, 50, false); } catch (e) { threwBadSum = true; }
+    assert(threwBadSum === true, 'Strict save rejects weights not summing to 100%');
+
+    let threwOutOfRange = false;
+    try { resolveValidatedCompanyFitWeights_(-5, 105, false); } catch (e) { threwOutOfRange = true; }
+    assert(threwOutOfRange === true, 'Strict save rejects negative or >100% weights');
+
+    let threwHalfMissing = false;
+    try { resolveValidatedCompanyFitWeights_(60, '', false); } catch (e) { threwHalfMissing = true; }
+    assert(threwHalfMissing === true, 'Strict save rejects half-empty weight pair');
+  }
+
+  if (typeof computeSharedCompanyOpportunityScore_ === 'function' && typeof scoreCompanyOpportunity_ === 'function') {
+    const sc6040 = computeSharedCompanyOpportunityScore_(90, 80, {}, {});
+    assert(
+      sc6040.valid === true && sc6040.score === 86 && sc6040.label === 'High' &&
+      sc6040.breakdown === 'Business Need Fit: 90/100 (60%) + ICP Fit: 80/100 (40%) = 86/100',
+      'Shared JS scorer calculates 90/80 at default 60/40 = 86 with audit breakdown'
+    );
+    const sc7030 = computeSharedCompanyOpportunityScore_(90, 80, { weightBusinessNeedFit: 70, weightIcpFit: 30 }, {});
+    const pm7030 = scoreCompanyOpportunity_(
+      { businessNeedFitScore: 90, icpFitScore: 80, scoreRationale: 'Verified filing' },
+      { 'Weight Business Need Fit': 70, 'Weight ICP Fit': 30 }
+    );
+    assert(
+      sc7030.score === 87 && pm7030.score === sc7030.score &&
+      pm7030.rationale.indexOf('Business Need Fit: 90/100 (70%) + ICP Fit: 80/100 (30%) = 87/100') >= 0,
+      'CompanyDiscovery and PersonaMapper produce identical weighted score (87) & breakdown'
+    );
+    const scComp = computeSharedCompanyOpportunityScore_(95, 95, { weightBusinessNeedFit: 60, weightIcpFit: 40 }, { isDirectCompetitor: true });
+    assert(scComp.score === 0 && scComp.label === 'Disqualified - Direct Competitor', 'Shared JS scorer marks direct competitor 0 / Disqualified');
+    const scMissing = computeSharedCompanyOpportunityScore_(undefined, 85, {}, {});
+    assert(scMissing.valid === false && scMissing.score === null, 'Shared JS scorer rejects missing component score');
+  }
+
+  if (typeof hasUsableEvidenceForEmail_ === 'function' && typeof makeEmailQueueRecord_ === 'function') {
+    const companyA = {
+      'Company ID': 'CO-A',
+      'Company Name': 'Apex Solar Corp',
+      'Industry': 'Energy',
+      'Country': 'Canada',
+      'Business Triggers': 'Published 2026 CSRD readiness plan',
+      'Evidence URLs': 'https://apexsolar.com/esg',
+      'Verification Status': 'Verified'
+    };
+    const personaA = {
+      name: 'Elena Vance',
+      title: 'VP Sustainability',
+      personaType: 'Economic Buyer',
+      signal: 'Led CSRD readiness announcement',
+      evidenceUrl: 'https://apexsolar.com/esg',
+      buyingSignal: 'Active',
+      personalizedHook: 'Noticed your 2026 CSRD readiness plan.',
+      draftSubject: 'CSRD readiness at Apex Solar',
+      draftEmail: 'Hi Elena,\n\nSaw Apex Solar published its 2026 CSRD readiness plan.\n\nOpen to a 1-page example?'
+    };
+    const snipsA = ['• Published 2026 CSRD readiness plan (Source: https://apexsolar.com/esg)'];
+    assert(hasUsableEvidenceForEmail_(companyA, snipsA, personaA) === true, 'Path A detects usable cited company evidence');
+
+    const queueA = makeEmailQueueRecord_(
+      companyA,
+      personaA,
+      { score: 86, label: 'High' },
+      90,
+      ['https://apexsolar.com/esg'],
+      { businessEmail: 'elena@apexsolar.com', emailDomain: 'apexsolar.com', emailSourceUrl: 'https://apexsolar.com/esg', emailDiscoveryMethod: 'Published', emailVerificationStatus: 'valid', emailVerificationDate: '2026-12-27', emailVerificationProvider: 'ZeroBounce', emailIdentityConfidence: 'High', emailVerificationNotes: 'valid' },
+      { 'Campaign ID': 'CMP-TEST-1', 'Campaign Name': 'Test Campaign', 'Department': 'Growth Target', 'Sender Name': 'Alex Mercer', 'Sender Title': 'Solutions Consultant', 'Sender Company': 'Growth Target', 'Campaign Focus': 'ESG data management', 'Email CTA': '' },
+      { domains: [], emails: [] },
+      null,
+      snipsA
+    );
+    assert(queueA['Draft Subject'] === 'CSRD readiness at Apex Solar' && queueA['Personalized Hook'] === 'Noticed your 2026 CSRD readiness plan.', 'Path A retains evidence-grounded Subject & Hook');
+
+    const companyB = {
+      'Company ID': 'CO-B',
+      'Company Name': 'Beta Logistics Inc',
+      'Industry': 'Freight & Logistics',
+      'Country': 'United States',
+      'Business Triggers': 'Not found',
+      'Evidence URLs': '',
+      'Verification Status': 'Needs review'
+    };
+    const personaB = {
+      name: 'Marcus Chen',
+      title: 'Director of Operations',
+      personaType: 'Key Decision Maker',
+      signal: 'Not found',
+      evidenceUrl: '',
+      buyingSignal: 'Relevant',
+      personalizedHook: 'Speculative hook should be dropped',
+      draftSubject: 'Invented trigger subject',
+      draftEmail: 'Invented company-specific claim body'
+    };
+    assert(hasUsableEvidenceForEmail_(companyB, [], personaB) === false, 'Path B detects absence of usable company-specific or persona evidence');
+
+    const queueB = makeEmailQueueRecord_(
+      companyB,
+      personaB,
+      { score: 80, label: 'High' },
+      88,
+      [],
+      { businessEmail: 'marcus@betalogistics.com', emailDomain: 'betalogistics.com', emailSourceUrl: '', emailDiscoveryMethod: 'Pattern Match', emailVerificationStatus: 'valid', emailVerificationDate: '2026-12-27', emailVerificationProvider: 'ZeroBounce', emailIdentityConfidence: 'High', emailVerificationNotes: 'valid' },
+      { 'Campaign ID': 'CMP-TEST-1', 'Campaign Name': 'Test Campaign', 'Department': 'Growth Target', 'Sender Name': 'Alex Mercer', 'Sender Title': 'Solutions Consultant', 'Sender Company': '', 'Campaign Focus': 'automated compliance workflows', 'Custom Business Needs': '- Reducing manual spreadsheet follow-ups', 'Email CTA': 'Worth a brief 2-minute overview for {{company}}?' },
+      { domains: [], emails: [] },
+      null,
+      []
+    );
+    assert(queueB['Personalized Hook'] === '', 'Path B clears speculative Personalized Hook');
+    assert(queueB['Draft Subject'].indexOf('Invented trigger') < 0 && queueB['Draft Email'].indexOf('Invented company-specific') < 0, 'Path B replaces speculative AI draft with generic campaign Email 1');
+    assert(queueB['Draft Email'].indexOf('Growth Target') >= 0 && queueB['Draft Email'].indexOf('eValuater') < 0 && queueB['Draft Email'].indexOf('Not found') < 0, 'Path B uses clean Growth Target framing with zero eValuater/Not found leaks');
+    assert(queueB['Draft Email'].indexOf('Worth a brief 2-minute overview for Beta Logistics Inc?') >= 0 && queueB['Send Status'] === 'Queued', 'Path B expands campaign CTA and keeps Email 1 Queued/Draft-Only');
+
+    const companyC = { 'Company ID': 'CO-C', 'Company Name': 'Gamma Mfg', 'Industry': 'Manufacturing', 'Business Triggers': 'Not found', 'Evidence URLs': '' };
+    const personaC = { name: 'Dana Park', title: 'IT Architect', personaType: 'Technical Evaluator', signal: 'Spoke on ERP migration panel', evidenceUrl: 'https://conference.example.org/speakers/dana-park' };
+    assert(hasUsableEvidenceForEmail_(companyC, [], personaC) === true, 'Path A accepts grounded persona signal + Evidence URL even if company triggers are Not found');
+  }
+
+  // 11. Test Stage 2: 54-Col Queue Sequence Schema, Reply Classifier (OOO vs. Human) & Follow-Up Drafts
+  const expectedSeqHeaders = ['Sequence Step', 'Sequence Status', 'Next Follow-Up Due', 'Reply / Sequence Note'];
+  if (typeof APP_CONFIG === 'object' && Array.isArray(APP_CONFIG.sheetDefinitions)) {
+    const qDef = APP_CONFIG.sheetDefinitions.find(function(d) { return d.name === 'Prospect Review Queue'; });
+    assert(
+      qDef && qDef.headers.length === 54 &&
+      expectedSeqHeaders.every(function(h, idx) { return qDef.headers[50 + idx] === h; }),
+      'Config.js Prospect Review Queue schema has 54 columns ending with AY:BB sequence headers'
+    );
+  }
+  if (typeof PERSONA_MAPPER_HEADERS_ === 'object' && Array.isArray(PERSONA_MAPPER_HEADERS_.queue)) {
+    assert(
+      PERSONA_MAPPER_HEADERS_.queue.length === 54 &&
+      expectedSeqHeaders.every(function(h, idx) { return PERSONA_MAPPER_HEADERS_.queue[50 + idx] === h; }),
+      'PersonaMapper.js queue header list matches 54-column sequence layout'
+    );
+  }
+
+  if (typeof addBusinessDaysIso_ === 'function') {
+    assert(addBusinessDaysIso_(new Date('2026-12-27T12:00:00Z'), 5, null) === '2027-01-01', '5 business days after Sun 2026-12-27 = 2027-01-01');
+    assert(addBusinessDaysIso_(new Date('2026-12-28T12:00:00Z'), 7, null) === '2027-01-06', '7 business days after Mon 2026-12-28 = 2027-01-06');
+  }
+
+  if (typeof classifyReplyForSequence_ === 'function') {
+    const dougOoo = classifyReplyForSequence_(
+      'Reply received: Automatic reply: EcoVadis Silver & X-Rite supplier ESG data',
+      '',
+      new Date('2026-12-27T12:00:00Z'),
+      null
+    );
+    assert(
+      dougOoo.category === 'ooo' &&
+      dougOoo.seqStatus === 'Paused (Out of Office)' &&
+      dougOoo.stopPermanently === false &&
+      dougOoo.notifyUser === false &&
+      dougOoo.nextDueIso === '2027-01-03',
+      'Doug Dang Automatic reply classifies as Paused (Out of Office) until 2027-01-03 without escalating'
+    );
+
+    const oooWithDate = classifyReplyForSequence_(
+      'Out of office until Jan 5, 2027',
+      'I am out of office until Jan 5, 2027.',
+      new Date('2026-12-27T12:00:00Z'),
+      null
+    );
+    assert(
+      oooWithDate.category === 'ooo' && oooWithDate.nextDueIso === '2027-01-07',
+      'OOO with explicit return date pauses until return date + 2 business days'
+    );
+
+    const optOutRep = classifyReplyForSequence_('Re: ESG', 'Unsubscribe please.', new Date('2026-12-28T12:00:00Z'), null);
+    assert(optOutRep.category === 'opt_out' && optOutRep.seqStatus === 'Suppressed - Opt-Out' && optOutRep.isOptOut === true && optOutRep.notifyUser === false, 'Opt-out reply suppresses cleanly');
+
+    const declineRep = classifyReplyForSequence_('Re: ESG', 'No thanks, we already have a tool.', new Date('2026-12-28T12:00:00Z'), null);
+    assert(declineRep.category === 'not_interested' && declineRep.seqStatus === 'Closed — Not Interested' && declineRep.stopPermanently === true && declineRep.notifyUser === false, 'Soft decline closes sequence quietly');
+
+    const refRep = classifyReplyForSequence_('Re: ESG', 'Please reach out to Sarah Smith instead.', new Date('2026-12-28T12:00:00Z'), null);
+    assert(refRep.category === 'referral' && refRep.seqStatus === 'Stopped — Referral' && refRep.stopPermanently === true && refRep.notifyUser === true, 'Referral stops sequence & notifies user');
+
+    const defRep = classifyReplyForSequence_('Re: ESG', 'Busy until Q3, check back next quarter.', new Date('2026-12-28T12:00:00Z'), null);
+    assert(defRep.category === 'deferred' && defRep.seqStatus === 'Stopped — Deferred' && defRep.stopPermanently === true && defRep.notifyUser === true, 'Deferral stops sequence & notifies user');
+
+    const humanRep = classifyReplyForSequence_(
+      'Re: EcoVadis Silver',
+      'Sounds interesting, tell me more.\n\nOn Sun, Dec 27, 2026 at 3:05 AM Harun wrote:\n> If this isn\'t relevant or you\'d prefer not to receive future emails from us, simply reply "Unsubscribe" or "Opt out".',
+      new Date('2026-12-28T12:00:00Z'),
+      null
+    );
+    assert(
+      humanRep.category === 'replied' &&
+      humanRep.seqStatus === 'Stopped — Replied (Action Needed)' &&
+      humanRep.seqStatus.indexOf('Sales Qualified') < 0 &&
+      humanRep.stopPermanently === true &&
+      humanRep.notifyUser === true &&
+      humanRep.isOptOut === false,
+      'Human reply stops sequence & notifies neutrally without Sales Qualified or quoted-footer false opt-out'
+    );
+  }
+
+  if (typeof buildFollowUpDraftCopy_ === 'function') {
+    const fu2 = buildFollowUpDraftCopy_(
+      {
+        originalSubject: 'Re: Re: EcoVadis Silver',
+        leadName: 'Marcus Chen',
+        companyName: 'Beta Logistics',
+        industry: 'Not found',
+        personaType: 'Economic Buyer'
+      },
+      2,
+      { senderName: 'Alex Mercer', senderTitle: 'VP', senderCompany: 'Growth Target', clientName: 'Growth Target' },
+      { campaignFocus: 'supplier ESG reporting', customBusinessNeeds: '', emailCta: 'Worth a quick look for {{company}}?' }
+    );
+    assert(
+      fu2.subject === 'Re: EcoVadis Silver' &&
+      fu2.body.indexOf('hidden compliance risk') >= 0 &&
+      fu2.body.indexOf('Worth a quick look for Beta Logistics?') >= 0 &&
+      fu2.body.indexOf('Not found') < 0 &&
+      fu2.body.indexOf('eValuater') < 0,
+      'Email 2 follow-up deduplicates Re:, uses Economic Buyer angle, expands CTA & leaks zero Not found/eValuater'
+    );
+
+    const fu3 = buildFollowUpDraftCopy_(
+      {
+        originalSubject: 'EcoVadis Silver',
+        leadName: 'Dana Park',
+        companyName: 'Gamma Mfg',
+        industry: 'Manufacturing',
+        personaType: 'Technical Evaluator'
+      },
+      3,
+      { senderName: 'Alex Mercer', senderTitle: 'VP', senderCompany: 'Growth Target', clientName: 'Growth Target' },
+      { campaignFocus: 'supplier ESG reporting', customBusinessNeeds: '', emailCta: '' }
+    );
+    assert(
+      fu3.subject === 'Re: EcoVadis Silver' &&
+      fu3.body.indexOf('Closing the loop') >= 0 &&
+      fu3.body.indexOf('Not found') < 0 &&
+      fu3.body.indexOf('eValuater') < 0,
+      'Email 3 final follow-up produces polite close-the-loop copy with zero leaks'
+    );
+  }
+
+  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier & Follow-Up Drafts.';
   console.log(result);
   return result;
 }

@@ -1308,6 +1308,396 @@ function detectOptOutUnsubscribeReply_(subject, replyBody) {
   return { isOptOut: false, matchedKeyword: '' };
 }
 
+function getSequenceTimingConfig_() {
+  const cfg = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG) ? APP_CONFIG : {};
+  return {
+    maxEmails: Math.max(1, Number(cfg.sequenceMaxEmails) || 3),
+    fu1Days: Math.max(1, Number(cfg.followUp1WaitBusinessDays) || 5),
+    fu2Days: Math.max(1, Number(cfg.followUp2WaitBusinessDays) || 7),
+    oooPauseDays: Math.max(1, Number(cfg.oooPauseDays) || 7)
+  };
+}
+
+function getDeliverabilitySpreadsheetTz_(ss) {
+  return (ss && typeof ss.getSpreadsheetTimeZone === 'function')
+    ? ss.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+}
+
+function formatDeliverabilityIsoDate_(dateVal, ss) {
+  const d = (dateVal instanceof Date) ? dateVal : (dateVal ? new Date(dateVal) : null);
+  if (!d || isNaN(d.getTime())) return '';
+  return Utilities.formatDate(d, getDeliverabilitySpreadsheetTz_(ss), 'yyyy-MM-dd');
+}
+
+function addBusinessDaysIso_(baseDate, businessDays, ss) {
+  const start = (baseDate instanceof Date && !isNaN(baseDate.getTime())) ? new Date(baseDate.getTime()) : new Date();
+  let remaining = Math.max(0, Math.floor(Number(businessDays) || 0));
+  while (remaining > 0) {
+    start.setDate(start.getDate() + 1);
+    const day = start.getDay();
+    if (day !== 0 && day !== 6) remaining--;
+  }
+  return formatDeliverabilityIsoDate_(start, ss);
+}
+
+function addCalendarDaysIso_(baseDate, days, ss) {
+  const start = (baseDate instanceof Date && !isNaN(baseDate.getTime())) ? new Date(baseDate.getTime()) : new Date();
+  start.setDate(start.getDate() + Math.max(0, Math.floor(Number(days) || 0)));
+  return formatDeliverabilityIsoDate_(start, ss);
+}
+
+function parseOooReturnDate_(subject, cleanBody, refDate) {
+  const text = (String(subject || '') + ' ' + String(cleanBody || '')).replace(/\s+/g, ' ');
+  const base = (refDate instanceof Date && !isNaN(refDate.getTime())) ? refDate : new Date();
+  const baseMs = base.getTime();
+  const maxMs = baseMs + (60 * 86400000);
+
+  const isoMatch = text.match(/(?:until|back|return(?:ing)?|through|thru)[^0-9]{0,18}(\d{4}-\d{2}-\d{2})/i);
+  if (isoMatch && isoMatch[1]) {
+    const dt = new Date(isoMatch[1] + 'T12:00:00Z');
+    if (!isNaN(dt.getTime()) && dt.getTime() > baseMs && dt.getTime() <= maxMs) return dt;
+  }
+
+  const monthMatch = text.match(/(?:until|back|return(?:ing)?|through|thru)[^A-Za-z0-9]{0,18}((?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:,?\s+\d{4})?)/i);
+  if (monthMatch && monthMatch[1]) {
+    let rawDate = monthMatch[1].replace(/,/g, '');
+    if (!/\d{4}/.test(rawDate)) rawDate += ' ' + base.getFullYear();
+    let dt = new Date(rawDate);
+    if (!isNaN(dt.getTime()) && dt.getTime() <= baseMs - 86400000 && !/\d{4}/.test(monthMatch[1])) {
+      dt = new Date(monthMatch[1].replace(/,/g, '') + ' ' + (base.getFullYear() + 1));
+    }
+    if (!isNaN(dt.getTime()) && dt.getTime() > baseMs && dt.getTime() <= maxMs) return dt;
+  }
+  return null;
+}
+
+/**
+ * Classifies incoming replies per Outreach_Sequence_Skill.md Section 5.
+ * Never labels any reply "Sales Qualified" — human replies become
+ * "Stopped — Replied (Action Needed)" for manual assessment.
+ */
+function classifyReplyForSequence_(subject, replyBody, eventDate, ss) {
+  const cleanSubj = String(subject || '').trim();
+  const cleanNewBody = extractNewReplyTextOnly_(replyBody);
+  const combined = (cleanSubj + '\n' + cleanNewBody).trim();
+  const lowSubj = cleanSubj.toLowerCase();
+  const timing = getSequenceTimingConfig_();
+  const snippet = (cleanNewBody || cleanSubj).replace(/\s+/g, ' ').trim().slice(0, 220);
+
+  // 1. Pre-tagged Opt-Out or newly detected Opt-Out / Unsubscribe
+  const optCheck = detectOptOutUnsubscribeReply_(cleanSubj, cleanNewBody);
+  if (lowSubj.indexOf('opt-out/unsubscribe detected') >= 0 || optCheck.isOptOut) {
+    return {
+      category: 'opt_out',
+      seqStatus: 'Suppressed - Opt-Out',
+      stopPermanently: true,
+      notifyUser: false,
+      isOptOut: true,
+      optOutKeyword: optCheck.matchedKeyword || 'unsubscribe',
+      nextDueIso: '',
+      reasonPrefix: 'Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ',
+      snippet: snippet
+    };
+  }
+
+  // 2. Out-of-Office / Automatic Reply (pause — do NOT stop permanently or escalate)
+  const isOoo = (
+    lowSubj.indexOf('[auto-reply / ooo]') >= 0 ||
+    /(?:^|:\s*)(?:automatic reply|auto[\s-]?reply|autoreply)\s*:/i.test(cleanSubj) ||
+    /\b(?:out of (?:the )?office|ooo|on (?:vacation|holiday|annual leave|pto|parental leave|maternity leave)|away from (?:my |the )?(?:desk|office|email))\b/i.test(cleanSubj) ||
+    /\b(?:i(?:'m| am) (?:currently )?out of (?:the )?office|automated response|automatic reply|limited access to email|will respond upon my return|away until|returning on)\b/i.test(cleanNewBody)
+  );
+  if (isOoo) {
+    const returnDt = parseOooReturnDate_(cleanSubj, cleanNewBody, eventDate);
+    const nextDueIso = returnDt
+      ? addBusinessDaysIso_(returnDt, 2, ss)
+      : addCalendarDaysIso_(eventDate || new Date(), timing.oooPauseDays, ss);
+    return {
+      category: 'ooo',
+      seqStatus: 'Paused (Out of Office)',
+      stopPermanently: false,
+      notifyUser: false,
+      isOptOut: false,
+      optOutKeyword: '',
+      nextDueIso: nextDueIso,
+      reasonPrefix: 'Reply received [Auto-Reply / OOO]: ',
+      snippet: snippet
+    };
+  }
+
+  // 3. Soft Decline (No Interest)
+  if (lowSubj.indexOf('[not interested]') >= 0 ||
+      /\b(?:not interested|no thanks|no thank you|already have (?:a |an )?(?:tool|solution|vendor|provider|platform)|handle (?:this|it) in[- ]house|pass on this|not a fit)\b/i.test(combined)) {
+    return {
+      category: 'not_interested',
+      seqStatus: 'Closed — Not Interested',
+      stopPermanently: true,
+      notifyUser: false,
+      isOptOut: false,
+      optOutKeyword: '',
+      nextDueIso: '',
+      reasonPrefix: 'Reply received [Not Interested]: ',
+      snippet: snippet
+    };
+  }
+
+  // 4. Internal Referral
+  if (lowSubj.indexOf('[referral]') >= 0 ||
+      /\b(?:reach out to|talk to|right person (?:is|to)|no longer (?:oversee|handle|responsible|at|with)|cc'?ing|looping in|passed this (?:on|along) to)\b/i.test(combined)) {
+    return {
+      category: 'referral',
+      seqStatus: 'Stopped — Referral',
+      stopPermanently: true,
+      notifyUser: true,
+      isOptOut: false,
+      optOutKeyword: '',
+      nextDueIso: '',
+      reasonPrefix: 'Reply received [Referral]: ',
+      snippet: snippet
+    };
+  }
+
+  // 5. Timing / Future Deferral
+  if (lowSubj.indexOf('[deferred]') >= 0 ||
+      /\b(?:busy until|reach back out|circle back|check back (?:in|next|after)|not a priority (?:right )?now|next quarter|next year|in q[1-4])\b/i.test(combined)) {
+    return {
+      category: 'deferred',
+      seqStatus: 'Stopped — Deferred',
+      stopPermanently: true,
+      notifyUser: true,
+      isOptOut: false,
+      optOutKeyword: '',
+      nextDueIso: '',
+      reasonPrefix: 'Reply received [Deferred]: ',
+      snippet: snippet
+    };
+  }
+
+  // 6. Any other human reply / question (stop sequence & notify user; never label "Sales Qualified")
+  return {
+    category: 'replied',
+    seqStatus: 'Stopped — Replied (Action Needed)',
+    stopPermanently: true,
+    notifyUser: true,
+    isOptOut: false,
+    optOutKeyword: '',
+    nextDueIso: '',
+    reasonPrefix: 'Reply received [Action Needed]: ',
+    snippet: snippet
+  };
+}
+
+function isTerminalSequenceStatus_(statusStr) {
+  const low = String(statusStr || '').trim().toLowerCase();
+  return (
+    low === 'suppressed - opt-out' ||
+    low === 'suppressed - hard bounce' ||
+    low === 'stopped — replied (action needed)' ||
+    low === 'stopped — deferred' ||
+    low === 'stopped — referral' ||
+    low === 'closed — not interested' ||
+    low === 'completed (3/3 sent)'
+  );
+}
+
+/**
+ * Syncs Prospect Review Queue sequence columns (AY:BB) using EmailEvents Sent/Replied state,
+ * including backfilling already-sent rows (like Out-of-Office replies received before Stage 2).
+ */
+function syncQueueWithSequenceUpdates_(ss, seqEventsMap) {
+  if (!ss || !seqEventsMap || Object.keys(seqEventsMap).length === 0) return 0;
+  const qSheet = ss.getSheetByName('Prospect Review Queue');
+  if (!qSheet || qSheet.getLastRow() < 2) return 0;
+
+  const lastCol = qSheet.getLastColumn();
+  const headers = qSheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+  const colNum = function(names) {
+    for (let i = 0; i < names.length; i++) {
+      const idx = headers.indexOf(names[i]);
+      if (idx >= 0) return idx + 1;
+    }
+    return 0;
+  };
+
+  const campCol = colNum(['Campaign ID']);
+  const emailCol = colNum(['Business Email']);
+  const sendStatusCol = colNum(['Send Status']);
+  const sentAtCol = colNum(['Sent At']);
+  const seqStepCol = colNum(['Sequence Step']);
+  const seqStatusCol = colNum(['Sequence Status']);
+  const nextDueCol = colNum(['Next Follow-Up Due']);
+  const seqNoteCol = colNum(['Reply / Sequence Note']);
+  if (!campCol || !emailCol || !seqStatusCol) return 0;
+
+  const timing = getSequenceTimingConfig_();
+  const resolveRowClientLow = buildQueueCampaignClientResolver_(ss);
+  const data = qSheet.getRange(2, 1, qSheet.getLastRow() - 1, lastCol).getValues();
+  let updatedCount = 0;
+
+  for (let i = 0; i < data.length; i++) {
+    const row = data[i];
+    const rowNum = i + 2;
+    const cid = String(row[campCol - 1] || '').trim();
+    const email = String(row[emailCol - 1] || '').trim().toLowerCase();
+    if (!cid || !email || cid.toUpperCase().indexOf('PILOT-') === 0) continue;
+
+    const rowClientLow = resolveRowClientLow(cid);
+    const key = (rowClientLow + '::' + cid.toLowerCase() + '::' + email);
+    const evInfo = seqEventsMap[key];
+    if (!evInfo) continue;
+
+    const currStep = seqStepCol ? (parseInt(row[seqStepCol - 1], 10) || 0) : 0;
+    const currSeqStatus = String(row[seqStatusCol - 1] || '').trim();
+    const currDueRaw = nextDueCol ? row[nextDueCol - 1] : '';
+    const currDueIso = currDueRaw ? formatDeliverabilityIsoDate_(currDueRaw, ss) : '';
+    const currNote = seqNoteCol ? String(row[seqNoteCol - 1] || '').trim() : '';
+    const currSendLow = sendStatusCol ? String(row[sendStatusCol - 1] || '').trim().toLowerCase() : '';
+
+    if (isTerminalSequenceStatus_(currSeqStatus)) continue;
+
+    let targetStep = currStep;
+    let targetStatus = currSeqStatus;
+    let targetDueIso = currDueIso;
+    let noteParts = [];
+
+    const sentDateObj = evInfo.sentDate || (sentAtCol && row[sentAtCol - 1] ? new Date(row[sentAtCol - 1]) : null);
+    const sentDateIso = sentDateObj ? formatDeliverabilityIsoDate_(sentDateObj, ss) : '';
+    if ((evInfo.hasSent || currSendLow === 'sent' || currSendLow === 'pushed to sequencer') && targetStep === 0) {
+      targetStep = 1;
+    }
+    if ((evInfo.hasSent || currSendLow === 'sent' || currSendLow === 'pushed to sequencer') &&
+        (!targetStatus || targetStatus === 'Draft Only (Awaiting Email 1)')) {
+      const dueFromSent = addBusinessDaysIso_(sentDateObj || new Date(), timing.fu1Days, ss);
+      targetStatus = 'Active (Next Due)';
+      targetDueIso = dueFromSent;
+      noteParts.push('Email 1 sent' + (sentDateIso ? (' (' + sentDateIso + ')') : '') + ' — Email 2 due ' + dueFromSent + ' (Drafts Only).');
+    }
+
+    if (evInfo.reply) {
+      const rep = evInfo.reply;
+      if (rep.stopPermanently) {
+        targetStatus = rep.seqStatus;
+        targetDueIso = '';
+        noteParts = [
+          (sentDateIso ? ('Email ' + Math.max(1, targetStep) + ' sent (' + sentDateIso + ') | ') : '') +
+          rep.seqStatus + (rep.snippet ? (': ' + rep.snippet.slice(0, 140)) : '')
+        ];
+      } else if (rep.category === 'ooo') {
+        targetStatus = 'Paused (Out of Office)';
+        const oooDue = rep.nextDueIso || addCalendarDaysIso_(rep.eventDate || new Date(), timing.oooPauseDays, ss);
+        targetDueIso = (!targetDueIso || oooDue > targetDueIso) ? oooDue : targetDueIso;
+        noteParts = [
+          (sentDateIso ? ('Email ' + Math.max(1, targetStep) + ' sent (' + sentDateIso + ') | ') : '') +
+          'OOO auto-reply detected' + (rep.snippet ? (' (' + rep.snippet.slice(0, 110) + ')') : '') +
+          ' — paused until ' + targetDueIso + '.'
+        ];
+      }
+    }
+
+    const finalNote = noteParts.length > 0 ? noteParts.join(' | ').slice(0, 400) : currNote;
+    let changed = false;
+
+    if (seqStepCol && targetStep !== currStep) {
+      qSheet.getRange(rowNum, seqStepCol).setNumberFormat('0').setValue(targetStep);
+      changed = true;
+    }
+    if (targetStatus && targetStatus !== currSeqStatus) {
+      qSheet.getRange(rowNum, seqStatusCol).setValue(targetStatus);
+      changed = true;
+    }
+    if (nextDueCol && targetDueIso !== currDueIso) {
+      const dueCell = qSheet.getRange(rowNum, nextDueCol);
+      dueCell.setNumberFormat('yyyy-mm-dd');
+      dueCell.setValue(targetDueIso);
+      changed = true;
+    }
+    if (seqNoteCol && finalNote && finalNote !== currNote) {
+      qSheet.getRange(rowNum, seqNoteCol).setValue(finalNote);
+      changed = true;
+    }
+
+    if (changed) updatedCount++;
+  }
+
+  return updatedCount;
+}
+
+/**
+ * Sends at most ONE neutral digest email per client when new manual Email 1/2 sends
+ * arm the sequence OR new human replies require review (never labels "Sales Qualified").
+ */
+function sendSequenceNotificationDigest_(ss, newlyArmedSends, newlyActionReplies) {
+  const armed = Array.isArray(newlyArmedSends) ? newlyArmedSends : [];
+  const replies = Array.isArray(newlyActionReplies) ? newlyActionReplies : [];
+  if (armed.length === 0 && replies.length === 0) return;
+
+  const byClient = {};
+  const ensureClient = function(cName) {
+    const clean = String(cName || '').trim() || 'Growth Target';
+    if (!byClient[clean]) byClient[clean] = { armed: [], replies: [] };
+    return byClient[clean];
+  };
+
+  armed.forEach(function(item) { ensureClient(item.clientName).armed.push(item); });
+  replies.forEach(function(item) { ensureClient(item.clientName).replies.push(item); });
+
+  Object.keys(byClient).forEach(function(clientName) {
+    const bucket = byClient[clientName];
+    let recipient = '';
+    if (typeof getClientAlertEmail_ === 'function') {
+      try { recipient = getClientAlertEmail_(clientName); } catch (e) {}
+    }
+    if (!recipient) {
+      try { recipient = Session.getActiveUser().getEmail() || ''; } catch (e) {}
+    }
+    if (!recipient) {
+      try { recipient = Session.getEffectiveUser().getEmail() || ''; } catch (e) {}
+    }
+    if (!recipient) return;
+
+    const lines = [
+      'Hello,',
+      '',
+      'Here is your Outreach Sequence update for "' + clientName + '":',
+      ''
+    ];
+    if (bucket.replies.length > 0) {
+      lines.push('REPLIES NEEDING YOUR REVIEW (Sequence Stopped Automatically):');
+      bucket.replies.forEach(function(r) {
+        lines.push(
+          '• ' + (r.recipient || '') + ' [' + r.campaignId + '] — ' + r.seqStatus +
+          (r.snippet ? (' | "' + r.snippet.slice(0, 140) + '"') : '')
+        );
+      });
+      lines.push('(Note: Replies are NOT marked "Sales Qualified" automatically—review interest level and follow up directly.)', '');
+    }
+    if (bucket.armed.length > 0) {
+      lines.push('NEW MANUAL SENDS CONFIRMED (Next Follow-Up Draft Scheduled):');
+      bucket.armed.forEach(function(s) {
+        if (s.completed) {
+          lines.push('• ' + s.email + ' [' + s.campaignId + '] — Final Email (3/3) sent; sequence complete.');
+        } else {
+          lines.push('• ' + s.email + ' [' + s.campaignId + '] — Email ' + s.step + ' sent; check Prospect Review Queue (AZ:BB) for next due date / any OOO pause.');
+        }
+      });
+      lines.push('');
+    }
+    lines.push('Open Prospect Review Queue (columns AY:BB) to view Sequence Step, Sequence Status, Next Follow-Up Due, and Reply / Sequence Note.');
+
+    const subjParts = [];
+    if (bucket.replies.length > 0) subjParts.push(bucket.replies.length + ' reply(ies) need review');
+    if (bucket.armed.length > 0) subjParts.push(bucket.armed.length + ' sent sequence update(s)');
+    try {
+      MailApp.sendEmail(recipient, '📬 Outreach Sequence Update [' + clientName + ']: ' + subjParts.join(' & '), lines.join('\n'));
+    } catch (mailErr) {
+      Logger.log('Sequence digest email notice (' + clientName + '): ' + mailErr.message);
+    }
+  });
+}
+
 /**
  * Shared helper that adds emails into 6-column "Lists & Settings" under a validated
  * suppression list name with client-scoped deduplication (honoring Active status
@@ -1547,6 +1937,9 @@ function syncQueueWithHardBounceSuppressions_(ss, hardBounceMap) {
   const sendErrorCol = colNum(['Send Error', 'Last Error']);
   const complianceCol = colNum(['Compliance Status']);
   const suppressionCol = colNum(['Suppression Check']);
+  const seqStatusCol = colNum(['Sequence Status']);
+  const nextDueCol = colNum(['Next Follow-Up Due']);
+  const seqNoteCol = colNum(['Reply / Sequence Note']);
 
   if (!emailCol) return 0;
 
@@ -1571,6 +1964,7 @@ function syncQueueWithHardBounceSuppressions_(ss, hardBounceMap) {
     const currSupp = suppressionCol ? String(row[suppressionCol - 1] || '').trim() : '';
     const currSendStatus = sendStatusCol ? String(row[sendStatusCol - 1] || '').trim().toLowerCase() : '';
     const currSendErr = sendErrorCol ? String(row[sendErrorCol - 1] || '').trim() : '';
+    const currSeqStatus = seqStatusCol ? String(row[seqStatusCol - 1] || '').trim() : '';
 
     let rowChanged = false;
 
@@ -1587,6 +1981,21 @@ function syncQueueWithHardBounceSuppressions_(ss, hardBounceMap) {
     if (sendErrorCol && currSendErr.indexOf('Hard Bounced') < 0) {
       qSheet.getRange(rowNum, sendErrorCol).setValue(noteText);
       rowChanged = true;
+    }
+    if (seqStatusCol && currSeqStatus !== 'Suppressed - Hard Bounce') {
+      qSheet.getRange(rowNum, seqStatusCol).setValue('Suppressed - Hard Bounce');
+      rowChanged = true;
+    }
+    if (nextDueCol && row[nextDueCol - 1]) {
+      qSheet.getRange(rowNum, nextDueCol).setValue('');
+      rowChanged = true;
+    }
+    if (seqNoteCol) {
+      const bounceSeqNote = 'Hard bounced (' + (bounceInfo.smtpCode || '550') + ') — sequence stopped.';
+      if (String(row[seqNoteCol - 1] || '').trim() !== bounceSeqNote) {
+        qSheet.getRange(rowNum, seqNoteCol).setValue(bounceSeqNote);
+        rowChanged = true;
+      }
     }
 
     if (currSendStatus !== 'sent' && currSendStatus !== 'pushed to sequencer' && currSendStatus !== 'suppressed - not sent') {
@@ -1678,6 +2087,24 @@ function syncQueueWithOptOutSuppressions_(ss, optOutMap) {
     if (sendErrorCol && currSendErr.indexOf('Opt-Out') < 0 && currSendErr.indexOf('Hard Bounced') < 0) {
       qSheet.getRange(rowNum, sendErrorCol).setValue(noteText);
       rowChanged = true;
+    }
+    const seqStatusColOpt = colNum(['Sequence Status']);
+    const nextDueColOpt = colNum(['Next Follow-Up Due']);
+    const seqNoteColOpt = colNum(['Reply / Sequence Note']);
+    if (seqStatusColOpt && String(row[seqStatusColOpt - 1] || '').trim() !== 'Suppressed - Opt-Out') {
+      qSheet.getRange(rowNum, seqStatusColOpt).setValue('Suppressed - Opt-Out');
+      rowChanged = true;
+    }
+    if (nextDueColOpt && row[nextDueColOpt - 1]) {
+      qSheet.getRange(rowNum, nextDueColOpt).setValue('');
+      rowChanged = true;
+    }
+    if (seqNoteColOpt) {
+      const optSeqNote = 'Opt-out / unsubscribe reply detected — sequence stopped.';
+      if (String(row[seqNoteColOpt - 1] || '').trim() !== optSeqNote) {
+        qSheet.getRange(rowNum, seqNoteColOpt).setValue(optSeqNote);
+        rowChanged = true;
+      }
     }
 
     if (currSendStatus !== 'sent' && currSendStatus !== 'pushed to sequencer' && currSendStatus !== 'suppressed - not sent') {
@@ -1943,6 +2370,33 @@ function runEmailDeliverabilitySync_(silentMode, options) {
     const assumedDeliveredIdByMsgKey = {};
     const hardBounceMap = {};
     const optOutMap = {};
+    const seqEventsMap = {};
+    const newlyActionReplies = [];
+    const seenNotifyReplyKeys = {};
+
+    function recordSeqState(clientId, campId, recip, type, evDate, replyInfo) {
+      const cLow = String(clientId || '').trim().toLowerCase();
+      const cidLow = String(campId || '').trim().toLowerCase();
+      const rLow = String(recip || '').trim().toLowerCase();
+      if (!cLow || !cidLow || !rLow) return;
+      const k = cLow + '::' + cidLow + '::' + rLow;
+      if (!seqEventsMap[k]) seqEventsMap[k] = { hasSent: false, sentDate: null, reply: null };
+      if (type === 'Sent') {
+        seqEventsMap[k].hasSent = true;
+        if (evDate instanceof Date && !isNaN(evDate.getTime())) {
+          if (!seqEventsMap[k].sentDate || evDate < seqEventsMap[k].sentDate) {
+            seqEventsMap[k].sentDate = evDate;
+          }
+        }
+      } else if (type === 'Replied' && replyInfo) {
+        const cur = seqEventsMap[k].reply;
+        if (!cur ||
+            (replyInfo.stopPermanently && !cur.stopPermanently) ||
+            (replyInfo.stopPermanently === cur.stopPermanently && evDate >= (cur.eventDate || 0))) {
+          seqEventsMap[k].reply = Object.assign({}, replyInfo, { eventDate: evDate || new Date() });
+        }
+      }
+    }
 
     const lastEventRow = eventsSheet ? eventsSheet.getLastRow() : 0;
     if (lastEventRow > 1) {
@@ -1972,14 +2426,18 @@ function runEmailDeliverabilitySync_(silentMode, options) {
         const inCampScope = !filterByCamp || campId.toLowerCase() === rawCampFilter.toLowerCase();
 
         if (eType === 'Sent') {
+          const sentDt = (eDate instanceof Date) ? eDate : new Date(eDate);
           sentEvents.push({
             client_id: clientId,
             campaign_id: campId,
             provider: prov,
             provider_message_id: msgId,
-            event_date: (eDate instanceof Date) ? eDate : new Date(eDate),
+            event_date: sentDt,
             recipient: recip
           });
+          if (inClientScope && inCampScope && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
+            recordSeqState(clientId, campId, recip, 'Sent', sentDt, null);
+          }
         } else if (eType === 'Bounced') {
           if (msgId) indexDeliverabilityMsgId_(bouncedByMsgId, msgId, true);
           if (recip) bouncedByCampRecip[campRecipKey] = true;
@@ -1995,15 +2453,19 @@ function runEmailDeliverabilitySync_(silentMode, options) {
             }
           }
         } else if (eType === 'Replied') {
-          if (recip && !isPilotDeliverabilityEvent_(eId, clientId, campId) &&
-              reason.toLowerCase().indexOf('opt-out/unsubscribe detected') >= 0) {
+          if (recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
+            const repDate = (eDate instanceof Date) ? eDate : new Date(eDate);
             if (inClientScope && inCampScope) {
-              optOutMap[clientLow + '::' + recip] = {
-                email: recip,
-                clientId: clientId,
-                keyword: 'unsubscribe',
-                reason: 'Opt-Out Reply: ' + (reason || 'Unsubscribe requested')
-              };
+              const cls = classifyReplyForSequence_(reason, '', repDate, ss);
+              recordSeqState(clientId, campId, recip, 'Replied', repDate, cls);
+              if (cls.isOptOut || reason.toLowerCase().indexOf('opt-out/unsubscribe detected') >= 0) {
+                optOutMap[clientLow + '::' + recip] = {
+                  email: recip,
+                  clientId: clientId,
+                  keyword: cls.optOutKeyword || 'unsubscribe',
+                  reason: 'Opt-Out Reply: ' + (reason || 'Unsubscribe requested')
+                };
+              }
             }
           }
         } else if (eType === 'Delivered') {
@@ -2107,6 +2569,9 @@ function runEmailDeliverabilitySync_(silentMode, options) {
           event_date: eDate,
           recipient: recip
         });
+        if (!isPilotDeliverabilityEvent_(eId, clientId, campId)) {
+          recordSeqState(clientId, campId, recip, 'Sent', eDate, null);
+        }
       } else if (eType === 'Delivered') {
         if (msgId) indexDeliverabilityMsgId_(deliveredByMsgId, msgId, true);
         if (recip) deliveredByRecipient[recipKey] = true;
@@ -2126,13 +2591,26 @@ function runEmailDeliverabilitySync_(silentMode, options) {
           assumedEventIdsToDelete[assumedDeliveredIdByMsgKey[msgKey]] = true;
         }
       } else if (eType === 'Replied') {
-        if (evt.isOptOut && recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
-          optOutMap[clientLow + '::' + recip] = {
-            email: recip,
-            clientId: clientId,
-            keyword: evt.optOutKeyword || 'unsubscribe',
-            reason: 'Opt-Out Reply (' + (evt.optOutKeyword || 'unsubscribe') + '): ' + reason
-          };
+        if (recip && !isPilotDeliverabilityEvent_(eId, clientId, campId)) {
+          const repCls = evt.replyClass || classifyReplyForSequence_(reason, evt.replySnippet || '', eDate, ss);
+          recordSeqState(clientId, campId, recip, 'Replied', eDate, repCls);
+          if (repCls.isOptOut || evt.isOptOut) {
+            optOutMap[clientLow + '::' + recip] = {
+              email: recip,
+              clientId: clientId,
+              keyword: repCls.optOutKeyword || evt.optOutKeyword || 'unsubscribe',
+              reason: 'Opt-Out Reply (' + (repCls.optOutKeyword || evt.optOutKeyword || 'unsubscribe') + '): ' + reason
+            };
+          } else if (repCls.notifyUser && !seenNotifyReplyKeys[campRecipKey]) {
+            seenNotifyReplyKeys[campRecipKey] = true;
+            newlyActionReplies.push({
+              clientName: clientId,
+              campaignId: campId,
+              recipient: recip,
+              seqStatus: repCls.seqStatus,
+              snippet: evt.replySnippet || repCls.snippet || reason
+            });
+          }
         }
       }
       return true;
@@ -2320,7 +2798,9 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       }
 
       // Commit staged draft promotions in Prospect Review Queue
-      promotedCount = commitQueuedDraftPromotions_(ss, queueInfo);
+      const promoResult = commitQueuedDraftPromotions_(ss, queueInfo);
+      promotedCount = (promoResult && typeof promoResult === 'object') ? promoResult.count : Number(promoResult) || 0;
+      const newlyArmedSends = (promoResult && Array.isArray(promoResult.newlyArmed)) ? promoResult.newlyArmed : [];
 
       // Auto-suppress Hard-bounced emails & Opt-Out/Unsubscribe replies into 6-column Lists & Settings
       autoSuppressedBounces = autoSuppressHardBounces_(ss, hardBounceMap);
@@ -2330,6 +2810,9 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       const queueBouncesUpdated = syncQueueWithHardBounceSuppressions_(ss, hardBounceMap);
       const queueOptOutsUpdated = syncQueueWithOptOutSuppressions_(ss, optOutMap);
       totalQueueSuppressedUpdated = queueBouncesUpdated + queueOptOutsUpdated;
+
+      // Sync Sequence Step / Status / Next Follow-Up Due / Reply Note (AY:BB)
+      const sequenceUpdatedCount = syncQueueWithSequenceUpdates_(ss, seqEventsMap);
 
       if ((promotedCount > 0 || totalQueueSuppressedUpdated > 0) &&
           typeof updateDashboardForActiveCampaign === 'function' &&
@@ -2349,11 +2832,18 @@ function runEmailDeliverabilitySync_(silentMode, options) {
 
       // Persist or clear mailbox resume cursors atomically after sheet commit + flush
       commitDeliverabilityPollCursorUpdates_(pendingCursorUpdates);
+
+      // Save armed list outside block scope for post-lock digest email
+      var _postLockArmedSends = newlyArmedSends;
+      var _postLockSeqUpdated = sequenceUpdatedCount;
     } finally {
       if (!writeAlreadyHeld) {
         try { writeLock.releaseLock(); } catch (eWriteUnlock) {}
       }
     }
+
+    // Send at most 1 neutral notification digest per client outside ScriptLock
+    sendSequenceNotificationDigest_(ss, _postLockArmedSends || [], newlyActionReplies);
 
     const scopeLabel = (filterByClient || filterByCamp)
       ? (' [' + scopeOpts.rawClientFilter + ' | ' + scopeOpts.rawCampFilter + ']')
@@ -2362,6 +2852,8 @@ function runEmailDeliverabilitySync_(silentMode, options) {
     const summary = 'Synced ' + addedCount + ' new event(s) across ' +
       mailboxTargets.length + ' mailbox target(s)' + scopeLabel + '.' +
       (promotedCount > 0 ? ('\nPromoted ' + promotedCount + ' sent draft(s) in Prospect Review Queue.') : '') +
+      (_postLockSeqUpdated > 0 ? ('\nUpdated ' + _postLockSeqUpdated + ' sequence status row(s) in Prospect Review Queue (AY:BB).') : '') +
+      (newlyActionReplies.length > 0 ? ('\n' + newlyActionReplies.length + ' human reply(ies) stopped & flagged for review.') : '') +
       (autoSuppressedBounces > 0 ? ('\nAuto-suppressed ' + autoSuppressedBounces + ' hard-bounced email(s) in Lists & Settings.') : '') +
       (autoSuppressedOptOuts > 0 ? ('\nAuto-suppressed ' + autoSuppressedOptOuts + ' opt-out/unsubscribe email(s) in Lists & Settings.') : '') +
       (totalQueueSuppressedUpdated > 0 ? ('\nMarked ' + totalQueueSuppressedUpdated + ' suppressed row(s) in Prospect Review Queue.') : '') +
@@ -2912,10 +3404,9 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
 
                   const msgSubj = String(msg.getSubject() || '');
                   const msgPlain = String(msg.getPlainBody() || '');
-                  const optOutCheck = detectOptOutUnsubscribeReply_(msgSubj, msgPlain);
-                  const reasonText = optOutCheck.isOptOut
-                    ? ('Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ' + msgSubj.slice(0, 120))
-                    : ('Reply received: ' + msgSubj.slice(0, 120));
+                  const msgDt = msg.getDate();
+                  const replyCls = classifyReplyForSequence_(msgSubj, msgPlain, msgDt, ss);
+                  const reasonText = replyCls.reasonPrefix + msgSubj.slice(0, 120);
 
                   stageNewEvent({
                     client_id: clientName,
@@ -2923,12 +3414,14 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
                     provider: 'Gmail',
                     provider_message_id: msg.getId(),
                     event_type: 'Replied',
-                    event_date: msg.getDate(),
+                    event_date: msgDt,
                     recipient: sender,
                     smtp_code: '',
                     reason: reasonText,
-                    isOptOut: optOutCheck.isOptOut,
-                    optOutKeyword: optOutCheck.matchedKeyword,
+                    isOptOut: replyCls.isOptOut,
+                    optOutKeyword: replyCls.optOutKeyword,
+                    replyClass: replyCls,
+                    replySnippet: replyCls.snippet,
                     fallbackSeed: msg.getId()
                   });
                 });
@@ -3099,10 +3592,9 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
 
       const rSubj = String(r.subject || '');
       const rBody = String(r.bodySnippet || r.plainBody || r.body || '');
-      const optOutCheck = detectOptOutUnsubscribeReply_(rSubj, rBody);
-      const reasonText = optOutCheck.isOptOut
-        ? ('Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ' + rSubj.slice(0, 120))
-        : (r.reason || ('Reply received: ' + rSubj.slice(0, 120)));
+      const rDate = r.eventDate ? new Date(r.eventDate) : new Date();
+      const replyCls = classifyReplyForSequence_(rSubj, rBody, rDate, ss);
+      const reasonText = replyCls.reasonPrefix + rSubj.slice(0, 120);
 
       stageNewEvent({
         client_id: clientName,
@@ -3110,12 +3602,14 @@ function syncGmailMailboxEvents_(target, sentEvents, queueInfo, stageNewEvent, s
         provider: 'Gmail',
         provider_message_id: r.messageId || '',
         event_type: 'Replied',
-        event_date: r.eventDate ? new Date(r.eventDate) : new Date(),
+        event_date: rDate,
         recipient: recip,
         smtp_code: '',
         reason: reasonText,
-        isOptOut: optOutCheck.isOptOut,
-        optOutKeyword: optOutCheck.matchedKeyword,
+        isOptOut: replyCls.isOptOut,
+        optOutKeyword: replyCls.optOutKeyword,
+        replyClass: replyCls,
+        replySnippet: replyCls.snippet,
         fallbackSeed: r.messageId || ''
       });
     });
@@ -3441,10 +3935,8 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
         const matchSent = sentByRecipient[fromAddr] || (qMatch ? { campaign_id: qMatch.campaignId } : null);
         if (!matchSent || !matchSent.campaign_id) return;
 
-        const optOutCheck = detectOptOutUnsubscribeReply_(subj, rawBodyHtmlOrText);
-        const reasonText = optOutCheck.isOptOut
-          ? ('Reply received (Opt-Out/Unsubscribe detected — Auto-Suppressed): ' + subj.slice(0, 120))
-          : ('Reply received: ' + subj.slice(0, 120));
+        const replyCls = classifyReplyForSequence_(subj, rawBodyHtmlOrText, msgDate, ss);
+        const reasonText = replyCls.reasonPrefix + subj.slice(0, 120);
 
         stageNewEvent({
           client_id: clientName,
@@ -3456,8 +3948,10 @@ function syncMicrosoft365MailboxEvents_(target, sentEvents, queueInfo, msTokenCa
           recipient: fromAddr,
           smtp_code: '',
           reason: reasonText,
-          isOptOut: optOutCheck.isOptOut,
-          optOutKeyword: optOutCheck.matchedKeyword,
+          isOptOut: replyCls.isOptOut,
+          optOutKeyword: replyCls.optOutKeyword,
+          replyClass: replyCls,
+          replySnippet: replyCls.snippet,
           fallbackSeed: msg.id
         });
       }
@@ -3489,11 +3983,11 @@ function promoteQueueDraftToSent_(queueInfo, draftItem, sentMsgId, sentAt) {
  */
 function commitQueuedDraftPromotions_(ss, queueInfo) {
   if (!ss || !queueInfo || !Array.isArray(queueInfo.pendingPromotions) || queueInfo.pendingPromotions.length === 0) {
-    return 0;
+    return { count: 0, newlyArmed: [] };
   }
 
   const sh = ss.getSheetByName('Prospect Review Queue');
-  if (!sh || sh.getLastRow() < 2) return 0;
+  if (!sh || sh.getLastRow() < 2) return { count: 0, newlyArmed: [] };
 
   const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0].map(function(h) {
     return String(h || '').trim();
@@ -3511,10 +4005,17 @@ function commitQueuedDraftPromotions_(ss, queueInfo) {
   const sendStatusCol = colIdx(['Send Status']);
   const sentAtCol = colIdx(['Sent At']);
   const msgIdCol = colIdx(['Thread / Message ID', 'Message ID']);
-  if (campCol < 0 || emailCol < 0 || sendStatusCol < 0) return 0;
+  const seqStepCol = colIdx(['Sequence Step']);
+  const seqStatusCol = colIdx(['Sequence Status']);
+  const nextDueCol = colIdx(['Next Follow-Up Due']);
+  const seqNoteCol = colIdx(['Reply / Sequence Note']);
+  if (campCol < 0 || emailCol < 0 || sendStatusCol < 0) return { count: 0, newlyArmed: [] };
 
+  const timing = getSequenceTimingConfig_();
+  const resolveRowClientLow = buildQueueCampaignClientResolver_(ss);
   const data = sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).getValues();
   let committed = 0;
+  const newlyArmed = [];
 
   queueInfo.pendingPromotions.forEach(function(p) {
     const d = p.draftItem || {};
@@ -3556,6 +4057,54 @@ function commitQueuedDraftPromotions_(ss, queueInfo) {
         msgCell.setNumberFormat('@');
         msgCell.setValue(p.sentMsgId);
       }
+
+      if (seqStatusCol >= 0) {
+        const rowArr = data[targetRow - 2];
+        const currSeqSt = String(rowArr[seqStatusCol] || '').trim();
+        if (!isTerminalSequenceStatus_(currSeqSt)) {
+          const currStep = seqStepCol >= 0 ? (parseInt(rowArr[seqStepCol], 10) || 0) : 0;
+          const nextStep = Math.min(timing.maxEmails, Math.max(0, currStep) + 1);
+          const sentDateIso = formatDeliverabilityIsoDate_(p.sentAt, ss);
+          if (seqStepCol >= 0) {
+            sh.getRange(targetRow, seqStepCol + 1).setNumberFormat('0').setValue(nextStep);
+            rowArr[seqStepCol] = nextStep;
+          }
+          if (nextStep >= timing.maxEmails) {
+            sh.getRange(targetRow, seqStatusCol + 1).setValue('Completed (3/3 Sent)');
+            if (nextDueCol >= 0) sh.getRange(targetRow, nextDueCol + 1).setValue('');
+            if (seqNoteCol >= 0) sh.getRange(targetRow, seqNoteCol + 1).setValue('Final Email (' + nextStep + '/' + timing.maxEmails + ') sent (' + sentDateIso + ') — sequence complete.');
+            rowArr[seqStatusCol] = 'Completed (3/3 Sent)';
+          } else {
+            const waitDays = nextStep === 1 ? timing.fu1Days : timing.fu2Days;
+            const dueIso = addBusinessDaysIso_(p.sentAt, waitDays, ss);
+            sh.getRange(targetRow, seqStatusCol + 1).setValue('Active (Next Due)');
+            if (nextDueCol >= 0) {
+              sh.getRange(targetRow, nextDueCol + 1).setNumberFormat('yyyy-mm-dd').setValue(dueIso);
+            }
+            if (seqNoteCol >= 0) {
+              sh.getRange(targetRow, seqNoteCol + 1).setValue(
+                'Email ' + nextStep + ' sent (' + sentDateIso + ') — Email ' + (nextStep + 1) + ' due ' + dueIso + ' (Drafts Only).'
+              );
+            }
+            rowArr[seqStatusCol] = 'Active (Next Due)';
+          }
+
+          const cidUp = String(d.campaignId || '').trim().toUpperCase();
+          if (cidUp.indexOf('PILOT-') !== 0) {
+            const clientLabel = (typeof resolveCampaignClientName_ === 'function')
+              ? (resolveCampaignClientName_(d.campaignId, '', ss, { throwOnMismatch: false }) || resolveRowClientLow(d.campaignId))
+              : resolveRowClientLow(d.campaignId);
+            newlyArmed.push({
+              clientName: clientLabel || 'Growth Target',
+              campaignId: d.campaignId,
+              email: d.email,
+              step: nextStep,
+              completed: nextStep >= timing.maxEmails
+            });
+          }
+        }
+      }
+
       data[targetRow - 2][sendStatusCol] = 'Sent';
       committed++;
     } catch (e) {
@@ -3564,7 +4113,7 @@ function commitQueuedDraftPromotions_(ss, queueInfo) {
   });
 
   queueInfo.promotedCount = committed;
-  return committed;
+  return { count: committed, newlyArmed: newlyArmed };
 }
 
 /**

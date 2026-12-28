@@ -650,13 +650,21 @@ function classifyCompanyAutoTriageRow_(rowInfo, minCompanyScore) {
   const dbLow = dbStatus.toLowerCase();
   const verifStatus = String(rowInfo.verificationStatus || '').trim();
   const verifLow = verifStatus.toLowerCase();
-  const fitLow = String(rowInfo.solutionFit || '').trim().toLowerCase();
+  const oppLow = String(rowInfo.companyOpportunity || '').trim().toLowerCase();
+  const ratLow = String(rowInfo.rationale || '').trim().toLowerCase();
+  const isCompetitorFlag = (
+    rowInfo.isDirectCompetitor === true ||
+    String(rowInfo.isDirectCompetitor || '').trim().toLowerCase() === 'true'
+  );
   const scoreRaw = rowInfo.score;
   const scoreNum = (scoreRaw !== '' && scoreRaw !== null && scoreRaw !== undefined) ? Number(scoreRaw) : NaN;
   const hasValidScore = Number.isFinite(scoreNum) && scoreNum >= 0 && scoreNum <= 100;
   const minScore = Number(minCompanyScore) || 80;
 
-  if (dbLow === 'disqualified' || fitLow.indexOf('competitor') >= 0 || fitLow.indexOf('disqualified') >= 0) {
+  if (dbLow === 'disqualified' ||
+      isCompetitorFlag ||
+      oppLow.indexOf('disqualified') >= 0 ||
+      ratLow.indexOf('disqualified: direct competitor') >= 0) {
     return {
       lane: 'red',
       humanStatus: 'Rejected',
@@ -737,7 +745,7 @@ function autoTriageCompaniesForCampaign_(ss, campaignId, settings, options) {
 
   const iCampCol = iCol('Campaign ID'), iCompIdCol = iCol('Company ID'), iNameCol = iCol('Company Name');
   const iCountryCol = iCol('Country'), iIndCol = iCol('Industry'), iSizeCol = iCol('Company Size');
-  const iFitCol = iCol('eValuater Solution Fit'), iScoreCol = iCol('Company Opportunity Score');
+  const iScoreCol = iCol('Company Opportunity Score');
   const iOppCol = iCol('Company Opportunity'), iTriggersCol = iCol('Business Triggers');
   const iEvUrlCol = iCol('Evidence URLs'), iVerifCol = iCol('Verification Status');
   const iHumanCol = iCol('Human Review Status'), iRatCol = iCol('Company Score Rationale');
@@ -784,7 +792,8 @@ function autoTriageCompaniesForCampaign_(ss, campaignId, settings, options) {
     const evalRes = classifyCompanyAutoTriageRow_({
       dbStatus: dbMatch ? dbMatch.status : '',
       verificationStatus: iVerifCol >= 0 ? row[iVerifCol] : '',
-      solutionFit: iFitCol >= 0 ? row[iFitCol] : '',
+      companyOpportunity: iOppCol >= 0 ? row[iOppCol] : '',
+      rationale: iRatCol >= 0 ? row[iRatCol] : '',
       score: iScoreCol >= 0 ? row[iScoreCol] : '',
       country: iCountryCol >= 0 ? row[iCountryCol] : '',
       industry: iIndCol >= 0 ? row[iIndCol] : ''
@@ -1404,11 +1413,16 @@ function evaluateCompaniesWithAiCritic_(ss, settings, candidates, options) {
     };
   });
 
-  const prompt = [
+  const promptLines = [
     'Act as a strict B2B ICP QA Critic.',
     'Target Geography: ' + (settings.country || 'Any'),
     'Target Industry: ' + (settings.industry || 'Any'),
-    'Campaign Focus / Needs: ' + (settings.campaignFocus || settings.customBusinessNeeds || 'B2B outreach'),
+    'Manual Business Needs & Triggers: ' + (settings.customBusinessNeeds || settings.campaignFocus || 'B2B outreach')
+  ];
+  if (settings.campaignFocus && settings.campaignFocus !== settings.customBusinessNeeds) {
+    promptLines.push('Campaign Focus: ' + settings.campaignFocus);
+  }
+  promptLines.push(
     '',
     'For each company below, decide:',
     '- "APPROVE" (confidence 80-100): Clearly a real operating B2B company matching the target ICP/country/industry.',
@@ -1419,7 +1433,8 @@ function evaluateCompaniesWithAiCritic_(ss, settings, candidates, options) {
     JSON.stringify(compactItems),
     '',
     'Return ONLY valid JSON: {"decisions":[{"companyId":"","decision":"APPROVE|REVIEW|REJECT","confidence":90,"reason":"short reason"}]}'
-  ].join('\n');
+  );
+  const prompt = promptLines.join('\n');
 
   try {
     const aiRes = callAI({
@@ -1485,7 +1500,7 @@ function evaluatePersonasWithAiCritic_(ss, settings, candidates, options) {
       '',
       'For each prospect draft below, verify:',
       '1) The person title reasonably matches decision-maker/influencer relevance.',
-      '2) The email draft has NO placeholder text ([Name], TBD, N/A, Not found), NO ungrounded fabricated claims, and is polite & concise.',
+      '2) The email draft has NO placeholder text ([Name], TBD, N/A, Not found), NO ungrounded fabricated claims, and is polite & concise (a blank hook on a clean generic campaign email with no fabricated claims is acceptable).',
       '- "APPROVE" (confidence 80-100): Relevant title and clean email copy ready for Gmail draft.',
       '- "REVIEW" (confidence <80): Questionable title relevance, awkward wording, or claim needing human check.',
       '- "REJECT" (confidence 85-100): Completely wrong persona or broken/spammy copy.',

@@ -81,7 +81,7 @@ Share only these two items securely (ideally via a password manager or encrypted
 ### 2. Add Client-Isolated Keys in Master Script Properties
 1. In your master Google Sheet, open **Extensions → Apps Script**.
 2. Click **Project Settings (⚙️) → Script Properties → Edit script properties**.
-3. Replace `<CLIENTNAME>` with the uppercase underscore version of the client's name from `Lists & Settings` (for example, `Pilot Acme` → `CLIENT_PILOT_ACME_`):
+3. Replace `<CLIENTNAME>` with the uppercase underscore version of the client's name from `Lists & Settings` (for example, `Acme Corp` → `CLIENT_ACME_CORP_`):
 
 | Property | Value |
 | :--- | :--- |
@@ -98,42 +98,48 @@ Share only these two items securely (ideally via a password manager or encrypted
 2. Select the client under **Client / Owner**, then select (or create) their campaign.
    * Check the **`Agent Settings`** tab: `CLIENT_<CLIENTNAME>_GMAIL_RELAY_URL` should show **`Configured in Script Properties (Protected)`** *(if only one of `_URL` or `_SECRET` is set, it shows incomplete/missing)*.
 3. In **Section 5 (`5. Search, B2B DB, Verifier & Sender`)**:
-   * **Email Sender Provider (`Email Dispatch Channel`):** Choose **`Workspace Gmail (Drafts Only)`** *(recommended first; `Google Workspace (Drafts Only)` is also accepted as a sheet alias)* — or **`Workspace Gmail (Direct Send)`** when ready for live sending. Leave **Email Sender Endpoint / Campaign ID** blank.
+   * **Email Sender Provider (`Email Dispatch Channel`):** Choose **`Workspace Gmail (Drafts Only)`** *(recommended—and note that Email 1, Email 2, and Email 3 follow-up drafts always use **Drafts Only** regardless, never auto-sending)*. Leave **Email Sender Endpoint / Campaign ID** blank.
    * **Sender Email / Mailbox & Reply-To Email Address:** Enter `email@clientdomain.com` *(if using a different alias, confirm it is verified in the client's Gmail Settings; otherwise `v2.4` safely falls back to the primary mailbox during draft creation)*.
 4. Click **💾 Save Campaign Settings**.
 5. Click **🩺 Test Connections & Budget ($0.00 Dry-Run)** and confirm the Relay & Sender checks pass before running outreach.
 
 ---
 
-## PART C — AGENCY INTERNAL: Test & Verify Drafts, Direct Send & Deliverability
+## PART C — AGENCY INTERNAL: Test Drafts, Follow-Up Sequence & Deliverability
 
-### 1. Test Safe Review Drafts First
-1. In **`Prospect Review Queue`**, mark 1–2 test prospect rows as **`Approved`** (using **✅ Approve Selected Prospect**).
+### 1. Test Safe Review Drafts First (Email 1 + Due Follow-Ups)
+1. In **`Prospect Review Queue`** (`54` columns `A:BB`), mark 1–2 test prospect rows as **`Approved`** (using **✅ Approve Selected Prospect**).
    * Confirm `Send Status` is **`Queued`** (or `Draft Failed`), `Business Email` is verified (`valid`/`risky`/`catch-all` — not `unverified` or `invalid`), and `Email Verification Date` is within **90 days** (`EmailSender.js` pauses unverified rows with `"Verification Required"` and stale rows with `"Verification expired (>90 days) — re-verify email first"`).
 2. Click **🎯 AI Prospecting Studio → 📝 Create Outreach Drafts (Safe Review)** and confirm.
 3. Verify in **`Prospect Review Queue`**:
    * **Send Status:** `Draft Created in Gmail`
-   * **Dispatch Mode (Col AT):** `Workspace Gmail (Drafts Only)` *(or `Google Workspace (Drafts Only)`)*
+   * **Dispatch Mode (Col AT):** `Workspace Gmail (Drafts Only)`
    * **Thread / Message ID (Col AU):** Populated with the client Relay's `draftId`
    * **Draft Created At (Col AV):** ISO timestamp (`yyyy-mm-dd hh:mm:ss`) recorded
+   * **Sequence Columns (`AY:BB`):** `Sequence Step` = `0`, `Sequence Status` = `Draft Only (Awaiting Email 1)`
    * **Send Error:** Blank/cleared
-4. Have the client check `email@clientdomain.com` → **Gmail → Drafts** to verify the subject, body, Sender Display Name, Reply-To, and CASL opt-out footer look right.
+4. Have the client check `email@clientdomain.com` → **Gmail → Drafts** to verify the subject, body, Sender Display Name, Reply-To, and CASL opt-out footer look right, then send **Email 1** manually from Gmail.
+5. Once **Deliverability Sync** detects Email 1 was sent manually, `AY:BB` updates to `Sequence Step = 1`, `Active (Next Due)`, and `Next Follow-Up Due` (`+5` business days). When that due date arrives (with no reply, decline, opt-out, or bounce), clicking **📝 Create Outreach Drafts (Safe Review)** creates **Email 2** (and later **Email 3**, `+7` business days after Email 2 `Sent`) as safe Gmail Drafts using `Re: <Email 1 Subject>` (`v2.4` requires no upgrade).
 
-### 2. Verify Direct Send & Duplicate-Send Protection
-* When ready for live sending (`Workspace Gmail (Direct Send)` via **✉️ Send Approved Outreach Emails**):
+### 2. Optional Manual Direct Send & Duplicate-Send Protection
+* If a campaign explicitly uses `Workspace Gmail (Direct Send)` via the manual **✉️ Send Approved Outreach Emails** menu button (with explicit confirmation):
+  * Only **Email 1** `Queued` rows are touched (never `Sent` follow-up rows).
   * Normal sends log **`Sent`** inline in **`EmailEvents`** (outside `ScriptLock`) with the captured `Message-ID` / `draftId`, record `Sent At` (`yyyy-mm-dd hh:mm:ss`), and enforce per-client `DAILY_SEND_LIMIT` (`25`/day default) and client-scoped suppression checks.
-  * **Built-in v2.4 + `EmailSender.js` / `EmailDispatchers.js` Safety:**
+  * **Built-in `v2.4` + `EmailSender.js` / `EmailDispatchers.js` Safety:**
     * `ClientGmailRelay.gs` strictly separates draft creation from `.send()`. Alias fallback only runs pre-send; if `.send()` throws an unexpected error, the relay returns `ambiguous: true` without retrying internally.
-    * On the agency side, `EmailSender.js` coordinates batches with a `90s` `OUTREACH_BATCH_LEASE` and writes a pre-dispatch `OUTREACH_INFLIGHT_RESERVATION` (plus `IN_FLIGHT_RESERVED:` in `Send Error`) before calling `EmailDispatchers.js` (`45s` HTTP timeout).
-    * Definite pre-send rejections (e.g., invalid secret, invalid email, HTTP `400`/`401`/`403`/`404`/`429`) safely mark `Draft Failed`; any **ambiguous** error (timeout, `5xx`, or `ambiguous: true`) leaves `Send Status` untouched, writes **`DO NOT AUTO-RETRY:`** to `Send Error`, and saves a durable guard (`OUTREACH_PERSISTED_DISPATCH_GUARDS`) so duplicate emails are never blindly retried. *(Check the client's Sent/Drafts folder before clearing `Send Error` to retry.)*
+    * `EmailSender.js` coordinates batches with a `90s` `OUTREACH_BATCH_LEASE` and writes a pre-dispatch `OUTREACH_INFLIGHT_RESERVATION` before calling `EmailDispatchers.js` (`45s` HTTP timeout). Definite pre-send rejections mark `Draft Failed`; ambiguous errors leave `Send Status` untouched and write **`DO NOT AUTO-RETRY:`** to `Send Error`.
 
-### 3. Verify Deliverability Sync & Opt-Out Reply Guard (v2.4)
+### 3. Verify Deliverability Sync, OOO Pauses & Reply Classification (`v2.4`)
 1. Confirm **🎯 AI Prospecting Studio → ⏱️ Enable Hourly Deliverability Sync** is active *(or run **🔄 Sync Email Deliverability Events** from the menu / **⚡ Sync Events** in Control Panel Section 6 on demand)*.
-2. Confirm **`EmailEvents`** and **`Email Deliverability`** track:
-   * **Manual Draft Sends & Multi-Page Polling:** Drafts sent manually from the client's Gmail Drafts folder are detected via `GmailApp.getDrafts()` (no 50-draft cap), promoted to `Sent` in `Prospect Review Queue`, and logged in `EmailEvents`. `EmailEventsDeliverability.js` polls the relay with a `30s` HTTP timeout and paginates `partial` / `nextCursor` responses (up to `10` pages per sync, saving a `2`-hour resume cursor if paused near the `250s` sync runtime budget).
-   * **Delivery & Bounces (`6`-Column Client-Scoped Suppression):** Messages with no bounce after `4` hours confirm as **`Delivered`**; verified SMTP bounces log as **`Hard`** or **`Soft`**, and `Hard` bounces auto-suppress into **6-column `Lists & Settings`** (`List name = "Suppression - Email"`, `Active status = "Active"`, `Client Scope`, `Reason / Source`, `Date Added`) and update matching-client rows in `Prospect Review Queue`.
-   * **Replies & Opt-Out Guard (v2.4):** Replies from tracked recipients strip HTML/quoted threads, mobile signatures, and CASL footers into a clean `bodySnippet` (max `500` chars) + `inReplyTo`, so `"Unsubscribe"` / `"Opt out"` replies auto-suppress into **6-column `Lists & Settings`** (`List name = "Suppression - Opt-Out Email"`, client-scoped) without false positives from your quoted footer, and update matching-client rows in `Prospect Review Queue`.
-   * **Dashboard & Count Reconciliation Check:** Open **`Email Deliverability`** (which uses unbounded `EmailEvents` formulas with no 1,000-row cap), check `Client Filter` (`B3`) / `Campaign Filter` (`D3`), and confirm **`D89`** (`COUNT RECONCILIATION`) reads **`RECONCILED`**.
+2. Confirm **`EmailEvents`**, **`Prospect Review Queue` (`AY:BB`)**, and **`Email Deliverability`** track:
+   * **Manual Draft Sends & Multi-Page Polling:** Drafts sent manually from the client's Gmail Drafts folder are detected via `GmailApp.getDrafts()` (no 50-draft cap), promoted to `Sent` in `Prospect Review Queue`, advance `Sequence Step` (`0 → 1 → 2 → 3`), schedule `Next Follow-Up Due` (`+5` / `+7` business days) or `Completed (3/3 Sent)`, and log `Sent` in `EmailEvents`. `EmailEventsDeliverability.js` polls the relay with a `30s` HTTP timeout and paginates `partial` / `nextCursor` responses (up to `10` pages per sync, saving a `2`-hour resume cursor if paused near the `250s` sync budget).
+   * **Delivery & Bounces (`6`-Column Client-Scoped Suppression):** Messages with no bounce after `4` hours confirm as **`Delivered`**; verified SMTP bounces log as **`Hard`** or **`Soft`**. Hard bounces stop the sequence (`Suppressed - Hard Bounce`), clear `Next Follow-Up Due`, auto-suppress into `Lists & Settings` (`Suppression - Email`), and reject any unsent duplicate queue rows.
+   * **Replies, Out-of-Office & Opt-Out Guard (`v2.4`):** Replies strip HTML/quoted threads, mobile signatures, and CASL footers into a clean `bodySnippet` (max `500` chars) + `inReplyTo`:
+     * **Out-of-Office / Automatic Replies:** Sets `Paused (Out of Office)`, pushes `Next Follow-Up Due` out (return date `+2` business days or `+7` days fallback), and does **not** send a takeover alert.
+     * **Soft Declines:** Stops cleanly (`Closed — Not Interested`); no escalation alert.
+     * **Opt-Out / Unsubscribe:** Stops (`Suppressed - Opt-Out`) and auto-suppresses into `Lists & Settings` (`Suppression - Opt-Out Email`, client-scoped).
+     * **Human Replies / Deferrals / Referrals:** Stops the sequence (`Stopped — Replied (Action Needed)` / `Stopped — Deferred` / `Stopped — Referral` — never `"Sales Qualified"`) and sends one neutral digest email per client so you assess interest manually.
+   * **Dashboard & Count Reconciliation Check:** Open **`Email Deliverability`** (unbounded `EmailEvents` formulas), check `Client Filter` (`B3`) / `Campaign Filter` (`D3`), and confirm **`D89`** (`COUNT RECONCILIATION`) reads **`RECONCILED`**.
 
 ---
 
@@ -1073,4 +1079,3 @@ function jsonResponse_(obj) {
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 }
-```

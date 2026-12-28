@@ -66,6 +66,10 @@ const APP_CONFIG = Object.freeze({
   deliverabilityDashboardSheetName: 'Email Deliverability',
   deliverabilityLookbackDays: 7,
   deliverabilityDeliveryGraceHours: 4,
+  sequenceMaxEmails: 3,
+  followUp1WaitBusinessDays: 5,
+  followUp2WaitBusinessDays: 7,
+  oooPauseDays: 7,
 
   // Canonical Provider Option Lists (Used by ControlPanel, Audits & Agents)
   searchProviders: Object.freeze([
@@ -190,10 +194,7 @@ const APP_CONFIG = Object.freeze({
       name: 'Company Intelligence',
       headers: [
         'Campaign ID', 'Campaign Name', 'Company ID', 'Company Name', 'Country',
-        'Industry', 'Company Size', 'ESG Frameworks', 'Reporting Obligations',
-        'ESG Reporting Maturity', 'Supply Chain Profile', 'Scope 3 Exposure',
-        'Sustainability Data Needs', 'Digital Transformation Signals', 'ESG Governance',
-        'Business Triggers', 'eValuater Solution Fit', 'Company Opportunity Score',
+        'Industry', 'Company Size', 'Business Triggers', 'Company Opportunity Score',
         'Company Opportunity', 'Evidence URLs', 'Evidence Checked Date',
         'Verification Status', 'Human Review Status', 'Last Enriched At', 'Company Score Rationale'
       ]
@@ -215,14 +216,8 @@ const APP_CONFIG = Object.freeze({
       headers: [
         'Campaign ID', 'Campaign Name', 'Persona Mapper Enabled', 'AI Provider',
         'AI Model', 'Persona Titles', 'Search Keywords', 'Campaign Focus',
-        'Evidence Period Months', 'Research Depth', 'Include ESG Reporting Obligations',
-        'Include ESG Reporting Maturity', 'Include Supply Chain Complexity',
-        'Include Scope 3 Exposure', 'Include Sustainability Data Challenges',
-        'Include Digital Transformation', 'Include ESG Governance', 'Include Business Triggers',
-        'Include eValuater Solution Fit', 'Weight ESG Reporting Relevance',
-        'Weight Supply Chain Complexity', 'Weight Sustainability Data Needs',
-        'Weight Digital Transformation Relevance', 'Weight Business Triggers',
-        'Weight eValuater Solution Fit', 'Minimum Company Opportunity Score',
+        'Evidence Period Months', 'Research Depth', 'Weight Business Need Fit',
+        'Weight ICP Fit', 'Minimum Company Opportunity Score',
         'Minimum Persona Confidence', 'Minimum Email Priority Score',
         'Human Approval Required', 'Auto Send Enabled', 'Email Priority Weight Company Score',
         'Email Priority Weight Persona Fit', 'Email Priority Weight Buying Signal',
@@ -245,7 +240,8 @@ const APP_CONFIG = Object.freeze({
         'Email Verification Date', 'Email Verification Provider', 'Email Identity Confidence',
         'Email Verification Notes', 'Queue Status', 'Compliance Status', 'Suppression Check',
         'Date Added', 'Personalized Hook', 'Dispatch Mode', 'Thread / Message ID', 'Draft Created At',
-        'Jurisdiction', 'Lawful Basis / Provenance'
+        'Jurisdiction', 'Lawful Basis / Provenance', 'Sequence Step', 'Sequence Status',
+        'Next Follow-Up Due', 'Reply / Sequence Note'
       ]
     },
     {

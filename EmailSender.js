@@ -53,7 +53,15 @@ function sendApprovedOutreachEmails() {
  * Routes Microsoft 365 campaigns to Microsoft 365 Drafts and all other campaigns to Workspace Gmail Drafts.
  */
 function createGmailDraftsForApprovedProspects() {
-  processOutreachQueue_(true);
+  const e1Res = processOutreachQueue_(true, { suppressEmptyAlert: true });
+  if (e1Res && e1Res.cancelled) {
+    return;
+  }
+  const hasE1Activity = Boolean(e1Res && !e1Res.noReady);
+  createDueFollowUpDrafts_({
+    showEmptyAlert: !hasE1Activity,
+    emptyFallbackMsg: (e1Res && e1Res.noReady && e1Res.message) ? e1Res.message : ''
+  });
 }
 
 /**
@@ -816,7 +824,14 @@ function mapSenderQueueColumns_(headers) {
     suppressionCol: findSenderHeaderCol_(headers, ['Suppression Check']),
     verifStatusCol: findSenderHeaderCol_(headers, ['Email Verification Status', 'Verification Status']),
     verifDateCol: findSenderHeaderCol_(headers, ['Email Verification Date', 'Verification Date', 'Verified Date', 'Verified At']),
-    reviewedAtCol: findSenderHeaderCol_(headers, ['Reviewed At', 'Approved At', 'Review Date'])
+    reviewedAtCol: findSenderHeaderCol_(headers, ['Reviewed At', 'Approved At', 'Review Date']),
+    titleCol: findSenderHeaderCol_(headers, ['Title']),
+    industryCol: findSenderHeaderCol_(headers, ['Industry']),
+    personaTypeCol: findSenderHeaderCol_(headers, ['Persona Type']),
+    seqStepCol: findSenderHeaderCol_(headers, ['Sequence Step']),
+    seqStatusCol: findSenderHeaderCol_(headers, ['Sequence Status']),
+    nextDueCol: findSenderHeaderCol_(headers, ['Next Follow-Up Due']),
+    seqNoteCol: findSenderHeaderCol_(headers, ['Reply / Sequence Note'])
   };
 }
 
@@ -1284,8 +1299,10 @@ function processOutreachQueue_(forceDrafts, options) {
         '1. Set Human Approval Status or Review Status to "Approved"\n' +
         '2. Ensure Send Status is "Queued" or "Draft Failed"\n' +
         '3. Ensure Business Email is verified within 90 days and Subject/Body are filled.';
-      ui.alert('No Prospects Ready', noReadyMsg, ui.ButtonSet.OK);
-      return { success: true, count: 0, message: noReadyMsg };
+      if (!opts.suppressEmptyAlert) {
+        ui.alert('No Prospects Ready', noReadyMsg, ui.ButtonSet.OK);
+      }
+      return { success: true, count: 0, noReady: true, message: noReadyMsg };
     }
 
     let previewConfig;
@@ -2336,7 +2353,8 @@ function processOutreachQueue_(forceDrafts, options) {
     }
   }
 
-  if (completionAlertBody) {
+  const isNoReadyAlert = (completionAlertTitle === 'No Prospects Ready');
+  if (completionAlertBody && !(opts.suppressEmptyAlert && isNoReadyAlert)) {
     if (ui) {
       ui.alert(completionAlertTitle || 'Outreach Completed', completionAlertBody, ui.ButtonSet.OK);
     } else {
@@ -2355,6 +2373,7 @@ function processOutreachQueue_(forceDrafts, options) {
   return {
     success: !didFailRun,
     count: successCount,
+    noReady: isNoReadyAlert,
     failCount: failCount,
     ambiguousFailCount: ambiguousFailCount,
     pausedByLimitCount: pausedByLimitCount,
@@ -2362,4 +2381,447 @@ function processOutreachQueue_(forceDrafts, options) {
     stoppedByTimeBudgetCount: stoppedByTimeBudgetCount,
     message: completionAlertBody || ''
   };
+}
+
+function formatSenderDateOnlyIso_(rawVal, ss) {
+  if (!rawVal) return '';
+  const tz = (ss && typeof ss.getSpreadsheetTimeZone === 'function')
+    ? ss.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+  if (rawVal instanceof Date) {
+    return isNaN(rawVal.getTime()) ? '' : Utilities.formatDate(rawVal, tz, 'yyyy-MM-dd');
+  }
+  const s = String(rawVal).trim();
+  const iso = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (iso) return iso[1];
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? '' : Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+}
+
+function getFollowUpCampaignContext_(ss, campaignId) {
+  const ctx = { campaignFocus: '', customBusinessNeeds: '', emailCta: '' };
+  if (!ss || !campaignId) return ctx;
+
+  if (typeof getPersonaMapperSettings_ === 'function') {
+    try {
+      const pm = getPersonaMapperSettings_(ss, campaignId);
+      if (pm) {
+        ctx.campaignFocus = String(pm['Campaign Focus'] || '').trim();
+        ctx.customBusinessNeeds = String(pm['Custom Business Needs'] || '').trim();
+        ctx.emailCta = String(pm['Email CTA'] || '').trim();
+        if (ctx.campaignFocus || ctx.customBusinessNeeds || ctx.emailCta) return ctx;
+      }
+    } catch (e) {}
+  }
+
+  const campSheet = ss.getSheetByName('Campaigns');
+  if (!campSheet || campSheet.getLastRow() <= 1) return ctx;
+  const rows = campSheet.getDataRange().getValues();
+  const hdrs = rows[0].map(function(h) { return String(h || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); });
+  const idIdx = hdrs.indexOf('CAMPAIGNID') >= 0 ? hdrs.indexOf('CAMPAIGNID') : 0;
+  const focusIdx = hdrs.indexOf('CAMPAIGNFOCUS');
+  const needsIdx = hdrs.indexOf('CUSTOMBUSINESSNEEDS');
+  const jsonIdx = hdrs.indexOf('CAMPAIGNCONFIGJSON');
+
+  for (let r = 1; r < rows.length; r++) {
+    if (String(rows[r][idIdx] || '').trim().toLowerCase() !== String(campaignId).trim().toLowerCase()) continue;
+    if (focusIdx >= 0 && rows[r][focusIdx]) ctx.campaignFocus = String(rows[r][focusIdx]).trim();
+    if (needsIdx >= 0 && rows[r][needsIdx]) ctx.customBusinessNeeds = String(rows[r][needsIdx]).trim();
+    if (jsonIdx >= 0 && rows[r][jsonIdx]) {
+      try {
+        const parsed = JSON.parse(rows[r][jsonIdx]);
+        if (parsed && typeof parsed === 'object') {
+          if (!ctx.campaignFocus && parsed.campaignFocus) ctx.campaignFocus = String(parsed.campaignFocus).trim();
+          if (!ctx.customBusinessNeeds && parsed.customBusinessNeeds) ctx.customBusinessNeeds = String(parsed.customBusinessNeeds).trim();
+          if (parsed.emailCta) ctx.emailCta = String(parsed.emailCta).trim();
+        }
+      } catch (e2) {}
+    }
+    break;
+  }
+  return ctx;
+}
+
+/**
+ * Builds Email 2 (Follow-Up 1, 60-90 words) or Email 3 (Final Email, 45-70 words)
+ * matching Outreach_Sequence_Skill.md Sections 3 & 4 ($0.00 AI tokens).
+ */
+function buildFollowUpDraftCopy_(rowInfo, nextStep, campaignConfig, campContext) {
+  const info = rowInfo || {};
+  const cfg = campaignConfig || {};
+  const ctx = campContext || {};
+
+  const rawBaseSubj = String(info.originalSubject || '').replace(/^(?:\s*re:\s*)+/i, '').trim();
+  const cName = String(info.companyName || '').trim();
+  const subject = 'Re: ' + (rawBaseSubj || (cName ? ('Introduction — ' + cName) : 'Quick follow-up'));
+
+  const nameStr = String(info.leadName || '').trim();
+  const firstName = nameStr ? nameStr.split(/\s+/)[0] : 'there';
+  const rawInd = String(info.industry || '').trim();
+  const cleanInd = (!rawInd || /^(not found|unknown|n\/a|na|none)$/i.test(rawInd)) ? '' : rawInd;
+  const pType = String(info.personaType || 'Key Decision Maker').trim().toLowerCase();
+
+  const senderName = String(cfg.senderName || '').trim() || 'Growth Target Team';
+  const senderTitle = String(cfg.senderTitle || '').trim();
+  const senderCompany = String(cfg.senderCompany || cfg.clientName || 'Growth Target').trim();
+  const sigLine = senderTitle ? (senderTitle + ' | ' + senderCompany) : senderCompany;
+
+  const focusRaw = String(ctx.campaignFocus || '').replace(/\s+/g, ' ').trim();
+  const firstNeedLine = String(ctx.customBusinessNeeds || '')
+    .split(/\r?\n+/)
+    .map(function(l) { return l.replace(/^[-•*\s]+/, '').trim(); })
+    .filter(Boolean)[0] || '';
+  const focusPhrase = (focusRaw && focusRaw.length <= 120)
+    ? focusRaw.replace(/\.+$/, '')
+    : (firstNeedLine ? firstNeedLine.slice(0, 120).replace(/\.+$/, '') : 'compliance and operational reporting workflows');
+
+  const rawCta = String(ctx.emailCta || '').trim();
+  const expandedCta = rawCta
+    ? rawCta
+        .replace(/\{\{\s*company\s*\}\}/gi, cName || 'your team')
+        .replace(/\{\{\s*industry\s*\}\}/gi, cleanInd || 'peer')
+        .replace(/\s+/g, ' ')
+        .trim()
+    : '';
+
+  if (Number(nextStep) === 3) {
+    const body3 = [
+      'Hi ' + firstName + ',',
+      '',
+      'Closing the loop on my earlier note—I know priorities fill up quickly and this may not be top of mind right now.',
+      '',
+      'If ' + focusPhrase + ' moves up the list' + (cName ? (' at ' + cName) : '') + ' later this year, feel free to reply anytime and I\'ll be glad to share a quick overview.',
+      '',
+      'No need to reply otherwise—wishing you and the team a great quarter.',
+      '',
+      'Best regards,',
+      senderName,
+      sigLine
+    ].join('\n');
+    return { subject: subject, body: body3 };
+  }
+
+  let angleLine = 'Teams focused on ' + focusPhrase + ' often find most hours go to manual spreadsheet tracking and chasing updates rather than decision-making.';
+  let defaultCta = 'Worth sharing a brief 2-minute overview tailored' + (cName ? (' to ' + cName) : '') + '?';
+
+  if (pType.indexOf('economic') >= 0) {
+    angleLine = 'For executive teams, the biggest drag around ' + focusPhrase + ' usually isn\'t intent—it\'s hidden compliance risk and audit bottlenecks across ' + (cleanInd ? (cleanInd + ' operations.') : 'the business.');
+    defaultCta = 'Open to seeing a brief 1-page example of how ' + (cleanInd ? (cleanInd + ' ') : 'peer ') + 'teams handle this?';
+  } else if (pType.indexOf('technical') >= 0) {
+    angleLine = 'When technical leads evaluate ' + focusPhrase + ', the key question is usually keeping data audit-ready with minimal lift alongside existing tools.';
+    defaultCta = 'Happy to share how this fits alongside existing reporting workflows—useful to compare notes?';
+  }
+
+  const body2 = [
+    'Hi ' + firstName + ',',
+    '',
+    'Following up briefly on my note above. ' + angleLine,
+    '',
+    expandedCta || defaultCta,
+    '',
+    'Best regards,',
+    senderName,
+    sigLine
+  ].join('\n');
+
+  return { subject: subject, body: body2 };
+}
+
+/**
+ * Strictly Drafts-Only follow-up engine (Option 1): creates Email 2 or Email 3 drafts
+ * for due active-campaign rows whose previous email was manually sent and confirmed
+ * by Deliverability Sync. Never auto-sends.
+ */
+function createDueFollowUpDrafts_(options) {
+  const opts = options || {};
+  const suppressUi = Boolean(opts.silent);
+  let ui = null;
+  if (!suppressUi) {
+    try { ui = SpreadsheetApp.getUi(); } catch (e) {}
+  }
+
+  if (typeof dispatchOutreach_ !== 'function' ||
+      typeof getCampaignSenderSettings_ !== 'function' ||
+      typeof appendCaslOptOutFooter_ !== 'function' ||
+      typeof isMicrosoft365Provider_ !== 'function') {
+    return { success: false, count: 0, message: 'EmailDispatchers.js is not loaded.' };
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (!ss) return { success: false, count: 0, message: 'Active spreadsheet not accessible.' };
+
+  const activeCampaignId = String(
+    opts.campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '') || ''
+  ).trim();
+  if (!activeCampaignId) return { success: true, count: 0, message: '' };
+
+  let campaignConfig;
+  try {
+    if (typeof assertCampaignRunnable_ === 'function') {
+      assertCampaignRunnable_(ss, activeCampaignId, { allowDraft: true, actionLabel: 'Follow-Up Draft Creation' });
+    }
+    campaignConfig = getCampaignSenderSettings_(ss, activeCampaignId);
+  } catch (guardErr) {
+    const gMsg = String(guardErr && guardErr.message ? guardErr.message : guardErr);
+    if (opts.showEmptyAlert && ui) ui.alert('Follow-Up Drafts Blocked', gMsg, ui.ButtonSet.OK);
+    return { success: false, count: 0, message: gMsg };
+  }
+
+  const clientName = campaignConfig.clientName;
+  const configuredProv = String(campaignConfig.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
+  const cfgLow = configuredProv.toLowerCase();
+  const isSequencerOrWebhook = (
+    cfgLow.indexOf('smartlead') >= 0 ||
+    cfgLow.indexOf('instantly') >= 0 ||
+    cfgLow.indexOf('webhook') >= 0 ||
+    cfgLow.indexOf('custom') >= 0
+  );
+  if (isSequencerOrWebhook) {
+    if (opts.showEmptyAlert && ui && opts.emptyFallbackMsg) {
+      ui.alert('No Prospects Ready', opts.emptyFallbackMsg, ui.ButtonSet.OK);
+    }
+    return { success: true, count: 0, message: '' };
+  }
+
+  const isM365 = isMicrosoft365Provider_(cfgLow);
+  const draftProvider = isM365 ? 'Microsoft 365 (Drafts Only)' : 'Workspace Gmail (Drafts Only)';
+  const finalStatusLabel = isM365 ? 'Draft Created' : 'Draft Created in Gmail';
+
+  const sheet = ss.getSheetByName('Prospect Review Queue');
+  if (!sheet || sheet.getLastRow() < 2) {
+    if (opts.showEmptyAlert && ui && opts.emptyFallbackMsg) {
+      ui.alert('No Prospects Ready', opts.emptyFallbackMsg, ui.ButtonSet.OK);
+    }
+    return { success: true, count: 0, message: '' };
+  }
+
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+  const cols = mapSenderQueueColumns_(headers);
+  if (cols.seqStepCol < 0 || cols.seqStatusCol < 0 || cols.nextDueCol < 0) {
+    if (opts.showEmptyAlert && ui && opts.emptyFallbackMsg) {
+      ui.alert('No Prospects Ready', opts.emptyFallbackMsg, ui.ButtonSet.OK);
+    }
+    return { success: true, count: 0, message: '' };
+  }
+
+  const tz = (ss && typeof ss.getSpreadsheetTimeZone === 'function') ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+  const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  const maxEmails = (typeof APP_CONFIG !== 'undefined' && Number(APP_CONFIG.sequenceMaxEmails) > 0)
+    ? Number(APP_CONFIG.sequenceMaxEmails)
+    : 3;
+  const suppressionRules = loadSenderSuppressionRules_(ss, clientName);
+  const rolePrefixes = ['info@', 'support@', 'sales@', 'admin@', 'billing@', 'contact@', 'help@', 'office@', 'jobs@', 'careers@'];
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  const allData = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
+  const dueItems = [];
+
+  for (let i = 0; i < allData.length; i++) {
+    const row = allData[i];
+    const rowIndex = i + 2;
+    const cid = cols.campIdCol >= 0 ? String(row[cols.campIdCol] || '').trim() : '';
+    if (cid.toLowerCase() !== activeCampaignId.toLowerCase()) continue;
+
+    const sendStLow = cols.sendStatusCol >= 0 ? String(row[cols.sendStatusCol] || '').trim().toLowerCase() : '';
+    if (sendStLow !== 'sent') continue;
+
+    const currStep = parseInt(row[cols.seqStepCol], 10) || 0;
+    if (currStep < 1 || currStep >= maxEmails) continue;
+
+    const seqStLow = String(row[cols.seqStatusCol] || '').trim().toLowerCase();
+    if (seqStLow !== 'active (next due)' && seqStLow !== 'paused (out of office)') continue;
+
+    const dueIso = formatSenderDateOnlyIso_(row[cols.nextDueCol], ss);
+    if (!dueIso || dueIso > todayIso) continue;
+
+    const email = cols.emailCol >= 0 ? String(row[cols.emailCol] || '').trim() : '';
+    const emailLow = email.toLowerCase();
+    const emailDom = emailLow.indexOf('@') >= 0 ? emailLow.split('@')[1] : '';
+    const revLow = cols.reviewStatusCol >= 0 ? String(row[cols.reviewStatusCol] || '').trim().toLowerCase() : '';
+    const apprLow = cols.humanApprCol >= 0 ? String(row[cols.humanApprCol] || '').trim().toLowerCase() : '';
+    const compLow = cols.complianceCol >= 0 ? String(row[cols.complianceCol] || '').trim().toLowerCase() : '';
+    const suppLow = cols.suppressionCol >= 0 ? String(row[cols.suppressionCol] || '').trim().toLowerCase() : '';
+    const verifLow = cols.verifStatusCol >= 0 ? String(row[cols.verifStatusCol] || '').trim().toLowerCase() : '';
+    const verifDateRaw = cols.verifDateCol >= 0 ? row[cols.verifDateCol] : null;
+
+    if (revLow === 'rejected' || apprLow.indexOf('rejected') === 0) continue;
+    if (compLow.indexOf('failed') >= 0 || suppLow.indexOf('blocked') >= 0) continue;
+    if (!emailRegex.test(emailLow) || rolePrefixes.some(function(p) { return emailLow.indexOf(p) === 0; })) continue;
+    if (suppressionRules.emails[emailLow] || (emailDom && suppressionRules.domains[emailDom])) continue;
+    if (!verifLow || verifLow === 'unverified' || verifLow === 'invalid') continue;
+    if (isEmailVerificationExpired_(verifDateRaw, EMAIL_VERIFICATION_TTL_DAYS_DEFAULT_)) continue;
+
+    const origSubj = (cols.approvedSubjectCol >= 0 && row[cols.approvedSubjectCol])
+      ? String(row[cols.approvedSubjectCol]).trim()
+      : (cols.subjectCol >= 0 ? String(row[cols.subjectCol] || '').trim() : '');
+
+    dueItems.push({
+      rowIndex: rowIndex,
+      campaignId: cid,
+      email: email,
+      nextStep: currStep + 1,
+      originalSubject: origSubj,
+      leadName: cols.leadNameCol >= 0 ? String(row[cols.leadNameCol] || '').trim() : '',
+      title: cols.titleCol >= 0 ? String(row[cols.titleCol] || '').trim() : '',
+      companyName: cols.companyCol >= 0 ? String(row[cols.companyCol] || '').trim() : '',
+      industry: cols.industryCol >= 0 ? String(row[cols.industryCol] || '').trim() : '',
+      personaType: cols.personaTypeCol >= 0 ? String(row[cols.personaTypeCol] || '').trim() : ''
+    });
+  }
+
+  if (dueItems.length === 0) {
+    if (opts.showEmptyAlert && ui) {
+      const msg = (opts.emptyFallbackMsg ? (opts.emptyFallbackMsg + '\n\n') : '') +
+        'No follow-up drafts (Email 2 or Email 3) are due today (' + todayIso + ') for "' + activeCampaignId + '".';
+      ui.alert('No Drafts Ready', msg, ui.ButtonSet.OK);
+    }
+    return { success: true, count: 0, message: '' };
+  }
+
+  if (ui) {
+    const cYesNo = ui.alert(
+      'Create Due Follow-Up Drafts (Drafts Only)',
+      'Found ' + dueItems.length + ' due follow-up draft(s) for "' + activeCampaignId + '" (' + clientName + ') via ' + draftProvider + ':\n\n' +
+      dueItems.slice(0, 6).map(function(it) {
+        return '• Email ' + it.nextStep + ' → ' + it.email + (it.companyName ? (' (' + it.companyName + ')') : '');
+      }).join('\n') + (dueItems.length > 6 ? ('\n...and ' + (dueItems.length - 6) + ' more') : '') +
+      '\n\nFollow-ups are ALWAYS created as drafts for review (never auto-sent). Proceed?',
+      ui.ButtonSet.YES_NO
+    );
+    if (cYesNo !== ui.Button.YES) {
+      return { success: false, count: 0, cancelled: true, message: 'Follow-up draft creation cancelled.' };
+    }
+  }
+
+  const batchRunId = 'FU-' + Utilities.getUuid().slice(0, 10).toUpperCase();
+  const runStartMs = Date.now();
+  const leaseLock = LockService.getScriptLock();
+  if (!leaseLock.tryLock(10000)) {
+    return { success: false, count: 0, message: 'Lock busy — retry follow-up drafts shortly.' };
+  }
+  let leaseHeld = false;
+  try {
+    const resLease = acquireOrRenewOutreachBatchLease_(batchRunId, clientName, activeCampaignId, draftProvider);
+    if (!resLease.ok) {
+      return { success: false, count: 0, message: 'Another outreach operation is running. Try again shortly.' };
+    }
+    leaseHeld = true;
+  } finally {
+    if (leaseLock.hasLock()) leaseLock.releaseLock();
+  }
+
+  const campContext = getFollowUpCampaignContext_(ss, activeCampaignId);
+  let createdCount = 0;
+  let failCount = 0;
+  const createdSummary = [];
+
+  try {
+    for (let idx = 0; idx < dueItems.length; idx++) {
+      if (Date.now() - runStartMs > OUTREACH_MAX_BATCH_RUNTIME_MS_) break;
+      if (idx > 0) Utilities.sleep(250);
+
+      const it = dueItems[idx];
+      const draftCopy = buildFollowUpDraftCopy_(it, it.nextStep, campaignConfig, campContext);
+      const compliantBody = appendCaslOptOutFooter_(draftCopy.body, campaignConfig, ss);
+      const dispatchItem = {
+        rowIndex: it.rowIndex,
+        campaignId: it.campaignId,
+        email: it.email,
+        subject: draftCopy.subject,
+        body: compliantBody,
+        leadName: it.leadName,
+        companyName: it.companyName
+      };
+
+      let dispatchRes = null;
+      let dispatchErr = null;
+      try {
+        dispatchRes = dispatchOutreach_(dispatchItem, draftProvider, campaignConfig, ss, {}) || {};
+      } catch (err) {
+        dispatchErr = err;
+      }
+
+      const wLock = LockService.getScriptLock();
+      if (wLock.tryLock(15000)) {
+        try {
+          const liveRowIdx = locateQueueRowIndex_(sheet, cols, it);
+          if (liveRowIdx >= 2) {
+            if (dispatchErr) {
+              failCount++;
+              if (cols.sendErrorCol >= 0) {
+                try {
+                  writeSenderCellWithRetry_(sheet, liveRowIdx, cols.sendErrorCol, 'Follow-up draft error (Email ' + it.nextStep + '): ' + String(dispatchErr.message || dispatchErr).slice(0, 260));
+                } catch (e1) {}
+              }
+            } else {
+              createdCount++;
+              const trackedId = String(dispatchRes.queueTrackId || dispatchRes.providerMessageId || dispatchRes.draftId || '').trim();
+              const nowIso = getStudioIsoTimestamp_(new Date(), ss);
+              const stepLabel = it.nextStep >= maxEmails ? ('Email ' + it.nextStep + ' final') : ('Email ' + it.nextStep + ' follow-up');
+              if (cols.sendStatusCol >= 0) writeSenderCellWithRetry_(sheet, liveRowIdx, cols.sendStatusCol, finalStatusLabel);
+              if (cols.dispatchModeCol >= 0) writeSenderCellWithRetry_(sheet, liveRowIdx, cols.dispatchModeCol, draftProvider);
+              if (cols.threadMsgIdCol >= 0 && trackedId) writeSenderCellWithRetry_(sheet, liveRowIdx, cols.threadMsgIdCol, trackedId, '@');
+              if (cols.draftCreatedAtCol >= 0) writeSenderCellWithRetry_(sheet, liveRowIdx, cols.draftCreatedAtCol, nowIso, 'yyyy-mm-dd hh:mm:ss');
+              if (cols.seqNoteCol >= 0) writeSenderCellWithRetry_(sheet, liveRowIdx, cols.seqNoteCol, stepLabel + ' draft created (' + todayIso + ') — review & send manually.');
+              if (cols.sendErrorCol >= 0) writeSenderCellWithRetry_(sheet, liveRowIdx, cols.sendErrorCol, '');
+              createdSummary.push('• Email ' + it.nextStep + ' → ' + it.email + (it.companyName ? (' (' + it.companyName + ')') : ''));
+            }
+          }
+          acquireOrRenewOutreachBatchLease_(batchRunId, clientName, activeCampaignId, draftProvider);
+          SpreadsheetApp.flush();
+        } finally {
+          if (wLock.hasLock()) wLock.releaseLock();
+        }
+      }
+    }
+  } finally {
+    if (leaseHeld) {
+      const rLock = LockService.getScriptLock();
+      const got = rLock.tryLock(5000);
+      try {
+        releaseOutreachBatchLease_(batchRunId);
+      } finally {
+        if (got && rLock.hasLock()) rLock.releaseLock();
+      }
+    }
+  }
+
+  logSenderExecutionEvent_(
+    ss,
+    activeCampaignId,
+    'OUTREACH_FOLLOWUP_DRAFTS_CREATED',
+    draftProvider,
+    failCount > 0 && createdCount === 0 ? 'ERROR' : (failCount > 0 ? 'WARN' : 'SUCCESS'),
+    '[' + clientName + '] Created ' + createdCount + ' follow-up draft(s)' + (failCount > 0 ? (', ' + failCount + ' failed') : '') + ' (Drafts Only).'
+  );
+
+  if (createdCount > 0 && activeCampaignId.toUpperCase().indexOf('PILOT-') !== 0) {
+    try {
+      let recipient = '';
+      if (typeof getClientAlertEmail_ === 'function') recipient = getClientAlertEmail_(clientName);
+      if (!recipient) { try { recipient = Session.getActiveUser().getEmail() || ''; } catch (e) {} }
+      if (recipient) {
+        MailApp.sendEmail(
+          recipient,
+          '📝 ' + createdCount + ' Follow-Up Draft(s) Ready [' + clientName + ' / ' + activeCampaignId + ']',
+          'Hello,\n\n' + createdCount + ' due follow-up draft(s) are ready for review in your Drafts folder (' + draftProvider + '):\n\n' +
+            createdSummary.join('\n') +
+            '\n\nAll follow-ups stay Drafts Only and will never send automatically.'
+        );
+      }
+    } catch (mailErr) {
+      Logger.log('Follow-up draft alert notice: ' + mailErr.message);
+    }
+  }
+
+  const msg = 'Follow-Up Drafts Complete (' + activeCampaignId + '):\n\n' +
+    '• Follow-Up Drafts Created: ' + createdCount +
+    (failCount > 0 ? ('\n• Failed: ' + failCount + ' (check Send Error column)') : '') +
+    '\n\nReview and send them manually from your mailbox Drafts folder.';
+  if (ui) ui.alert('Follow-Up Drafts Ready', msg, ui.ButtonSet.OK);
+  else Logger.log(msg);
+
+  return { success: failCount === 0 || createdCount > 0, count: createdCount, failCount: failCount, message: msg };
 }

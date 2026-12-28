@@ -239,27 +239,15 @@
         <span id="iconIntelligence">▼</span>
       </div>
       <div id="secIntelligence">
-        <label style="color:#174ea6; font-weight:700;">Standard ESG Signals</label>
-        <div class="checkbox-grid">
-          <label class="checkbox-item"><input type="checkbox" id="incEsgObligations" checked> ESG Reporting Obligations (CSRD/GRI)</label>
-          <label class="checkbox-item"><input type="checkbox" id="incEsgMaturity" checked> ESG Reporting Maturity</label>
-          <label class="checkbox-item"><input type="checkbox" id="incSupplyChain" checked> Supply Chain Complexity</label>
-          <label class="checkbox-item"><input type="checkbox" id="incScope3" checked> Scope 3 & Value-Chain Data Exposure</label>
-          <label class="checkbox-item"><input type="checkbox" id="incDataChallenges" checked> Sustainability Data Management Needs</label>
-          <label class="checkbox-item"><input type="checkbox" id="incDigital" checked> Digital Transformation / AI Signals</label>
-          <label class="checkbox-item"><input type="checkbox" id="incEsgGovernance" checked> ESG Board Oversight & Governance</label>
-          <label class="checkbox-item"><input type="checkbox" id="incTriggers" checked> Commercial & Leadership Triggers</label>
-          <label class="checkbox-item"><input type="checkbox" id="incEvaluater" checked> eValuater / EvA Solution Fit</label>
-        </div>
-
         <!-- Custom Manual Business Needs -->
-        <div class="custom-needs-container">
+        <div class="custom-needs-container" style="margin-top:0;">
           <label for="customBusinessNeeds" style="color:#202124; font-weight:700;">Manual Business Needs & Triggers</label>
           <div class="hint" style="margin-bottom:6px;">Define specific pain points, software migrations, or buying triggers for this campaign:</div>
 
           <div class="field" style="margin-bottom:6px;">
             <select id="presetNeedSelect" onchange="applyDepartmentPreset(this.value)">
               <option value="">-- Quick Load Pain-Point Preset (Optional) --</option>
+              <option value="esg_reporting">ESG Data Management and Reporting (CSRD/GRI, Scope 3, Audit Readiness)</option>
               <option value="procurement">Procurement & Supply Chain (Vendor Risk, Questionnaire Drag, Tier-1 Audits)</option>
               <option value="cybersecurity">Cybersecurity & IT (SOC 2, ISO 27001, AWS Migration)</option>
               <option value="enterprise_saas">Enterprise SaaS (Legacy ERP Migration, API Modernization)</option>
@@ -284,35 +272,18 @@
         <span id="iconWeights">▶</span>
       </div>
       <div id="secWeights" style="display:none;">
-        <div class="subheading">Opportunity Fit Weights</div>
+        <div class="subheading">Company Opportunity Fit Weights (Must Total 100%)</div>
         <div class="row">
           <div class="field">
-            <label for="weightEsgReporting">ESG Reporting</label>
-            <input type="text" id="weightEsgReporting" value="20%">
+            <label for="weightBusinessNeedFit">Business Need Fit (%)</label>
+            <input type="number" id="weightBusinessNeedFit" value="60" min="0" max="100" step="1" oninput="updateCompanyFitWeightsHint_()">
           </div>
           <div class="field">
-            <label for="weightSupplyChain">Supply Chain</label>
-            <input type="text" id="weightSupplyChain" value="15%">
-          </div>
-          <div class="field">
-            <label for="weightDataChallenges">Data Needs</label>
-            <input type="text" id="weightDataChallenges" value="15%">
+            <label for="weightIcpFit">ICP Fit (%)</label>
+            <input type="number" id="weightIcpFit" value="40" min="0" max="100" step="1" oninput="updateCompanyFitWeightsHint_()">
           </div>
         </div>
-        <div class="row">
-          <div class="field">
-            <label for="weightDigital">Digital / AI</label>
-            <input type="text" id="weightDigital" value="15%">
-          </div>
-          <div class="field">
-            <label for="weightTriggers">Triggers</label>
-            <input type="text" id="weightTriggers" value="20%">
-          </div>
-          <div class="field">
-            <label for="weightEvaluaterFit">Solution Fit</label>
-            <input type="text" id="weightEvaluaterFit" value="15%">
-          </div>
-        </div>
+        <div id="companyFitWeightsHint" class="hint" style="margin-top:-4px; margin-bottom:10px;">Total: 100% (Business Need 60% + ICP 40%)</div>
 
         <div class="subheading">Email Priority Scoring & Dispatch Rules</div>
         <div class="row">
@@ -464,17 +435,17 @@
         </div>
         <div class="field">
           <label for="senderCompany">Sender Company Name</label>
-          <input type="text" id="senderCompany" placeholder="e.g. eValuater">
+          <input type="text" id="senderCompany" placeholder="e.g. Growth Target">
         </div>
         <div class="row">
           <div class="field">
             <label for="senderEmail">Sender Email / Mailbox</label>
-            <input type="text" id="senderEmail" placeholder="e.g. sales@evaluater.ai">
+            <input type="text" id="senderEmail" placeholder="e.g. sales@yourdomain.com">
             <div class="hint" id="senderEmailHint">For Microsoft 365, enter the exact primary mailbox / UPN. For Workspace Relay, enter mailbox or alias.</div>
           </div>
           <div class="field">
             <label for="replyToEmail">Reply-To Email Address</label>
-            <input type="text" id="replyToEmail" placeholder="e.g. sales@evaluater.ai">
+            <input type="text" id="replyToEmail" placeholder="e.g. sales@yourdomain.com">
             <div class="hint">Where prospect replies will be delivered.</div>
           </div>
         </div>
@@ -623,6 +594,7 @@
         : '';
 
       var PAIN_POINT_PRESETS_ = {
+        esg_reporting: "- Preparing for mandatory ESG reporting obligations (CSRD, GRI, ISSB, or customer disclosures)\n- Managing Scope 3 and value-chain supplier emissions data collection\n- Replacing spreadsheet-reliant sustainability reporting with audit-ready ESG data management",
         procurement: "- High vendor questionnaire drop-off rate during procurement audits\n- Managing Scope 3 vendor emissions and Tier-1 ESG supply chain transparency\n- Eliminating manual spreadsheet follow-ups with suppliers",
         cybersecurity: "- Automating SOC 2 / ISO 27001 continuous compliance controls\n- Migrating legacy infrastructure to AWS/GCP with security guardrails\n- Eliminating developer bandwidth lost to manual audit evidence gathering",
         enterprise_saas: "- Modernizing legacy ERP to cloud architecture\n- Streamlining engineering sprint velocity with banking partner API compliance\n- Reducing high technical debt in CI/CD pipeline",
@@ -1613,6 +1585,56 @@
         return found || fallback;
       }
 
+      function parseStoredFitWeightNumber_(val) {
+        if (val === undefined || val === null || val === '') return NaN;
+        if (typeof val === 'number') return isFinite(val) ? val : NaN;
+        const s = String(val).trim();
+        if (!s) return NaN;
+        const n = Number(s.replace(/%$/, '').trim());
+        return isFinite(n) ? n : NaN;
+      }
+
+      function resolveLoadedFitWeightPair_(rawBn, rawIcp) {
+        let bn = parseStoredFitWeightNumber_(rawBn);
+        let icp = parseStoredFitWeightNumber_(rawIcp);
+        const bnStr = String(rawBn || '').trim();
+        const icpStr = String(rawIcp || '').trim();
+        if (isFinite(bn) && isFinite(icp)) {
+          if (bn >= 0 && bn <= 1 && icp >= 0 && icp <= 1 && !bnStr.endsWith('%') && !icpStr.endsWith('%') &&
+              Math.abs((bn + icp) - 1) < 0.01) {
+            bn = Math.round(bn * 100);
+            icp = Math.round(icp * 100);
+          }
+          if (bn >= 0 && bn <= 100 && icp >= 0 && icp <= 100 && Math.abs((bn + icp) - 100) < 0.01) {
+            return { bn: bn, icp: icp };
+          }
+        }
+        return { bn: 60, icp: 40 };
+      }
+
+      function updateCompanyFitWeightsHint_() {
+        const hintEl = document.getElementById('companyFitWeightsHint');
+        const bnEl = document.getElementById('weightBusinessNeedFit');
+        const icpEl = document.getElementById('weightIcpFit');
+        if (!hintEl || !bnEl || !icpEl) return;
+
+        const bn = bnEl.value === '' ? NaN : Number(bnEl.value);
+        const icp = icpEl.value === '' ? NaN : Number(icpEl.value);
+        if (!isFinite(bn) || !isFinite(icp) || bn < 0 || bn > 100 || icp < 0 || icp > 100) {
+          hintEl.style.color = '#c5221f';
+          hintEl.textContent = '⚠️ Both percentages must be between 0 and 100.';
+          return;
+        }
+        const total = Math.round((bn + icp) * 100) / 100;
+        if (Math.abs(total - 100) > 0.001) {
+          hintEl.style.color = '#c5221f';
+          hintEl.textContent = '⚠️ Total is ' + total + '% — Business Need Fit + ICP Fit must equal 100%.';
+        } else {
+          hintEl.style.color = '#137333';
+          hintEl.textContent = '✅ Total: 100% (Business Need ' + bn + '% + ICP ' + icp + '%)';
+        }
+      }
+
       function populateNewCampaignDefaults_(clientName) {
         const targetClient = String(clientName || lastValidClientOwner || 'Growth Target').trim();
         document.getElementById('campaignIdInput').value = suggestNextCampaignId_(targetClient);
@@ -1639,22 +1661,9 @@
         document.getElementById('searchKeywords').value = '';
         document.getElementById('customBusinessNeeds').value = '';
 
-        document.getElementById('incEsgObligations').checked = true;
-        document.getElementById('incEsgMaturity').checked = true;
-        document.getElementById('incSupplyChain').checked = true;
-        document.getElementById('incScope3').checked = true;
-        document.getElementById('incDataChallenges').checked = true;
-        document.getElementById('incDigital').checked = true;
-        document.getElementById('incEsgGovernance').checked = true;
-        document.getElementById('incTriggers').checked = true;
-        document.getElementById('incEvaluater').checked = true;
-
-        document.getElementById('weightEsgReporting').value = '20%';
-        document.getElementById('weightSupplyChain').value = '15%';
-        document.getElementById('weightDataChallenges').value = '15%';
-        document.getElementById('weightDigital').value = '15%';
-        document.getElementById('weightTriggers').value = '20%';
-        document.getElementById('weightEvaluaterFit').value = '15%';
+        document.getElementById('weightBusinessNeedFit').value = 60;
+        document.getElementById('weightIcpFit').value = 40;
+        updateCompanyFitWeightsHint_();
 
         document.getElementById('minEmailPriorityScore').value = 80;
         document.getElementById('weightEmailCompanyScore').value = '40%';
@@ -1729,22 +1738,10 @@
         document.getElementById('customBusinessNeeds').value = customNeedsText;
         document.getElementById('presetNeedSelect').value = detectMatchingPreset_(customNeedsText, data.presetNeed);
 
-        document.getElementById('incEsgObligations').checked = data.incEsgObligations !== false;
-        document.getElementById('incEsgMaturity').checked = data.incEsgMaturity !== false;
-        document.getElementById('incSupplyChain').checked = data.incSupplyChain !== false;
-        document.getElementById('incScope3').checked = data.incScope3 !== false;
-        document.getElementById('incDataChallenges').checked = data.incDataChallenges !== false;
-        document.getElementById('incDigital').checked = data.incDigital !== false;
-        document.getElementById('incEsgGovernance').checked = data.incEsgGovernance !== false;
-        document.getElementById('incTriggers').checked = data.incTriggers !== false;
-        document.getElementById('incEvaluater').checked = data.incEvaluater !== false;
-
-        document.getElementById('weightEsgReporting').value = formatWeightInput_(data.weightEsgReporting, '20%');
-        document.getElementById('weightSupplyChain').value = formatWeightInput_(data.weightSupplyChain, '15%');
-        document.getElementById('weightDataChallenges').value = formatWeightInput_(data.weightDataChallenges, '15%');
-        document.getElementById('weightDigital').value = formatWeightInput_(data.weightDigital, '15%');
-        document.getElementById('weightTriggers').value = formatWeightInput_(data.weightTriggers, '20%');
-        document.getElementById('weightEvaluaterFit').value = formatWeightInput_(data.weightEvaluaterFit, '15%');
+        const fitWeights = resolveLoadedFitWeightPair_(data.weightBusinessNeedFit, data.weightIcpFit);
+        document.getElementById('weightBusinessNeedFit').value = fitWeights.bn;
+        document.getElementById('weightIcpFit').value = fitWeights.icp;
+        updateCompanyFitWeightsHint_();
 
         document.getElementById('minEmailPriorityScore').value = Number(data.minEmailPriorityScore) || 80;
         document.getElementById('weightEmailCompanyScore').value = formatWeightInput_(data.weightEmailCompanyScore, '40%');
@@ -1975,7 +1972,7 @@
             hint.textContent = 'Your local Google Workspace email will be used automatically. No endpoint required.';
           } else {
             input.placeholder = 'Not required — routed via client Gmail Relay Script Properties';
-            hint.textContent = 'Requires ' + prefix + 'GMAIL_RELAY_URL and ' + prefix + 'GMAIL_RELAY_SECRET in Script Properties so emails go from the client\'s Google Workspace mailbox (e.g. sales@evaluater.ai).';
+            hint.textContent = 'Requires ' + prefix + 'GMAIL_RELAY_URL and ' + prefix + 'GMAIL_RELAY_SECRET in Script Properties so emails go from the client\'s Google Workspace mailbox (e.g. sales@clientdomain.com).';
           }
           if (emailHint) {
             emailHint.textContent = 'For client Workspace Relay, this is their mailbox or alias.';
@@ -2252,6 +2249,30 @@
           return;
         }
 
+        const rawBnWeight = String(document.getElementById('weightBusinessNeedFit').value || '').trim();
+        const rawIcpWeight = String(document.getElementById('weightIcpFit').value || '').trim();
+        const bnWeight = rawBnWeight === '' ? NaN : Number(rawBnWeight);
+        const icpWeight = rawIcpWeight === '' ? NaN : Number(rawIcpWeight);
+
+        if (!isFinite(bnWeight) || bnWeight < 0 || bnWeight > 100) {
+          ensureSectionExpanded_('secWeights', 'iconWeights');
+          showStatus('⚠️ Business Need Fit (%) must be a number between 0 and 100.', 'error');
+          document.getElementById('weightBusinessNeedFit').focus();
+          return;
+        }
+        if (!isFinite(icpWeight) || icpWeight < 0 || icpWeight > 100) {
+          ensureSectionExpanded_('secWeights', 'iconWeights');
+          showStatus('⚠️ ICP Fit (%) must be a number between 0 and 100.', 'error');
+          document.getElementById('weightIcpFit').focus();
+          return;
+        }
+        if (Math.abs((bnWeight + icpWeight) - 100) > 0.001) {
+          ensureSectionExpanded_('secWeights', 'iconWeights');
+          showStatus('⚠️ Business Need Fit (%) and ICP Fit (%) must total 100% (currently ' + (bnWeight + icpWeight) + '%).', 'error');
+          document.getElementById('weightBusinessNeedFit').focus();
+          return;
+        }
+
         const payload = {
           id: cid,
           name: cname || cid,
@@ -2270,22 +2291,8 @@
           presetNeed: document.getElementById('presetNeedSelect').value,
           customBusinessNeeds: document.getElementById('customBusinessNeeds').value.trim(),
 
-          incEsgObligations: document.getElementById('incEsgObligations').checked,
-          incEsgMaturity: document.getElementById('incEsgMaturity').checked,
-          incSupplyChain: document.getElementById('incSupplyChain').checked,
-          incScope3: document.getElementById('incScope3').checked,
-          incDataChallenges: document.getElementById('incDataChallenges').checked,
-          incDigital: document.getElementById('incDigital').checked,
-          incEsgGovernance: document.getElementById('incEsgGovernance').checked,
-          incTriggers: document.getElementById('incTriggers').checked,
-          incEvaluater: document.getElementById('incEvaluater').checked,
-
-          weightEsgReporting: document.getElementById('weightEsgReporting').value.trim() || '20%',
-          weightSupplyChain: document.getElementById('weightSupplyChain').value.trim() || '15%',
-          weightDataChallenges: document.getElementById('weightDataChallenges').value.trim() || '15%',
-          weightDigital: document.getElementById('weightDigital').value.trim() || '15%',
-          weightTriggers: document.getElementById('weightTriggers').value.trim() || '20%',
-          weightEvaluaterFit: document.getElementById('weightEvaluaterFit').value.trim() || '15%',
+          weightBusinessNeedFit: bnWeight,
+          weightIcpFit: icpWeight,
 
           minEmailPriorityScore: Number(document.getElementById('minEmailPriorityScore').value) || 80,
           weightEmailCompanyScore: document.getElementById('weightEmailCompanyScore').value.trim() || '40%',

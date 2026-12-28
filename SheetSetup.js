@@ -253,7 +253,7 @@ function getRegisteredClientsFromSettings_(ss) {
   }
 
   if (clients.length === 0) {
-    return hasAnyClientRow ? ['Growth Target'] : ['Growth Target', 'Pilot Acme'];
+    return ['Growth Target'];
   }
   return clients;
 }
@@ -498,9 +498,7 @@ function migrateLegacyClientNames_(ss) {
   function mapLegacyClient(campaignId, currentVal) {
     const clean = String(currentVal || '').trim();
     if (!clean || legacySet[clean.toLowerCase()]) {
-      return String(campaignId || '').trim().toUpperCase().indexOf('PILOT') === 0
-        ? 'Pilot Acme'
-        : 'Growth Target';
+      return 'Growth Target';
     }
     return clean;
   }
@@ -894,7 +892,8 @@ function setupCompanyDatabaseTab_(ss) {
 }
 
 /**
- * Configures "Persona Mapper Settings" (39 Core Cols A:AM + Trailing Cols AN:AQ).
+ * Configures "Persona Mapper Settings" (Clean 30 Cols A:AD without retired ESG checkboxes/weights)
+ * and migrates existing sheets safely by header name.
  */
 function setupPersonaMapperSettingsTabDropdowns_(ss) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -902,28 +901,121 @@ function setupPersonaMapperSettingsTabDropdowns_(ss) {
 
   const headers = [
     'Campaign ID','Campaign Name','Persona Mapper Enabled','AI Provider','AI Model','Persona Titles',
-    'Search Keywords','Campaign Focus','Evidence Period Months','Research Depth','Include ESG Reporting Obligations',
-    'Include ESG Reporting Maturity','Include Supply Chain Complexity','Include Scope 3 Exposure','Include Sustainability Data Challenges',
-    'Include Digital Transformation','Include ESG Governance','Include Business Triggers','Include eValuater Solution Fit',
-    'Weight ESG Reporting Relevance','Weight Supply Chain Complexity','Weight Sustainability Data Needs','Weight Digital Transformation Relevance',
-    'Weight Business Triggers','Weight eValuater Solution Fit','Minimum Company Opportunity Score','Minimum Persona Confidence',
+    'Search Keywords','Campaign Focus','Evidence Period Months','Research Depth','Weight Business Need Fit',
+    'Weight ICP Fit','Minimum Company Opportunity Score','Minimum Persona Confidence',
     'Minimum Email Priority Score','Human Approval Required','Auto Send Enabled','Email Priority Weight Company Score',
     'Email Priority Weight Persona Fit','Email Priority Weight Buying Signal','Notes','Max Companies Per Run',
     'Email Verification Provider','Email Verification Endpoint','Email Sender Provider','Email Sender Endpoint',
     'Search Provider','B2B DB Provider','Sender Email','Personas Per Company'
   ];
 
-  const sheet = getOrCreateSheet(spreadsheet, 'Persona Mapper Settings');
-  ensureTrailingHeaders_(sheet, headers);
-  styleHeaderRow(sheet);
+  const retiredNormHeaders = {
+    'INCLUDEESGOBLIGATIONS': true,
+    'INCLUDEESGREPORTINGOBLIGATIONS': true,
+    'INCLUDEESGREPORTINGMATURITY': true,
+    'INCLUDESUPPLYCHAINCOMPLEXITY': true,
+    'INCLUDESCOPE3EXPOSURE': true,
+    'INCLUDESUSTAINABILITYDATACHALLENGES': true,
+    'INCLUDEDIGITALTRANSFORMATION': true,
+    'INCLUDEESGGOVERNANCE': true,
+    'INCLUDEBUSINESSTRIGGERS': true,
+    'INCLUDEEVALUATERSOLUTIONFIT': true,
+    'WEIGHTESGREPORTINGRELEVANCE': true,
+    'WEIGHTSUPPLYCHAINCOMPLEXITY': true,
+    'WEIGHTSUSTAINABILITYDATANEEDS': true,
+    'WEIGHTDIGITALTRANSFORMATIONRELEVANCE': true,
+    'WEIGHTBUSINESSTRIGGERS': true,
+    'WEIGHTEVALUATERSOLUTIONFIT': true
+  };
 
-  sheet.getRange('I2:I500').setNumberFormat('0');
-  sheet.getRange('Z2:AB500').setNumberFormat('0');
-  sheet.getRange('AI2:AI500').setNumberFormat('0');
+  const sheet = getOrCreateSheet(spreadsheet, 'Persona Mapper Settings');
+
+  const existingFilter = sheet.getFilter();
+  let hadFilter = false;
+  let savedCol1Criteria = null;
+  if (existingFilter) {
+    hadFilter = true;
+    try { savedCol1Criteria = existingFilter.getColumnFilterCriteria(1); } catch (e) {}
+    try { existingFilter.remove(); } catch (e) {}
+  }
+
+  if (sheet.getLastRow() === 0 || sheet.getLastColumn() === 0) {
+    if (sheet.getMaxColumns() < headers.length) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
+    }
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  } else {
+    if (sheet.getMaxRows() > 1 && sheet.getLastColumn() > 0) {
+      sheet.getRange(2, 1, sheet.getMaxRows() - 1, sheet.getLastColumn()).clearDataValidations();
+    }
+
+    const currHdrs = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+    for (let c = currHdrs.length - 1; c >= 0; c--) {
+      const normH = String(currHdrs[c] || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (retiredNormHeaders[normH]) {
+        sheet.deleteColumn(c + 1);
+      }
+    }
+
+    const postDeleteLastRow = sheet.getLastRow();
+    let curHdrsAfter = sheet.getRange(1, 1, 1, Math.max(1, sheet.getLastColumn())).getDisplayValues()[0].map(function(h) {
+      return String(h || '').trim();
+    });
+
+    if (curHdrsAfter.indexOf('Weight Business Need Fit') < 0) {
+      const rdIdx = curHdrsAfter.indexOf('Research Depth');
+      const insertAfterCol = rdIdx >= 0 ? (rdIdx + 1) : Math.min(10, sheet.getLastColumn());
+      sheet.insertColumnAfter(insertAfterCol);
+      const newCol = insertAfterCol + 1;
+      sheet.getRange(1, newCol).setValue('Weight Business Need Fit');
+      if (postDeleteLastRow > 1) {
+        const ids = sheet.getRange(2, 1, postDeleteLastRow - 1, 1).getValues();
+        const defaults = ids.map(function(r) { return [String(r[0] || '').trim() ? 60 : '']; });
+        sheet.getRange(2, newCol, postDeleteLastRow - 1, 1).setValues(defaults);
+      }
+      curHdrsAfter = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+        return String(h || '').trim();
+      });
+    }
+
+    if (curHdrsAfter.indexOf('Weight ICP Fit') < 0) {
+      const bnIdx = curHdrsAfter.indexOf('Weight Business Need Fit');
+      const insertAfterCol = bnIdx >= 0 ? (bnIdx + 1) : Math.min(11, sheet.getLastColumn());
+      sheet.insertColumnAfter(insertAfterCol);
+      const newCol = insertAfterCol + 1;
+      sheet.getRange(1, newCol).setValue('Weight ICP Fit');
+      if (postDeleteLastRow > 1) {
+        const ids = sheet.getRange(2, 1, postDeleteLastRow - 1, 1).getValues();
+        const defaults = ids.map(function(r) { return [String(r[0] || '').trim() ? 40 : '']; });
+        sheet.getRange(2, newCol, postDeleteLastRow - 1, 1).setValues(defaults);
+      }
+    }
+
+    ensureTrailingHeaders_(sheet, headers);
+  }
+
+  styleHeaderRow(sheet);
 
   const finalHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
     return String(h || '').trim();
   });
+
+  [
+    'Evidence Period Months',
+    'Weight Business Need Fit',
+    'Weight ICP Fit',
+    'Minimum Company Opportunity Score',
+    'Minimum Persona Confidence',
+    'Minimum Email Priority Score',
+    'Max Companies Per Run'
+  ].forEach(function(numHeader) {
+    const colNum = finalHeaders.indexOf(numHeader) + 1;
+    if (colNum > 0) {
+      const colLetter = colIndexToA1Letter_(colNum);
+      sheet.getRange(colLetter + '2:' + colLetter + '500').setNumberFormat('0');
+    }
+  });
+
   const searchCol = finalHeaders.indexOf('Search Provider') + 1;
   const b2bCol = finalHeaders.indexOf('B2B DB Provider') + 1;
   const perCoCol = finalHeaders.indexOf('Personas Per Company') + 1;
@@ -953,6 +1045,15 @@ function setupPersonaMapperSettingsTabDropdowns_(ss) {
     sheet.getRange(2, perCoCol, 499, 1).setNumberFormat('0');
     applyDropdownToRange(sheet.getRange(2, perCoCol, 499, 1), ['1', '2', '3', '4', '5'], true);
     sheet.setColumnWidth(perCoCol, 150);
+  }
+
+  if (hadFilter && sheet.getLastRow() > 1 && sheet.getLastColumn() > 0) {
+    try {
+      const newFilter = sheet.getRange(1, 1, sheet.getLastRow(), sheet.getLastColumn()).createFilter();
+      if (savedCol1Criteria) {
+        newFilter.setColumnFilterCriteria(1, savedCol1Criteria);
+      }
+    } catch (e) {}
   }
 }
 
@@ -1074,8 +1175,8 @@ function setupExecutionLogsTab_(ss) {
 }
 
 /**
- * Formats "Campaign Configuration" with 38 Locked Parameters and Dynamic Dropdowns
- * STRICT: Zero Schema Mutations (Locked 38 Parameters), non-destructive if already populated.
+ * Formats "Campaign Configuration" with 31 Parameters (replaces retired 9 INCLUDE_*
+ * ESG/eValuater toggles with BUSINESS_NEED_FIT_WEIGHT & ICP_FIT_WEIGHT).
  */
 function setupCampaignConfigurationTab(ss) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1083,6 +1184,18 @@ function setupCampaignConfigurationTab(ss) {
 
   const sheet = getOrCreateSheet(spreadsheet, 'Campaign Configuration');
   const activeClients = getRegisteredClientsFromSettings_(spreadsheet);
+
+  const retiredIncludeKeys = {
+    'INCLUDE_ESG_OBLIGATIONS': true,
+    'INCLUDE_ESG_MATURITY': true,
+    'INCLUDE_SUPPLY_CHAIN': true,
+    'INCLUDE_SCOPE3': true,
+    'INCLUDE_DATA_CHALLENGES': true,
+    'INCLUDE_DIGITAL': true,
+    'INCLUDE_ESG_GOVERNANCE': true,
+    'INCLUDE_TRIGGERS': true,
+    'INCLUDE_EVALUATER': true
+  };
 
   if (sheet.getLastRow() <= 1) {
     sheet.clear();
@@ -1116,21 +1229,47 @@ function setupCampaignConfigurationTab(ss) {
       ['EMAIL_SENDER_ENDPOINT', '', 'Sender campaign UUID or webhook URL'],
       ['SENDER_NAME', 'Alex Mercer', 'Display name for outreach email signature'],
       ['SENDER_TITLE', 'Solutions Consultant', 'Sender job title for email signature'],
-      ['SENDER_COMPANY', 'eValuater Solutions', 'Sender company name for email signature'],
-      ['INCLUDE_ESG_OBLIGATIONS', 'TRUE', 'Evaluate CSRD/GRI obligations'],
-      ['INCLUDE_ESG_MATURITY', 'TRUE', 'Evaluate ESG reporting maturity'],
-      ['INCLUDE_SUPPLY_CHAIN', 'TRUE', 'Evaluate supply chain complexity'],
-      ['INCLUDE_SCOPE3', 'TRUE', 'Evaluate Scope 3 emissions exposure'],
-      ['INCLUDE_DATA_CHALLENGES', 'TRUE', 'Evaluate sustainability data challenges'],
-      ['INCLUDE_DIGITAL', 'TRUE', 'Evaluate digital transformation & AI adoption'],
-      ['INCLUDE_ESG_GOVERNANCE', 'TRUE', 'Evaluate ESG board oversight'],
-      ['INCLUDE_TRIGGERS', 'TRUE', 'Evaluate commercial buying triggers'],
-      ['INCLUDE_EVALUATER', 'TRUE', 'Evaluate eValuater solution fit'],
+      ['SENDER_COMPANY', 'Growth Target', 'Sender company name for email signature'],
+      ['BUSINESS_NEED_FIT_WEIGHT', '60', 'Business Need Fit percentage weight (0-100; Business Need + ICP must total 100)'],
+      ['ICP_FIT_WEIGHT', '40', 'ICP Fit percentage weight (0-100; Business Need + ICP must total 100)'],
       ['HUMAN_APPROVAL_REQUIRED', 'TRUE', 'Always enforced: requires Approved status in Prospect Review Queue before dispatch'],
       ['AUTO_SEND_ENABLED', 'FALSE', 'Disabled (manual dispatch only — trigger Drafts/Send from Studio menu)']
     ];
 
     sheet.getRange(2, 1, configRows.length, 3).setValues(configRows);
+  } else {
+    const existingKeys = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
+    for (let r = existingKeys.length - 1; r >= 0; r--) {
+      const k = String(existingKeys[r][0] || '').trim().toUpperCase();
+      if (retiredIncludeKeys[k]) {
+        sheet.getRange(r + 2, 2).clearDataValidations();
+        sheet.deleteRow(r + 2);
+      }
+    }
+
+    const remainingKeys = sheet.getLastRow() > 1
+      ? sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues().map(function(row) {
+        return String(row[0] || '').trim().toUpperCase();
+      })
+      : [];
+    const missingWeightRows = [];
+    if (remainingKeys.indexOf('BUSINESS_NEED_FIT_WEIGHT') < 0) {
+      missingWeightRows.push(['BUSINESS_NEED_FIT_WEIGHT', 60, 'Business Need Fit percentage weight (0-100; Business Need + ICP must total 100)']);
+    }
+    if (remainingKeys.indexOf('ICP_FIT_WEIGHT') < 0) {
+      missingWeightRows.push(['ICP_FIT_WEIGHT', 40, 'ICP Fit percentage weight (0-100; Business Need + ICP must total 100)']);
+    }
+    if (missingWeightRows.length > 0) {
+      const humanIdx = remainingKeys.indexOf('HUMAN_APPROVAL_REQUIRED');
+      if (humanIdx >= 0) {
+        const insertRow = humanIdx + 2;
+        sheet.insertRowsBefore(insertRow, missingWeightRows.length);
+        sheet.getRange(insertRow, 1, missingWeightRows.length, 3).setValues(missingWeightRows);
+      } else {
+        const appendStart = sheet.getLastRow() + 1;
+        sheet.getRange(appendStart, 1, missingWeightRows.length, 3).setValues(missingWeightRows);
+      }
+    }
   }
 
   styleHeaderRow(sheet);
@@ -1158,15 +1297,6 @@ function setupCampaignConfigurationTab(ss) {
     'EMAIL_VERIFICATION_PROVIDER': ['ZeroBounce', 'MillionVerifier', 'NeverBounce', 'Custom HTTPS', 'None'],
     'EMAIL_SENDER_PROVIDER': senderProviders,
     'DISPATCH_MODE': senderProviders,
-    'INCLUDE_ESG_OBLIGATIONS': ['TRUE', 'FALSE'],
-    'INCLUDE_ESG_MATURITY': ['TRUE', 'FALSE'],
-    'INCLUDE_SUPPLY_CHAIN': ['TRUE', 'FALSE'],
-    'INCLUDE_SCOPE3': ['TRUE', 'FALSE'],
-    'INCLUDE_DATA_CHALLENGES': ['TRUE', 'FALSE'],
-    'INCLUDE_DIGITAL': ['TRUE', 'FALSE'],
-    'INCLUDE_ESG_GOVERNANCE': ['TRUE', 'FALSE'],
-    'INCLUDE_TRIGGERS': ['TRUE', 'FALSE'],
-    'INCLUDE_EVALUATER': ['TRUE', 'FALSE'],
     'HUMAN_APPROVAL_REQUIRED': ['TRUE'],
     'AUTO_SEND_ENABLED': ['FALSE']
   };
@@ -1184,7 +1314,15 @@ function setupCampaignConfigurationTab(ss) {
     ]
   };
 
-  const integerKeys = ['MAX_COMPANIES', 'EVIDENCE_PERIOD_MONTHS', 'MIN_COMPANY_SCORE', 'MIN_PERSONA_SCORE', 'MIN_EMAIL_PRIORITY_SCORE'];
+  const integerKeys = [
+    'MAX_COMPANIES',
+    'EVIDENCE_PERIOD_MONTHS',
+    'MIN_COMPANY_SCORE',
+    'MIN_PERSONA_SCORE',
+    'MIN_EMAIL_PRIORITY_SCORE',
+    'BUSINESS_NEED_FIT_WEIGHT',
+    'ICP_FIT_WEIGHT'
+  ];
 
   const lastRow = sheet.getLastRow();
   const paramKeys = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
@@ -1192,6 +1330,7 @@ function setupCampaignConfigurationTab(ss) {
   for (let r = 0; r < paramKeys.length; r++) {
     const key = String(paramKeys[r][0] || '').trim().toUpperCase();
     const cellRange = sheet.getRange(r + 2, 2);
+    cellRange.clearDataValidations();
     if (integerKeys.indexOf(key) >= 0) {
       cellRange.setNumberFormat('0');
     }
@@ -1286,7 +1425,8 @@ function setupReviewQueueTabDropdowns(ss) {
   ];
   const trackingHeaders = ['Dispatch Mode', 'Thread / Message ID', 'Draft Created At'];
   const complianceHeaders = ['Jurisdiction', 'Lawful Basis / Provenance'];
-  const allHeaders = baseHeaders.concat(trackingHeaders).concat(complianceHeaders);
+  const sequenceHeaders = ['Sequence Step', 'Sequence Status', 'Next Follow-Up Due', 'Reply / Sequence Note'];
+  const allHeaders = baseHeaders.concat(trackingHeaders).concat(complianceHeaders).concat(sequenceHeaders);
 
   const sheet = getOrCreateSheet(spreadsheet, 'Prospect Review Queue');
   ensureTrailingHeaders_(sheet, allHeaders);
@@ -1316,6 +1456,10 @@ function setupReviewQueueTabDropdowns(ss) {
   const draftAtCol = finalHeaders.indexOf('Draft Created At') + 1;
   const jurisCol = finalHeaders.indexOf('Jurisdiction') + 1;
   const basisCol = finalHeaders.indexOf('Lawful Basis / Provenance') + 1;
+  const seqStepCol = finalHeaders.indexOf('Sequence Step') + 1;
+  const seqStatusCol = finalHeaders.indexOf('Sequence Status') + 1;
+  const nextDueCol = finalHeaders.indexOf('Next Follow-Up Due') + 1;
+  const seqNoteCol = finalHeaders.indexOf('Reply / Sequence Note') + 1;
 
   if (dispatchCol > 0) {
     const dispatchLetter = colIndexToA1Letter_(dispatchCol);
@@ -1350,10 +1494,43 @@ function setupReviewQueueTabDropdowns(ss) {
   if (basisCol > 0) {
     sheet.setColumnWidth(basisCol, 260);
   }
+  if (seqStepCol > 0) {
+    const seqStepLetter = colIndexToA1Letter_(seqStepCol);
+    sheet.getRange(seqStepLetter + '2:' + seqStepLetter).setNumberFormat('0');
+    sheet.setColumnWidth(seqStepCol, 110);
+  }
+  if (seqStatusCol > 0) {
+    const seqStatusLetter = colIndexToA1Letter_(seqStatusCol);
+    const seqStatusRange = sheet.getRange(seqStatusLetter + '2:' + seqStatusLetter);
+    seqStatusRange.clearDataValidations();
+    applyDropdownToRange(seqStatusRange, [
+      'Draft Only (Awaiting Email 1)',
+      'Active (Next Due)',
+      'Paused (Out of Office)',
+      'Stopped — Replied (Action Needed)',
+      'Stopped — Deferred',
+      'Stopped — Referral',
+      'Closed — Not Interested',
+      'Suppressed - Opt-Out',
+      'Suppressed - Hard Bounce',
+      'Completed (3/3 Sent)'
+    ], false);
+    sheet.setColumnWidth(seqStatusCol, 235);
+  }
+  if (nextDueCol > 0) {
+    const nextDueLetter = colIndexToA1Letter_(nextDueCol);
+    sheet.getRange(nextDueLetter + '2:' + nextDueLetter).setNumberFormat('yyyy-mm-dd');
+    sheet.setColumnWidth(nextDueCol, 145);
+  }
+  if (seqNoteCol > 0) {
+    sheet.setColumnWidth(seqNoteCol, 320);
+  }
 }
 
 /**
- * Injects Dropdowns into "Company Intelligence" Tab (25 Canonical Columns)
+ * Configures "Company Intelligence" Tab (Clean 16 Canonical Columns A:P),
+ * removes retired ESG/eValuater columns on existing sheets, and binds
+ * validations & date formats dynamically by header name.
  */
 function setupCompanyIntelligenceTabDropdowns(ss) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
@@ -1361,29 +1538,103 @@ function setupCompanyIntelligenceTabDropdowns(ss) {
 
   const headers = [
     'Campaign ID', 'Campaign Name', 'Company ID', 'Company Name', 'Country',
-    'Industry', 'Company Size', 'ESG Frameworks', 'Reporting Obligations',
-    'ESG Reporting Maturity', 'Supply Chain Profile', 'Scope 3 Exposure',
-    'Sustainability Data Needs', 'Digital Transformation Signals', 'ESG Governance',
-    'Business Triggers', 'eValuater Solution Fit', 'Company Opportunity Score',
+    'Industry', 'Company Size', 'Business Triggers', 'Company Opportunity Score',
     'Company Opportunity', 'Evidence URLs', 'Evidence Checked Date',
     'Verification Status', 'Human Review Status', 'Last Enriched At', 'Company Score Rationale'
   ];
+
+  const retiredNormHeaders = {
+    'ESGFRAMEWORKS': true,
+    'REPORTINGOBLIGATIONS': true,
+    'ESGREPORTINGMATURITY': true,
+    'SUPPLYCHAINPROFILE': true,
+    'SCOPE3EXPOSURE': true,
+    'SUSTAINABILITYDATANEEDS': true,
+    'DIGITALTRANSFORMATIONSIGNALS': true,
+    'ESGGOVERNANCE': true,
+    'EVALUATERSOLUTIONFIT': true
+  };
+
   const sheet = getOrCreateSheet(spreadsheet, 'Company Intelligence');
-  if (sheet.getLastRow() === 0 || sheet.getLastColumn() < headers.length) {
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+
+  const existingFilter = sheet.getFilter();
+  let hadFilter = false;
+  let savedCol1Criteria = null;
+  if (existingFilter) {
+    hadFilter = true;
+    try { savedCol1Criteria = existingFilter.getColumnFilterCriteria(1); } catch (e) {}
+    try { existingFilter.remove(); } catch (e) {}
   }
+
+  if (sheet.getLastRow() === 0 || sheet.getLastColumn() === 0) {
+    if (sheet.getMaxColumns() < headers.length) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), headers.length - sheet.getMaxColumns());
+    }
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  } else {
+    if (sheet.getMaxRows() > 1 && sheet.getLastColumn() > 0) {
+      sheet.getRange(2, 1, sheet.getMaxRows() - 1, sheet.getLastColumn()).clearDataValidations();
+    }
+
+    const currHdrs = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+    for (let c = currHdrs.length - 1; c >= 0; c--) {
+      const normH = String(currHdrs[c] || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (retiredNormHeaders[normH]) {
+        sheet.deleteColumn(c + 1);
+      }
+    }
+
+    ensureTrailingHeaders_(sheet, headers);
+  }
+
   styleHeaderRow(sheet);
 
-  sheet.getRange('U2:U').setNumberFormat('yyyy-mm-dd');
-  sheet.getRange('X2:X').setNumberFormat('yyyy-mm-dd hh:mm:ss');
-
-  ['J2:J', 'Q2:Q', 'V2:V', 'W2:W'].forEach(function(r) {
-    sheet.getRange(r).clearDataValidations();
+  const finalHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
   });
-  applyDropdownToRange(sheet.getRange('J2:J'), ['Early Stage', 'Developing / Spreadsheet-reliant', 'Developing', 'Mature', 'Advanced', 'N/A'], false);
-  applyDropdownToRange(sheet.getRange('Q2:Q'), ['High', 'Medium', 'Low', 'Disqualified - Direct Competitor'], false);
-  applyDropdownToRange(sheet.getRange('V2:V'), ['Verified', 'Unverified', 'Disqualified', 'Needs review'], false);
-  applyDropdownToRange(sheet.getRange('W2:W'), ['Accepted', 'Pending', 'Rejected'], false);
+
+  const scoreCol = finalHeaders.indexOf('Company Opportunity Score') + 1;
+  const evDateCol = finalHeaders.indexOf('Evidence Checked Date') + 1;
+  const verifCol = finalHeaders.indexOf('Verification Status') + 1;
+  const humanCol = finalHeaders.indexOf('Human Review Status') + 1;
+  const enrichedCol = finalHeaders.indexOf('Last Enriched At') + 1;
+  const triggersCol = finalHeaders.indexOf('Business Triggers') + 1;
+  const evUrlCol = finalHeaders.indexOf('Evidence URLs') + 1;
+  const ratCol = finalHeaders.indexOf('Company Score Rationale') + 1;
+
+  if (scoreCol > 0) {
+    const scoreLetter = colIndexToA1Letter_(scoreCol);
+    sheet.getRange(scoreLetter + '2:' + scoreLetter).setNumberFormat('0');
+  }
+  if (evDateCol > 0) {
+    const evLetter = colIndexToA1Letter_(evDateCol);
+    sheet.getRange(evLetter + '2:' + evLetter).setNumberFormat('yyyy-mm-dd');
+  }
+  if (enrichedCol > 0) {
+    const enLetter = colIndexToA1Letter_(enrichedCol);
+    sheet.getRange(enLetter + '2:' + enLetter).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+  }
+  if (verifCol > 0) {
+    const vLetter = colIndexToA1Letter_(verifCol);
+    applyDropdownToRange(sheet.getRange(vLetter + '2:' + vLetter), ['Verified', 'Unverified', 'Disqualified', 'Needs review'], false);
+  }
+  if (humanCol > 0) {
+    const hLetter = colIndexToA1Letter_(humanCol);
+    applyDropdownToRange(sheet.getRange(hLetter + '2:' + hLetter), ['Accepted', 'Pending', 'Rejected'], false);
+  }
+
+  if (triggersCol > 0) sheet.setColumnWidth(triggersCol, 280);
+  if (evUrlCol > 0) sheet.setColumnWidth(evUrlCol, 240);
+  if (ratCol > 0) sheet.setColumnWidth(ratCol, 320);
+
+  if (hadFilter && sheet.getLastRow() > 1 && sheet.getLastColumn() > 0) {
+    try {
+      const newFilter = sheet.getRange(1, 1, sheet.getLastRow(), sheet.getLastColumn()).createFilter();
+      if (savedCol1Criteria) {
+        newFilter.setColumnFilterCriteria(1, savedCol1Criteria);
+      }
+    } catch (e) {}
+  }
 }
 
 /**
@@ -1459,7 +1710,6 @@ function setupListsAndSettingsTabDropdowns(ss) {
 
   if (!hasClientEntries) {
     sheet.appendRow(['Client - Account', 'Growth Target', 'Active', '', 'Default Agency Account', '']);
-    sheet.appendRow(['Client - Account', 'Pilot Acme', 'Active', '', 'Sandbox Account', '']);
   }
 
   sortListsAndSettingsTab_(spreadsheet);
@@ -1907,6 +2157,7 @@ function applyWorkflowHeaderNotes_(ss) {
       'Persona Mapping Status': 'Auto-updated by Persona Mapper (YYYY-MM-DD | N Personas, 0 Personas, or Failed Run). First completed "0 Personas" run enters a 30-day cooldown, then retries once; if the post-cooldown retry still yields 0 personas, it marks "Stopped after retry" and stops permanently. "Failed Run" rows (errors or malformed/invalid AI responses) retry on the next run. Clear this cell to re-map anytime.'
     },
     'Company Intelligence': {
+      'Business Triggers': 'Company-specific business-need evidence matching the campaign\'s Manual Business Needs & Triggers ("Not found" when no company-specific evidence exists).',
       'Verification Status': 'Evidence grounding check only (independent of score qualification and Human Review Status): Verified (grounded in B2B DB, Search API, or AI citations) or Needs review / Unverified. Not overwritten by score disqualification or human approval.',
       'Human Review Status': 'Agent 2 two-field handoff gate (part 2 of 2): starts as "Pending" until an operator sets "Accepted" (or runs "Approve Selected Companies"). Synced bi-directionally with Company Database "Status" without altering "Verification Status". Both Company Database.Status = "Qualified" AND Human Review Status = "Accepted" are required for Persona Mapper.'
     },
@@ -1916,6 +2167,8 @@ function applyWorkflowHeaderNotes_(ss) {
       'Email Verification Status': 'Only valid/catch-all/risky emails can be approved; "unverified" and "invalid" emails are blocked from approval and outreach.'
     },
     'Persona Mapper Settings': {
+      'Weight Business Need Fit': 'Business Need Fit percentage weight (0-100, default 60). Business Need Fit + ICP Fit must total 100.',
+      'Weight ICP Fit': 'ICP Fit percentage weight (0-100, default 40). Business Need Fit + ICP Fit must total 100.',
       'Minimum Persona Confidence': 'Numeric 0-100 Persona Fit threshold (or High/Medium rank). Enforced before spending enrichment/verification credits.',
       'Minimum Email Priority Score': 'Numeric 0-100 Priority Score threshold required before staging a lead into Prospect Review Queue.',
       'Human Approval Required': 'Legacy policy flag (locked TRUE): Approved status in Prospect Review Queue is always required before dispatch.',
@@ -1931,7 +2184,11 @@ function applyWorkflowHeaderNotes_(ss) {
       'Send Status': 'Outreach lifecycle: Queued -> Draft Created / Sent / Pushed to Sequencer / Suppressed - Not Sent / Draft Failed.',
       'Email Verification Date': 'ISO date (YYYY-MM-DD). Emails verified >90 days ago must be re-verified before sending.',
       'Jurisdiction': 'Auto-derived from Company Country when known (e.g., Canada (CASL), USA (CAN-SPAM), UK (UK GDPR / PECR), EU (GDPR), or Unknown if missing).',
-      'Lawful Basis / Provenance': 'Contact sourcing provenance from email discovery (e.g., Public Web Source, B2B Database, Pattern Match, or Unknown / Not Found).'
+      'Lawful Basis / Provenance': 'Contact sourcing provenance from email discovery (e.g., Public Web Source, B2B Database, Pattern Match, or Unknown / Not Found).',
+      'Sequence Step': '0 = Email 1 not sent yet; 1 = Email 1 sent; 2 = Follow-Up 1 (Email 2) sent; 3 = Final Email (Email 3) sent.',
+      'Sequence Status': 'Follow-up sequence state updated automatically on Deliverability Sync & draft creation (Email 1-3 are Drafts Only). Out-of-office pauses temporarily; human replies stop sequence and notify you without assuming "Sales Qualified".',
+      'Next Follow-Up Due': 'ISO date (YYYY-MM-DD) when the next follow-up draft (Email 2 or Email 3) is due. Blank while awaiting Email 1 or when stopped/suppressed/completed.',
+      'Reply / Sequence Note': 'Short status explanation (e.g., Email 1 sent date, OOO auto-reply pause date, or reply classification summary).'
     },
     'Lists & Settings': {
       'List name': 'Client - Account rows stay pinned at top. Suppression rows block matching domains/emails.',

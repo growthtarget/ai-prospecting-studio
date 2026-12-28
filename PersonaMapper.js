@@ -13,10 +13,10 @@ const PERSONA_BATCH_AI_BUFFER_MS_ = 15000;    // Safety buffer for post-AI write
 const PERSONA_ZERO_COOLDOWN_DAYS_ = 30;
 
 const PERSONA_MAPPER_HEADERS_ = {
-  companies: ['Campaign ID','Campaign Name','Company ID','Company Name','Country','Industry','Company Size','ESG Frameworks','Reporting Obligations','ESG Reporting Maturity','Supply Chain Profile','Scope 3 Exposure','Sustainability Data Needs','Digital Transformation Signals','ESG Governance','Business Triggers','eValuater Solution Fit','Company Opportunity Score','Company Opportunity','Evidence URLs','Evidence Checked Date','Verification Status','Human Review Status','Last Enriched At','Company Score Rationale'],
+  companies: ['Campaign ID','Campaign Name','Company ID','Company Name','Country','Industry','Company Size','Business Triggers','Company Opportunity Score','Company Opportunity','Evidence URLs','Evidence Checked Date','Verification Status','Human Review Status','Last Enriched At','Company Score Rationale'],
   personas: ['Campaign ID','Campaign Name','Company ID','Company Name','Industry','Persona ID','Name','Title','Persona Type','LinkedIn URL','Signal','Signal Date','Evidence URL','Buying Signal','Verification Status','Confidence','Persona Fit Score','Personalized Hook','Review Status','Last Verified At','Business Email','Email Domain','Email Source URL','Email Discovery Method','Email Verification Status','Email Verification Date','Email Verification Provider','Email Identity Confidence','Email Verification Notes'],
-  settings: ['Campaign ID','Campaign Name','Persona Mapper Enabled','AI Provider','AI Model','Persona Titles','Search Keywords','Campaign Focus','Evidence Period Months','Research Depth','Include ESG Reporting Obligations','Include ESG Reporting Maturity','Include Supply Chain Complexity','Include Scope 3 Exposure','Include Sustainability Data Challenges','Include Digital Transformation','Include ESG Governance','Include Business Triggers','Include eValuater Solution Fit','Weight ESG Reporting Relevance','Weight Supply Chain Complexity','Weight Sustainability Data Needs','Weight Digital Transformation Relevance','Weight Business Triggers','Weight eValuater Solution Fit','Minimum Company Opportunity Score','Minimum Persona Confidence','Minimum Email Priority Score','Human Approval Required','Auto Send Enabled','Email Priority Weight Company Score','Email Priority Weight Persona Fit','Email Priority Weight Buying Signal','Notes','Max Companies Per Run','Email Verification Provider','Email Verification Endpoint','Email Sender Provider','Email Sender Endpoint','Search Provider','B2B DB Provider','Sender Email','Personas Per Company'],
-  queue: ['Campaign ID','Campaign Name','Company ID','Company Name','Persona ID','Name','Title','Business Email','Company Opportunity Score','Persona Fit Score','Buying Signal','Priority Score','Priority Tier','Priority Score Rationale','Draft Subject','Draft Email','Evidence URLs','Review Status','Reviewer','Reviewer Notes','Reviewed At','Human Approval Status','Approved By','Approved At','Send Status','Sent At','Send Error','Country','Industry','Company Opportunity','Persona Type','LinkedIn URL','Email Domain','Email Source URL','Email Discovery Method','Email Verification Status','Email Verification Date','Email Verification Provider','Email Identity Confidence','Email Verification Notes','Queue Status','Compliance Status','Suppression Check','Date Added','Personalized Hook','Dispatch Mode','Thread / Message ID','Draft Created At','Jurisdiction','Lawful Basis / Provenance'],
+  settings: ['Campaign ID','Campaign Name','Persona Mapper Enabled','AI Provider','AI Model','Persona Titles','Search Keywords','Campaign Focus','Evidence Period Months','Research Depth','Weight Business Need Fit','Weight ICP Fit','Minimum Company Opportunity Score','Minimum Persona Confidence','Minimum Email Priority Score','Human Approval Required','Auto Send Enabled','Email Priority Weight Company Score','Email Priority Weight Persona Fit','Email Priority Weight Buying Signal','Notes','Max Companies Per Run','Email Verification Provider','Email Verification Endpoint','Email Sender Provider','Email Sender Endpoint','Search Provider','B2B DB Provider','Sender Email','Personas Per Company'],
+  queue: ['Campaign ID','Campaign Name','Company ID','Company Name','Persona ID','Name','Title','Business Email','Company Opportunity Score','Persona Fit Score','Buying Signal','Priority Score','Priority Tier','Priority Score Rationale','Draft Subject','Draft Email','Evidence URLs','Review Status','Reviewer','Reviewer Notes','Reviewed At','Human Approval Status','Approved By','Approved At','Send Status','Sent At','Send Error','Country','Industry','Company Opportunity','Persona Type','LinkedIn URL','Email Domain','Email Source URL','Email Discovery Method','Email Verification Status','Email Verification Date','Email Verification Provider','Email Identity Confidence','Email Verification Notes','Queue Status','Compliance Status','Suppression Check','Date Added','Personalized Hook','Dispatch Mode','Thread / Message ID','Draft Created At','Jurisdiction','Lawful Basis / Provenance','Sequence Step','Sequence Status','Next Follow-Up Due','Reply / Sequence Note'],
   logs: ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details']
 };
 
@@ -713,10 +713,10 @@ function executePersonaMapperBatch_(spreadsheet, activeId, options) {
       }
       if (emailInfo.emailVerificationStatus === 'invalid') autoSuppressedInvalidCount++;
 
-      const personaRecord = makePersonaRecord_(company, persona, fitScore, emailInfo, settings, personasSheet, validationCache, spreadsheet);
+      const personaRecord = makePersonaRecord_(company, persona, fitScore, emailInfo, settings, personasSheet, validationCache, spreadsheet, evidenceSnippets);
       upsertPreservingNonEmpty_(personasSheet, PERSONA_MAPPER_HEADERS_.personas, 'persona', personaRecord, personasCache);
 
-      const queueRecord = makeEmailQueueRecord_(company, persona, companyScore, fitScore, citations, emailInfo, settings, suppressionRules, spreadsheet);
+      const queueRecord = makeEmailQueueRecord_(company, persona, companyScore, fitScore, citations, emailInfo, settings, suppressionRules, spreadsheet, evidenceSnippets);
       upsertPreservingNonEmpty_(queueSheet, PERSONA_MAPPER_HEADERS_.queue, 'queue', queueRecord, queueCache);
 
       registerPersonaInCampaignTracker_(persona, company, existingPersonaTracker, emailInfo);
@@ -1062,54 +1062,69 @@ function isValidRealPersonName_(rawName, title, companyName) {
 
 function scoreCompanyOpportunity_(result, settings) {
   const rc = result || {};
-  const dims = rc.dimensions || {};
-  const map = [
-    ['esgReportingRelevance', 'Weight ESG Reporting Relevance', 20, 'Include ESG Reporting Obligations'],
-    ['supplyChainComplexity', 'Weight Supply Chain Complexity', 20, 'Include Supply Chain Complexity'],
-    ['sustainabilityDataNeeds', 'Weight Sustainability Data Needs', 20, 'Include Sustainability Data Challenges'],
-    ['digitalTransformationRelevance', 'Weight Digital Transformation Relevance', 15, 'Include Digital Transformation'],
-    ['businessTriggers', 'Weight Business Triggers', 15, 'Include Business Triggers'],
-    ['solutionFit', 'Weight eValuater Solution Fit', 10, 'Include eValuater Solution Fit']
-  ];
-  const activeMap = map.filter(function(item) {
-    if (!settings || !item[3]) return true;
-    const rawInc = settings[item[3]];
-    if (rawInc === undefined || rawInc === null || rawInc === '') return true;
-    return toBoolean_(rawInc);
-  });
-  const evalMap = activeMap.length > 0 ? activeMap : map;
-  const hasDimensions = evalMap.some(function(item) {
-    return dims[item[0]] !== undefined && dims[item[0]] !== null && dims[item[0]] !== '' && isFinite(Number(dims[item[0]]));
-  });
+  const oppTextLow = String(rc.companyOpportunity || '').trim().toLowerCase();
+  const isDirectCompetitor = (
+    rc.isDirectCompetitor === true ||
+    String(rc.isDirectCompetitor || '').trim().toLowerCase() === 'true' ||
+    oppTextLow.indexOf('direct competitor') >= 0 ||
+    oppTextLow.indexOf('disqualified - competitor') >= 0
+  );
 
-  if (hasDimensions) {
-    let weighted = 0, totalWeight = 0;
-    evalMap.forEach(function(item) {
-      const w = configuredNumber_(settings || {}, item[1], item[2]);
-      weighted += clampScore_(dims[item[0]]) * w;
-      totalWeight += w;
+  const rawBnScore = rc.businessNeedFitScore !== undefined ? rc.businessNeedFitScore : rc.businessNeedScore;
+  const rawIcpScore = rc.icpFitScore !== undefined ? rc.icpFitScore : rc.icpScore;
+
+  let scoreInfo;
+  if (typeof computeSharedCompanyOpportunityScore_ === 'function') {
+    scoreInfo = computeSharedCompanyOpportunityScore_(rawBnScore, rawIcpScore, settings || {}, {
+      isDirectCompetitor: isDirectCompetitor
     });
-    if (totalWeight > 0) {
-      const score = Math.round(weighted / totalWeight);
-      return {
-        score: score,
-        label: score >= 75 ? 'High' : score >= 50 ? 'Medium' : 'Low',
-        rationale: evalMap.map(function(i) { return i[0] + ': ' + clampScore_(dims[i[0]]) + '/100'; }).join('; ')
+  } else {
+    const bnW = configuredNumber_(settings || {}, 'Weight Business Need Fit', 60);
+    const icpW = configuredNumber_(settings || {}, 'Weight ICP Fit', 40);
+    const validW = (bnW >= 0 && bnW <= 100 && icpW >= 0 && icpW <= 100 && Math.abs((bnW + icpW) - 100) <= 0.001);
+    const useBnW = validW ? bnW : 60;
+    const useIcpW = validW ? icpW : 40;
+
+    if (isDirectCompetitor) {
+      scoreInfo = { valid: true, isDirectCompetitor: true, score: 0, label: 'Disqualified - Direct Competitor', breakdown: 'Disqualified: Direct Competitor (0/100)' };
+    } else if (rawBnScore !== undefined && rawBnScore !== null && rawBnScore !== '' && isFinite(Number(rawBnScore)) &&
+               rawIcpScore !== undefined && rawIcpScore !== null && rawIcpScore !== '' && isFinite(Number(rawIcpScore))) {
+      const bnS = clampScore_(rawBnScore);
+      const icpS = clampScore_(rawIcpScore);
+      const sc = Math.round(((bnS * useBnW) + (icpS * useIcpW)) / 100);
+      scoreInfo = {
+        valid: true,
+        isDirectCompetitor: false,
+        score: sc,
+        label: sc >= 75 ? 'High' : (sc >= 50 ? 'Medium' : 'Low'),
+        breakdown: 'Business Need Fit: ' + bnS + '/100 (' + useBnW + '%) + ICP Fit: ' + icpS + '/100 (' + useIcpW + '%) = ' + sc + '/100'
       };
+    } else {
+      scoreInfo = { valid: false, isDirectCompetitor: false, score: 0, label: 'Not found', breakdown: '' };
     }
   }
 
-  const fitLow = String(rc.solutionFit || '').trim().toLowerCase();
-  let fallbackScore = 75;
-  if (fitLow.indexOf('disqualified') >= 0 || fitLow.indexOf('competitor') >= 0) fallbackScore = 0;
-  else if (fitLow.indexOf('high') >= 0) fallbackScore = 85;
-  else if (fitLow.indexOf('medium') >= 0 || fitLow.indexOf('moderate') >= 0) fallbackScore = 65;
-  else if (fitLow.indexOf('low') >= 0) fallbackScore = 40;
+  const baseRat = String(rc.scoreRationale || rc.rationale || '').trim();
+  if (scoreInfo.isDirectCompetitor) {
+    return {
+      score: 0,
+      label: 'Disqualified - Direct Competitor',
+      rationale: 'Disqualified: Direct Competitor.' + (baseRat ? (' (' + baseRat + ')') : '')
+    };
+  }
+  if (!scoreInfo.valid) {
+    return {
+      score: 0,
+      label: 'Not found',
+      rationale: baseRat || 'Missing Business Need Fit / ICP Fit score.'
+    };
+  }
 
+  const prefix = scoreInfo.breakdown ? ('[' + scoreInfo.breakdown + '] ') : '';
   return {
-    score: fallbackScore,
-    label: fallbackScore >= 75 ? 'High' : fallbackScore >= 50 ? 'Medium' : 'Low',
-    rationale: String(rc.rationale || ('Solution fit: ' + (rc.solutionFit || 'High'))).trim()
+    score: scoreInfo.score,
+    label: scoreInfo.label,
+    rationale: prefix + (baseRat || 'Qualified B2B opportunity.')
   };
 }
 
@@ -1178,32 +1193,7 @@ function normalizePersonaFactValue_(rawVal, isEnabled) {
   return str;
 }
 
-function normalizeEsgMaturity_(rawVal, isEnabled) {
-  if (isEnabled === false) return 'N/A';
-  const lower = String(rawVal === null || rawVal === undefined ? '' : rawVal).trim().toLowerCase();
-  if (!lower || lower === 'n/a' || lower === 'na' || lower === 'not found' || lower === 'unknown' || lower === 'none') {
-    return 'N/A';
-  }
-  const allowed = ['Early Stage', 'Developing / Spreadsheet-reliant', 'Developing', 'Mature', 'Advanced', 'N/A'];
-  for (let i = 0; i < allowed.length; i++) if (allowed[i].toLowerCase() === lower) return allowed[i];
-  if (lower.indexOf('spreadsheet') >= 0) return 'Developing / Spreadsheet-reliant';
-  if (lower.indexOf('early') >= 0 || lower.indexOf('initial') >= 0) return 'Early Stage';
-  if (lower.indexOf('develop') >= 0 || lower.indexOf('moderate') >= 0 || lower.indexOf('intermediate') >= 0) return 'Developing';
-  if (lower.indexOf('mature') >= 0) return 'Mature';
-  if (lower.indexOf('advanc') >= 0) return 'Advanced';
-  return 'N/A';
-}
-
-function normalizeSolutionFit_(rawVal, scoreObj) {
-  const lower = String(rawVal || '').trim().toLowerCase();
-  const allowed = ['High', 'Medium', 'Low', 'Disqualified - Direct Competitor'];
-  for (let i = 0; i < allowed.length; i++) if (allowed[i].toLowerCase() === lower) return allowed[i];
-  if (lower.indexOf('competitor') >= 0 || lower.indexOf('disqualified') >= 0) return 'Disqualified - Direct Competitor';
-  if (lower.indexOf('high') >= 0) return 'High';
-  if (lower.indexOf('medium') >= 0 || lower.indexOf('moderate') >= 0) return 'Medium';
-  if (lower.indexOf('low') >= 0) return 'Low';
-  return (scoreObj && scoreObj.label && allowed.indexOf(scoreObj.label) >= 0) ? scoreObj.label : 'Medium';
-}
+// Retired ESG maturity & eValuater solution fit helpers removed.
 
 // ============================================================================
 // 3. SHEET DATA ACCESS HELPERS & EXECUTION LOGGING
@@ -1425,14 +1415,6 @@ function upsertPreservingNonEmpty_(sheet, headers, keyType, record, optCache) {
     'Country': true,
     'Industry': true,
     'Company Size': true,
-    'ESG Frameworks': true,
-    'Reporting Obligations': true,
-    'ESG Reporting Maturity': true,
-    'Supply Chain Profile': true,
-    'Scope 3 Exposure': true,
-    'Sustainability Data Needs': true,
-    'Digital Transformation Signals': true,
-    'ESG Governance': true,
     'Business Triggers': true,
     'Company Opportunity': true
   };
@@ -1637,18 +1619,14 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
     'Campaign ID': String(campaignId || '').trim(), 'Campaign Name': '', 'Persona Mapper Enabled': true,
     'AI Provider': '', 'AI Model': '', 'Department': '', 'Persona Titles': '', 'Search Keywords': '',
     'Campaign Focus': '', 'Custom Business Needs': '', 'Email CTA': '', 'Sender Name': 'Alex Mercer',
-    'Sender Title': 'Solutions Consultant', 'Sender Company': 'eValuater Solutions',
+    'Sender Title': 'Solutions Consultant', 'Sender Company': 'Growth Target',
     'Research Depth': 'Deep Persona', 'Personas Per Company': 2, 'Max Companies Per Run': 3,
+    'Weight Business Need Fit': 60, 'Weight ICP Fit': 40,
     'Minimum Company Opportunity Score': 0, 'Minimum Persona Confidence': 'Medium', 'Minimum Email Priority Score': 80,
     'Search Provider': 'None (AI Grounding Only)', 'Search Endpoint': '',
     'B2B DB Provider': 'None', 'B2B DB Endpoint': '',
     'Email Verification Provider': 'ZeroBounce', 'Email Verification Endpoint': '',
-    'Email Sender Provider': 'Workspace Gmail (Drafts Only)', 'Email Sender Endpoint': '',
-    'Include ESG Reporting Obligations': true, 'Include ESG Reporting Maturity': true, 'Include Supply Chain Complexity': true,
-    'Include Scope 3 Exposure': true, 'Include Sustainability Data Challenges': true, 'Include Digital Transformation': true,
-    'Include ESG Governance': true, 'Include Business Triggers': true, 'Include eValuater Solution Fit': true,
-    'Weight ESG Reporting Relevance': 20, 'Weight Supply Chain Complexity': 20, 'Weight Sustainability Data Needs': 20,
-    'Weight Digital Transformation Relevance': 15, 'Weight Business Triggers': 15, 'Weight eValuater Solution Fit': 10
+    'Email Sender Provider': 'Workspace Gmail (Drafts Only)', 'Email Sender Endpoint': ''
   };
   if (!spreadsheet || !campaignId) return settings;
   const targetCid = String(campaignId).trim().toLowerCase();
@@ -1697,15 +1675,8 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
         if (p.minEmailPriorityScore !== undefined && p.minEmailPriorityScore !== '') settings['Minimum Email Priority Score'] = Number(p.minEmailPriorityScore);
         if (p.evidencePeriodMonths) settings['Evidence Period Months'] = Number(p.evidencePeriodMonths);
         if (p.personasPerCompany) settings['Personas Per Company'] = Number(p.personasPerCompany);
-        if (p.incEsgObligations !== undefined && p.incEsgObligations !== '') settings['Include ESG Reporting Obligations'] = toBoolean_(p.incEsgObligations);
-        if (p.incEsgMaturity !== undefined && p.incEsgMaturity !== '') settings['Include ESG Reporting Maturity'] = toBoolean_(p.incEsgMaturity);
-        if (p.incSupplyChain !== undefined && p.incSupplyChain !== '') settings['Include Supply Chain Complexity'] = toBoolean_(p.incSupplyChain);
-        if (p.incScope3 !== undefined && p.incScope3 !== '') settings['Include Scope 3 Exposure'] = toBoolean_(p.incScope3);
-        if (p.incDataChallenges !== undefined && p.incDataChallenges !== '') settings['Include Sustainability Data Challenges'] = toBoolean_(p.incDataChallenges);
-        if (p.incDigital !== undefined && p.incDigital !== '') settings['Include Digital Transformation'] = toBoolean_(p.incDigital);
-        if (p.incEsgGovernance !== undefined && p.incEsgGovernance !== '') settings['Include ESG Governance'] = toBoolean_(p.incEsgGovernance);
-        if (p.incTriggers !== undefined && p.incTriggers !== '') settings['Include Business Triggers'] = toBoolean_(p.incTriggers);
-        if (p.incEvaluater !== undefined && p.incEvaluater !== '') settings['Include eValuater Solution Fit'] = toBoolean_(p.incEvaluater);
+        if (p.weightBusinessNeedFit !== undefined && p.weightBusinessNeedFit !== '') settings['Weight Business Need Fit'] = p.weightBusinessNeedFit;
+        if (p.weightIcpFit !== undefined && p.weightIcpFit !== '') settings['Weight ICP Fit'] = p.weightIcpFit;
       }
       if (campMatch['Campaign Name']) settings['Campaign Name'] = String(campMatch['Campaign Name']).trim();
       if (campMatch['Department'] && !settings['Department']) settings['Department'] = String(campMatch['Department']).trim();
@@ -1754,15 +1725,8 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
       if (cfgDict['EMAILVERIFICATIONENDPOINT']) settings['Email Verification Endpoint'] = String(cfgDict['EMAILVERIFICATIONENDPOINT']).trim();
       if (cfgDict['EMAILSENDERPROVIDER'] || cfgDict['DISPATCHMODE']) settings['Email Sender Provider'] = String(cfgDict['EMAILSENDERPROVIDER'] || cfgDict['DISPATCHMODE']).trim();
       if (cfgDict['EMAILSENDERENDPOINT']) settings['Email Sender Endpoint'] = String(cfgDict['EMAILSENDERENDPOINT']).trim();
-      if (cfgDict['INCLUDEESGOBLIGATIONS'] !== undefined && cfgDict['INCLUDEESGOBLIGATIONS'] !== '') settings['Include ESG Reporting Obligations'] = toBoolean_(cfgDict['INCLUDEESGOBLIGATIONS']);
-      if (cfgDict['INCLUDEESGMATURITY'] !== undefined && cfgDict['INCLUDEESGMATURITY'] !== '') settings['Include ESG Reporting Maturity'] = toBoolean_(cfgDict['INCLUDEESGMATURITY']);
-      if (cfgDict['INCLUDESUPPLYCHAIN'] !== undefined && cfgDict['INCLUDESUPPLYCHAIN'] !== '') settings['Include Supply Chain Complexity'] = toBoolean_(cfgDict['INCLUDESUPPLYCHAIN']);
-      if (cfgDict['INCLUDESCOPE3'] !== undefined && cfgDict['INCLUDESCOPE3'] !== '') settings['Include Scope 3 Exposure'] = toBoolean_(cfgDict['INCLUDESCOPE3']);
-      if (cfgDict['INCLUDEDATACHALLENGES'] !== undefined && cfgDict['INCLUDEDATACHALLENGES'] !== '') settings['Include Sustainability Data Challenges'] = toBoolean_(cfgDict['INCLUDEDATACHALLENGES']);
-      if (cfgDict['INCLUDEDIGITAL'] !== undefined && cfgDict['INCLUDEDIGITAL'] !== '') settings['Include Digital Transformation'] = toBoolean_(cfgDict['INCLUDEDIGITAL']);
-      if (cfgDict['INCLUDEESGGOVERNANCE'] !== undefined && cfgDict['INCLUDEESGGOVERNANCE'] !== '') settings['Include ESG Governance'] = toBoolean_(cfgDict['INCLUDEESGGOVERNANCE']);
-      if (cfgDict['INCLUDETRIGGERS'] !== undefined && cfgDict['INCLUDETRIGGERS'] !== '') settings['Include Business Triggers'] = toBoolean_(cfgDict['INCLUDETRIGGERS']);
-      if (cfgDict['INCLUDEEVALUATER'] !== undefined && cfgDict['INCLUDEEVALUATER'] !== '') settings['Include eValuater Solution Fit'] = toBoolean_(cfgDict['INCLUDEEVALUATER']);
+      if (cfgDict['BUSINESSNEEDFITWEIGHT'] !== undefined && cfgDict['BUSINESSNEEDFITWEIGHT'] !== '') settings['Weight Business Need Fit'] = cfgDict['BUSINESSNEEDFITWEIGHT'];
+      if (cfgDict['ICPFITWEIGHT'] !== undefined && cfgDict['ICPFITWEIGHT'] !== '') settings['Weight ICP Fit'] = cfgDict['ICPFITWEIGHT'];
     }
   }
 
@@ -1776,6 +1740,16 @@ function getPersonaMapperSettings_(spreadsheet, campaignId) {
         if (match[k] !== '' && match[k] !== null && match[k] !== undefined) settings[k] = match[k];
       });
     }
+  }
+
+  if (typeof resolveSharedCompanyFitWeights_ === 'function') {
+    const normFitW = resolveSharedCompanyFitWeights_(settings);
+    settings['Weight Business Need Fit'] = normFitW.bn;
+    settings['Weight ICP Fit'] = normFitW.icp;
+  } else if (typeof resolveValidatedCompanyFitWeights_ === 'function') {
+    const normFitW = resolveValidatedCompanyFitWeights_(settings['Weight Business Need Fit'], settings['Weight ICP Fit'], true);
+    settings['Weight Business Need Fit'] = normFitW.bn;
+    settings['Weight ICP Fit'] = normFitW.icp;
   }
 
   if (typeof resolveCampaignClientName_ === 'function') {
@@ -2285,47 +2259,28 @@ function makeCompanyIntelligenceRecord_(company, resultCompany, companyScore, ci
   const cName = String(company['Company name'] || company['Company Name'] || '').trim();
   const cId = String(company['Company ID'] || ('CMP-' + Utilities.getUuid().slice(0, 6).toUpperCase())).trim();
 
-  const incEsgObligations = toBoolean_(settings['Include ESG Reporting Obligations']);
-  const incEsgMaturity = toBoolean_(settings['Include ESG Reporting Maturity']);
-  const incSupplyChain = toBoolean_(settings['Include Supply Chain Complexity']);
-  const incScope3 = toBoolean_(settings['Include Scope 3 Exposure']);
-  const incDataChallenges = toBoolean_(settings['Include Sustainability Data Challenges']);
-  const incDigital = toBoolean_(settings['Include Digital Transformation']);
-  const incEsgGovernance = toBoolean_(settings['Include ESG Governance']);
-  const incTriggers = toBoolean_(settings['Include Business Triggers']);
-
-  function pickCompanyFact(aiRaw, existingRaw, isEnabled) {
-    if (isEnabled === false) return 'N/A';
+  function pickCompanyFact(aiRaw, existingRaw) {
     const aiVal = normalizePersonaFactValue_(aiRaw, true);
     if (aiVal !== 'Not found') return aiVal;
     return normalizePersonaFactValue_(existingRaw, true);
   }
 
-  const maturityAi = normalizeEsgMaturity_(rc.reportingMaturity || rc.esgReportingMaturity, incEsgMaturity);
-  const maturityVal = incEsgMaturity
-    ? (maturityAi !== 'N/A' ? maturityAi : normalizeEsgMaturity_(company['ESG Reporting Maturity'], true))
-    : 'N/A';
+  const oppFromAiOrSheet = pickCompanyFact(rc.companyOpportunity, company['Company Opportunity']);
+  const finalOpp = (companyScore && companyScore.label === 'Disqualified - Direct Competitor')
+    ? 'Disqualified - Direct Competitor'
+    : (oppFromAiOrSheet !== 'Not found' ? oppFromAiOrSheet : ((companyScore && companyScore.label) || 'Not found'));
 
   return {
     'Campaign ID': settings['Campaign ID'] || company['Campaign ID'],
     'Campaign Name': settings['Campaign Name'] || '',
     'Company ID': cId,
     'Company Name': cName,
-    'Country': pickCompanyFact(rc.country || rc.headquarters, company['Country'] || company['Headquarters'], true),
-    'Industry': pickCompanyFact(rc.industry, company['Industry'], true),
-    'Company Size': pickCompanyFact(rc.companySize || rc.employeeSize, company['Employee Size'] || company['Company size'] || company['Company Size'], true),
-    'ESG Frameworks': pickCompanyFact(rc.esgFrameworks, company['ESG Frameworks'], incEsgObligations),
-    'Reporting Obligations': pickCompanyFact(rc.reportingObligations, company['Reporting Obligations'], incEsgObligations),
-    'ESG Reporting Maturity': maturityVal,
-    'Supply Chain Profile': pickCompanyFact(rc.supplyChainProfile, company['Supply Chain Profile'], incSupplyChain),
-    'Scope 3 Exposure': pickCompanyFact(rc.scope3Exposure, company['Scope 3 Exposure'], incScope3),
-    'Sustainability Data Needs': pickCompanyFact(rc.sustainabilityDataNeeds, company['Sustainability Data Needs'], incDataChallenges),
-    'Digital Transformation Signals': pickCompanyFact(rc.digitalTransformationSignals || rc.digitalSignals, company['Digital Transformation Signals'], incDigital),
-    'ESG Governance': pickCompanyFact(rc.esgGovernance, company['ESG Governance'], incEsgGovernance),
-    'Business Triggers': pickCompanyFact(rc.businessTriggers || rc.triggers, company['Business Triggers'], incTriggers),
-    'eValuater Solution Fit': normalizeSolutionFit_(rc.solutionFit || company['eValuater Solution Fit'], companyScore),
+    'Country': pickCompanyFact(rc.country || rc.headquarters, company['Country'] || company['Headquarters']),
+    'Industry': pickCompanyFact(rc.industry, company['Industry']),
+    'Company Size': pickCompanyFact(rc.companySize || rc.employeeSize, company['Employee Size'] || company['Company size'] || company['Company Size']),
+    'Business Triggers': pickCompanyFact(rc.businessTriggers || rc.triggers || rc.businessNeedEvidence, company['Business Triggers']),
     'Company Opportunity Score': companyScore.score,
-    'Company Opportunity': companyScore.label,
+    'Company Opportunity': finalOpp,
     'Evidence URLs': urls.length ? Array.from(new Set(urls)).slice(0, 5).join('\n') : (company['Evidence URLs'] || company['Domain'] || ''),
     'Evidence Checked Date': formatPersonaIsoDate_(new Date(), spreadsheet),
     'Verification Status': company['Verification Status'] || (urls.length ? 'Verified' : 'Needs review'),
@@ -2335,7 +2290,103 @@ function makeCompanyIntelligenceRecord_(company, resultCompany, companyScore, ci
   };
 }
 
-function makePersonaRecord_(company, persona, fitScore, emailInfo, settings, personaSheet, validationCache, spreadsheet) {
+/**
+ * Determines whether usable cited company-specific or persona-specific evidence exists
+ * (per Outreach_Sequence_Skill.md Path A vs. Path B).
+ */
+function hasUsableEvidenceForEmail_(company, evidenceSnippets, persona) {
+  const hasSnippets = Array.isArray(evidenceSnippets)
+    ? evidenceSnippets.some(function(s) { return String(s || '').trim() !== ''; })
+    : Boolean(String(evidenceSnippets || '').trim() &&
+        String(evidenceSnippets || '').indexOf('No prior company research snippets') < 0);
+  if (hasSnippets) return true;
+
+  const co = company || {};
+  const triggers = normalizePersonaFactValue_(co['Business Triggers'], true);
+  const coEvUrls = String(co['Evidence URLs'] || '').trim();
+  const coVerif = String(co['Verification Status'] || '').trim().toLowerCase();
+  if (triggers !== 'Not found' && (coEvUrls || coVerif === 'verified')) {
+    return true;
+  }
+
+  const p = persona || {};
+  const pSignal = normalizePersonaFactValue_(p.signal, true);
+  const pEvUrl = sanitizeHttpUrl_(p.evidenceUrl || '');
+  if (pSignal !== 'Not found' && pEvUrl) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Builds the Outreach_Sequence_Skill.md Path B generic Email 1 (tailored strictly to
+ * customer profile + Manual Business Needs + Campaign Focus + Campaign CTA without
+ * inventing unverified company-specific claims).
+ */
+function buildGenericCampaignEmail1_(company, persona, settings) {
+  const co = company || {};
+  const p = persona || {};
+  const cName = String(co['Company name'] || co['Company Name'] || '').trim();
+  const name = String(p.name || '').trim();
+  const firstName = name.split(' ')[0] || name || 'there';
+  const roleTitle = String(p.title || '').trim();
+  const personaType = String(p.personaType || 'Key Decision Maker').trim().toLowerCase();
+
+  const rawInd = normalizePersonaFactValue_(co['Industry'], true);
+  const cleanInd = rawInd !== 'Not found' ? rawInd : '';
+
+  const senderName = String(settings['Sender Name'] || settings['senderName'] || 'Alex Mercer').trim();
+  const senderTitle = String(settings['Sender Title'] || settings['senderTitle'] || 'Solutions Consultant').trim();
+  const senderCompany = String(settings['Sender Company'] || settings['senderCompany'] || settings['Department'] || 'Growth Target').trim();
+
+  const focusRaw = String(settings['Campaign Focus'] || '').replace(/\s+/g, ' ').trim();
+  const needsLines = String(settings['Custom Business Needs'] || settings['Notes'] || '')
+    .split(/\r?\n+/)
+    .map(function(line) { return line.replace(/^[-•*\s]+/, '').trim(); })
+    .filter(Boolean);
+
+  let serviceFocus = 'streamlining compliance, reporting, and operational workflows';
+  if (focusRaw && focusRaw.length <= 140) {
+    serviceFocus = focusRaw.replace(/\.+$/, '');
+  } else if (needsLines.length > 0) {
+    serviceFocus = needsLines[0].slice(0, 140).replace(/\.+$/, '');
+  }
+
+  let defaultCta = 'Worth sharing a brief 2-minute overview tailored for ' + (cName || 'your team') + '?';
+  if (personaType.indexOf('economic') >= 0) {
+    defaultCta = 'Open to seeing a brief 1-page example of how ' + (cleanInd ? (cleanInd + ' ') : 'peer ') + 'teams simplify this?';
+  } else if (personaType.indexOf('technical') >= 0) {
+    defaultCta = 'Happy to share how this fits alongside existing reporting workflows—useful to compare notes?';
+  }
+  const resolvedCta = resolveCampaignEmailCta_(settings, company) || defaultCta;
+
+  const openerRoleClause = roleTitle
+    ? ('given your role overseeing ' + roleTitle + (cleanInd ? (' in ' + cleanInd) : ''))
+    : (cleanInd ? ('as a leader in ' + cleanInd) : ('given your work at ' + (cName || 'your organization')));
+
+  const subject = (focusRaw && focusRaw.length <= 46)
+    ? (focusRaw.replace(/\.+$/, '') + (cName ? (' — ' + cName) : ''))
+    : (cleanInd
+      ? (cleanInd + ' workflow question' + (cName ? (' — ' + cName) : ''))
+      : (senderCompany + (cName ? (' & ' + cName) : '')));
+
+  const body = [
+    'Hi ' + firstName + ',',
+    '',
+    'Reaching out ' + openerRoleClause + '. At ' + senderCompany + ', we work with teams focused on ' + serviceFocus + '.',
+    '',
+    resolvedCta,
+    '',
+    'Best regards,',
+    senderName,
+    senderTitle + ' | ' + senderCompany
+  ].join('\n');
+
+  return { subject: subject, body: body };
+}
+
+function makePersonaRecord_(company, persona, fitScore, emailInfo, settings, personaSheet, validationCache, spreadsheet, evidenceSnippets) {
   const cName = String(company['Company name'] || company['Company Name'] || '').trim();
   const cId = String(company['Company ID'] || '').trim();
   const campId = settings['Campaign ID'] || company['Campaign ID'];
@@ -2357,8 +2408,9 @@ function makePersonaRecord_(company, persona, fitScore, emailInfo, settings, per
   if (emailInfo.isBlockedOrInvalid || emailInfo.emailVerificationStatus === 'invalid') reviewStatus = 'Rejected';
   else if (fitScore >= minFit && emailInfo.emailVerificationStatus === 'valid') reviewStatus = 'Ready for Outreach';
 
+  const hasUsableEvidence = hasUsableEvidenceForEmail_(company, evidenceSnippets, persona);
   const cleanHookRaw = normalizePersonaFactValue_(persona.personalizedHook, true);
-  const cleanHook = cleanHookRaw !== 'Not found' ? cleanHookRaw : '';
+  const cleanHook = (hasUsableEvidence && cleanHookRaw !== 'Not found') ? cleanHookRaw : '';
 
   return {
     'Campaign ID': campId,
@@ -2393,7 +2445,7 @@ function makePersonaRecord_(company, persona, fitScore, emailInfo, settings, per
   };
 }
 
-function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citations, emailInfo, settings, suppressionRules, spreadsheet) {
+function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citations, emailInfo, settings, suppressionRules, spreadsheet, evidenceSnippets) {
   const cName = String(company['Company name'] || company['Company Name'] || '').trim();
   const cId = String(company['Company ID'] || '').trim();
   const campId = settings['Campaign ID'] || company['Campaign ID'];
@@ -2434,37 +2486,13 @@ function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citatio
     sendError = 'Blocked: ' + verifierProv + ' reported status is invalid';
   }
 
-  const senderName = String(settings['Sender Name'] || settings['senderName'] || 'Alex Mercer').trim();
-  const senderTitle = String(settings['Sender Title'] || settings['senderTitle'] || 'Solutions Consultant').trim();
-  const senderCompany = String(settings['Sender Company'] || settings['senderCompany'] || settings['Department'] || 'eValuater Solutions').trim();
-  const firstName = name.split(' ')[0] || name;
-
+  const hasUsableEvidence = hasUsableEvidenceForEmail_(company, evidenceSnippets, persona);
   const cleanHookRaw = normalizePersonaFactValue_(persona.personalizedHook, true);
-  const cleanHook = cleanHookRaw !== 'Not found' ? cleanHookRaw : '';
+  const cleanHook = (hasUsableEvidence && cleanHookRaw !== 'Not found') ? cleanHookRaw : '';
 
-  const focusRaw = String(settings['Campaign Focus'] || '').replace(/\s+/g, ' ').trim();
-  const serviceFocus = (focusRaw && focusRaw.length <= 140)
-    ? focusRaw
-    : 'compliance, reporting, and operational workflows';
-
-  const resolvedCta = resolveCampaignEmailCta_(settings, company) ||
-    ('Open to me sharing a brief example of how we help teams at organizations like ' + cName + ' simplify this?');
-
-  const fallbackSubject = senderCompany
-    ? ('Introduction — ' + senderCompany + ' & ' + cName)
-    : ('Introduction for ' + cName);
-
-  const fallbackBody = [
-    'Hi ' + (firstName || 'there') + ',',
-    '',
-    'I\'m reaching out from ' + senderCompany + ', where we help organizations simplify ' + serviceFocus + '.',
-    '',
-    resolvedCta,
-    '',
-    'Best regards,',
-    senderName,
-    senderTitle + ' | ' + senderCompany
-  ].join('\n');
+  const genericEmail = buildGenericCampaignEmail1_(company, persona, settings);
+  const fallbackSubject = genericEmail.subject;
+  const fallbackBody = genericEmail.body;
 
   const rawCountry = String(emailInfo.country || company['Country'] || company['Headquarters'] || '').trim();
   const isMissingCountry = !rawCountry || /^(not found|unknown|n\/a|na|none)$/i.test(rawCountry);
@@ -2516,8 +2544,8 @@ function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citatio
     'Priority Score': priorityScore,
     'Priority Tier': tier,
     'Priority Score Rationale': 'Company score ' + companyScore.score + ' | Persona fit ' + fitScore + ' | Signal ' + signal,
-    'Draft Subject': persona.draftSubject || fallbackSubject,
-    'Draft Email': persona.draftEmail || fallbackBody,
+    'Draft Subject': (hasUsableEvidence && persona.draftSubject) ? persona.draftSubject : fallbackSubject,
+    'Draft Email': (hasUsableEvidence && persona.draftEmail) ? persona.draftEmail : fallbackBody,
     'Evidence URLs': Array.from(new Set(urls)).slice(0, 3).join('\n'),
     'Review Status': complianceStatus === 'Passed' ? 'Needs Review' : 'Rejected',
     'Reviewer': '',
@@ -2551,7 +2579,13 @@ function makeEmailQueueRecord_(company, persona, companyScore, fitScore, citatio
     'Thread / Message ID': '',
     'Draft Created At': '',
     'Jurisdiction': jurisdiction,
-    'Lawful Basis / Provenance': provenanceLabel
+    'Lawful Basis / Provenance': provenanceLabel,
+    'Sequence Step': 0,
+    'Sequence Status': complianceStatus === 'Passed' ? 'Draft Only (Awaiting Email 1)' : '',
+    'Next Follow-Up Due': '',
+    'Reply / Sequence Note': complianceStatus === 'Passed'
+      ? 'Draft Email 1 first; sequence starts after manual send is synced.'
+      : ('Blocked before Email 1: ' + (sendError || suppressionCheck))
   };
 }
 
@@ -2782,38 +2816,17 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
   const clientOwner = settings['Department'];
   const senderName = settings['Sender Name'] || settings['senderName'] || 'Alex Mercer';
   const senderTitle = settings['Sender Title'] || settings['senderTitle'] || 'Solutions Consultant';
-  const senderCompany = settings['Sender Company'] || settings['senderCompany'] || 'eValuater Solutions';
+  const senderCompany = settings['Sender Company'] || settings['senderCompany'] || 'Growth Target';
   const customNeeds = settings['Custom Business Needs'] || settings['Campaign Focus'] || settings['Notes'] || 'operational scalability and automated compliance';
   const companyDomain = extractPersonaDomainFromUrl_((company && (company['Domain'] || company['Website'])) || '');
   const domainHintText = (domainStats && companyDomain) ? formatDomainPatternHint_(domainStats, companyDomain) : '';
   const snippetsText = Array.isArray(evidenceSnippets)
-    ? (evidenceSnippets.length > 0 ? evidenceSnippets.slice(0, 8).join('\n') : 'No prior company research snippets recorded yet. Perform fresh discovery.')
-    : (String(evidenceSnippets || '').trim() || 'No prior company research snippets recorded yet. Perform fresh discovery.');
+    ? (evidenceSnippets.length > 0 ? evidenceSnippets.slice(0, 8).join('\n') : 'No prior company research snippets recorded yet.')
+    : (String(evidenceSnippets || '').trim() || 'No prior company research snippets recorded yet.');
 
-  const incEsgObligations = toBoolean_(settings['Include ESG Reporting Obligations']);
-  const incEsgMaturity = toBoolean_(settings['Include ESG Reporting Maturity']);
-  const incSupplyChain = toBoolean_(settings['Include Supply Chain Complexity']);
-  const incScope3 = toBoolean_(settings['Include Scope 3 Exposure']);
-  const incDataChallenges = toBoolean_(settings['Include Sustainability Data Challenges']);
-  const incDigital = toBoolean_(settings['Include Digital Transformation']);
-  const incEsgGovernance = toBoolean_(settings['Include ESG Governance']);
-  const incTriggers = toBoolean_(settings['Include Business Triggers']);
-  const incEvaluater = toBoolean_(settings['Include eValuater Solution Fit']);
-
-  const disabledDims = [];
-  if (!incEsgObligations) disabledDims.push('ESG Reporting Obligations & Frameworks ("esgFrameworks": "N/A", "reportingObligations": "N/A")');
-  if (!incEsgMaturity) disabledDims.push('ESG Reporting Maturity ("reportingMaturity": "N/A")');
-  if (!incSupplyChain) disabledDims.push('Supply Chain Profile ("supplyChainProfile": "N/A")');
-  if (!incScope3) disabledDims.push('Scope 3 Exposure ("scope3Exposure": "N/A")');
-  if (!incDataChallenges) disabledDims.push('Sustainability Data Needs ("sustainabilityDataNeeds": "N/A")');
-  if (!incDigital) disabledDims.push('Digital Transformation Signals ("digitalTransformationSignals": "N/A")');
-  if (!incEsgGovernance) disabledDims.push('ESG Governance ("esgGovernance": "N/A")');
-  if (!incTriggers) disabledDims.push('Business Triggers ("businessTriggers": "N/A")');
-  if (!incEvaluater) disabledDims.push('eValuater Solution Fit (do not research or weight solution fit; keep "solutionFit" strictly one of High|Medium|Low|Disqualified - Direct Competitor)');
-
-  const enabledOrNa = function(isEnabled, enabledDesc) {
-    return isEnabled === false ? 'N/A' : enabledDesc;
-  };
+  const fitWeights = (typeof resolveSharedCompanyFitWeights_ === 'function')
+    ? resolveSharedCompanyFitWeights_(settings)
+    : { bn: configuredNumber_(settings, 'Weight Business Need Fit', 60), icp: configuredNumber_(settings, 'Weight ICP Fit', 40) };
 
   const parts = [
     'Act as the Senior B2B Account Researcher, Executive Persona Mapper, and Outbound Email Copywriter.',
@@ -2822,18 +2835,13 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
     'OPERATIONAL CONTEXT & SENDER IDENTITY:',
     '• Client / Account Owner: ' + clientOwner,
     '• Sender: ' + senderName + ' (' + senderTitle + ' at ' + senderCompany + ')',
-    '• Core Business Pain / Buying Triggers: ' + customNeeds,
+    '• Manual Business Needs & Triggers: ' + customNeeds,
     '• Campaign Focus: ' + (settings['Campaign Focus'] || customNeeds),
     '• Research Depth: ' + (settings['Research Depth'] || 'Deep Persona') + ' | Target Titles: ' + (settings['Persona Titles'] || 'VP, Director, Head of Department, Chief Officer'),
     '',
-    'EXISTING RESEARCH EVIDENCE:',
+    'EXISTING CITED RESEARCH EVIDENCE (HANDED DOWN FROM STEP 1):',
     snippetsText
   ];
-
-  if (disabledDims.length > 0) {
-    parts.push('', 'DISABLED COMPANY DIMENSIONS (DO NOT RESEARCH OR WEIGHT — OUTPUT "N/A"):');
-    parts.push('• ' + disabledDims.join(', '));
-  }
 
   if (domainHintText) parts.push('', 'HISTORICAL DOMAIN EMAIL PATTERN MEMORY:', domainHintText);
   if (searchContext && searchContext.hasResults && searchContext.promptSection) {
@@ -2863,12 +2871,12 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
 
   const companySchemaJson = skipCompanyScoring
     ? '{}'
-    : ('{"country":"Verified City, Country or Not found","industry":"Verified Industry or Not found","companySize":"Verified headcount or Not found","esgFrameworks":"' + enabledOrNa(incEsgObligations, 'Verified frameworks or Not found') + '","reportingObligations":"' + enabledOrNa(incEsgObligations, 'Verified obligations or Not found') + '","reportingMaturity":"' + (incEsgMaturity ? 'Early Stage|Developing / Spreadsheet-reliant|Developing|Mature|Advanced|N/A' : 'N/A') + '","supplyChainProfile":"' + enabledOrNa(incSupplyChain, 'Verified supply chain profile or Not found') + '","scope3Exposure":"' + enabledOrNa(incScope3, 'Verified Scope 3 exposure or Not found') + '","sustainabilityDataNeeds":"' + enabledOrNa(incDataChallenges, 'Verified data challenges or Not found') + '","digitalTransformationSignals":"' + enabledOrNa(incDigital, 'Verified digital signals or Not found') + '","esgGovernance":"' + enabledOrNa(incEsgGovernance, 'Verified ESG governance or Not found') + '","businessTriggers":"' + enabledOrNa(incTriggers, 'Verified company triggers or Not found') + '","solutionFit":"High|Medium|Low|Disqualified - Direct Competitor","dimensions":{"esgReportingRelevance":0,"supplyChainComplexity":0,"sustainabilityDataNeeds":0,"digitalTransformationRelevance":0,"businessTriggers":0,"solutionFit":0},"evidence":[{"url":"","claim":"","confidence":"High|Medium|Low"}]}');
+    : ('{"country":"Verified City, Country or Not found","industry":"Verified Industry or Not found","companySize":"Verified headcount or Not found","businessTriggers":"Company-specific evidence matching Manual Business Needs & Triggers or Not found","businessNeedFitScore":85,"icpFitScore":90,"isDirectCompetitor":false,"companyOpportunity":"High|Medium|Low or concise evidence-backed angle","scoreRationale":"Evidence-backed rationale","evidence":[{"url":"","claim":"","confidence":"High|Medium|Low"}]}');
 
   const resolvedPromptCta = resolveCampaignEmailCta_(settings, company);
   const ctaRuleLine = resolvedPromptCta
-    ? ('5. Draft a peer-to-peer email under 150 words from ' + senderName + ' (' + senderTitle + ' | ' + senderCompany + ') closing naturally with this specific Call-to-Action: "' + resolvedPromptCta + '" (lightly adapt flow/punctuation if needed without changing the ask).')
-    : ('5. Draft a peer-to-peer email under 150 words from ' + senderName + ' (' + senderTitle + ' | ' + senderCompany + ') closing with a low-friction, curiosity-driven CTA (such as offering a brief example, checklist, or quick reply—avoid cliché "7-minute intro call" wording).');
+    ? ('   - Close Email 1 naturally with this Campaign CTA: "' + resolvedPromptCta + '" (adapt flow slightly if needed without changing the ask).')
+    : ('   - Close Email 1 with a low-friction, role-appropriate CTA (e.g., 1-page example for Economic Buyer, brief workflow overview for Key Decision Maker, or reporting-fit comparison for Technical Evaluator).');
 
   parts.push(
     '', 'COMPANY PROFILE UNDER RESEARCH:', JSON.stringify(compactCompany), '',
@@ -2877,15 +2885,19 @@ function buildPersonaMapperPrompt_(company, settings, evidenceSnippets, searchCo
     '2. NEVER use job titles, placeholders, or abbreviated initial names (never "Liv C.", "John S.", "M. Smith", "VP Procurement", "Unknown", etc.) as "name". Skip abbreviated LinkedIn profiles and select candidates with full names instead.',
     '3. NEVER invent "linkedinUrl" or output bare linkedin.com / /search/ URLs; set "" if unverified.',
     '4. Match proven domain patterns or "@domain" clues; set emailDiscoveryMethod to "Published", "Public biography", "Pattern Match", or "Not Found".',
+    '5. OUTREACH SEQUENCE SKILL — EMAIL 1 DRAFTING (DRAFT-ONLY, UNDER 140 WORDS):',
+    '   - Email 1 is always drafted for human review (never auto-sent). Adapt Subject, Body, and CTA to the prospect\'s customer profile (Title, Persona Type, Industry, Company Size) and sender identity (' + senderName + ', ' + senderTitle + ' | ' + senderCompany + ').',
+    '   - PATH A (When usable cited company evidence OR verified persona signal+URL exists): Cite ONLY the verified fact/signal naturally in "personalizedHook", "draftSubject", and "draftEmail" (no "I saw on your website URL" phrasing).',
+    '   - PATH B (When NO usable company-specific evidence or grounded persona signal exists): Do NOT guess or invent company triggers! Set "personalizedHook": "" and write a clean, honest generic campaign email grounded strictly in Manual Business Needs & Triggers, Campaign Focus, and the prospect\'s job role/known industry.',
     ctaRuleLine,
-    '6. OUTREACH COPY GROUNDING: Strictly IGNORE any missing ("Not found", "Unknown", "N/A") company dimensions when writing "personalizedHook", "draftSubject", and "draftEmail". Ground copy strictly in verified company facts and persona signals.',
+    '6. COPY CLEANLINESS: Strictly exclude missing/sentinel values ("Not found", "Unknown", "N/A") and template placeholders ([Name], [Company]) from "personalizedHook", "draftSubject", and "draftEmail".',
     '7. FIT SCORING: Score "functionalRelevance" high (85-95) whenever a candidate closely matches Target Titles (including requested Manager/Head/Director/VP roles); score "recentActivity" neutrally (50-65) if LinkedIn shows no recent posts.'
   );
 
   if (skipCompanyScoring) {
-    parts.push('8. COMPANY ALREADY ENRICHED IN STEP 1: Set "company": {} (do not re-generate or re-score company fields) and focus entirely on finding real decision-makers and drafting personalized outreach.');
+    parts.push('8. COMPANY ALREADY ENRICHED IN STEP 1: Set "company": {} (do not re-generate or re-score company fields) and focus entirely on finding real decision-makers and drafting Email 1 per the Outreach Sequence Skill.');
   } else {
-    parts.push('8. COMPANY FACT EXTRACTION (NO BOILERPLATE): Output ONLY company-specific facts backed by verified sources, search snippets, or B2B data for enabled dimensions ("Not found" if absent, "N/A" if disabled). Never copy Custom Business Needs or Campaign Focus into company fields.');
+    parts.push('8. COMPANY SCORING & FACT EXTRACTION (WEIGHTS: Business Need ' + fitWeights.bn + '% + ICP ' + fitWeights.icp + '%): Output ONLY company-specific facts backed by verified sources, search snippets, or B2B data ("Not found" if absent). Provide independent 0-100 "businessNeedFitScore" (0-35 if no company-specific evidence supports a match) and "icpFitScore" plus "isDirectCompetitor".');
   }
 
   parts.push(
