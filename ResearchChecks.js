@@ -1120,6 +1120,17 @@ function runOfflineSampleChecks() {
       'AutoPipeline does not misclassify empty Gemini response as fatal auth/billing error'
     );
   }
+  if (typeof normalizeSourceUrl_ === 'function') {
+    assert(
+      normalizeSourceUrl_('HTTPS://Example.COM/Sustainability/#section') === 'https://example.com/sustainability' &&
+      normalizeSourceUrl_('https://Acme.com/News///') === 'https://acme.com/news',
+      'Canonical normalizeSourceUrl_ lowercases, strips fragments/trailing slashes & keeps test URLs valid'
+    );
+    assert(
+      normalizeSourceUrl_('ftp://example.com/file') === '' && normalizeSourceUrl_('') === '',
+      'Canonical normalizeSourceUrl_ rejects non-HTTP(S) and empty URLs safely'
+    );
+  }
 
   const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier, Follow-Up Drafts & Gemini Cascade/402 Guards.';
   console.log(result);

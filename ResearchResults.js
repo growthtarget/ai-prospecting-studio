@@ -57,7 +57,8 @@ function prepareCompanyResearchRows_(campaignId, response, options) {
   // Build Tab 10: Research Evidence rows (Exact 9 canonical columns)
   const evidenceRows = (research.evidence || []).map(function(item) {
     const sourceUrl = String(item.source_url || '').trim();
-    const citation = sourceUrl ? citationsByUrl[normalizeSourceUrl_(sourceUrl)] : null;
+    const normSource = sourceUrl ? normalizeSourceUrl_(sourceUrl) : '';
+    const citation = normSource ? citationsByUrl[normSource] : null;
     const allowedQualities = ['High', 'Medium', 'Low', 'Unknown'];
     const suggestedQuality = allowedQualities.indexOf(item.suggested_quality) >= 0
       ? item.suggested_quality
@@ -141,7 +142,8 @@ function preparePersonaResearchRows_(campaignId, response, targetCompanyName, op
 
   const evidenceRows = (research.evidence || []).map(function(item) {
     const sourceUrl = String(item.source_url || '').trim();
-    const citation = sourceUrl ? citationsByUrl[normalizeSourceUrl_(sourceUrl)] : null;
+    const normSource = sourceUrl ? normalizeSourceUrl_(sourceUrl) : '';
+    const citation = normSource ? citationsByUrl[normSource] : null;
     const allowedQualities = ['High', 'Medium', 'Low', 'Unknown'];
     const suggestedQuality = allowedQualities.indexOf(item.suggested_quality) >= 0
       ? item.suggested_quality
@@ -269,10 +271,13 @@ function extractGroundingMetadata_(response) {
         grounding.groundingChunks.forEach(function(chunk) {
           if (chunk.web && chunk.web.uri) {
             const url = chunk.web.uri;
-            citationsByUrl[normalizeSourceUrl_(url)] = {
-              url: url,
-              title: chunk.web.title || ''
-            };
+            const normUrl = normalizeSourceUrl_(url);
+            if (normUrl) {
+              citationsByUrl[normUrl] = {
+                url: url,
+                title: chunk.web.title || ''
+              };
+            }
           }
         });
       }
@@ -292,10 +297,13 @@ function extractGroundingMetadata_(response) {
           if (!annotation || annotation.type !== 'url_citation') return;
           const citation = annotation.url_citation || annotation;
           if (!citation.url) return;
-          citationsByUrl[normalizeSourceUrl_(citation.url)] = {
-            url: citation.url,
-            title: citation.title || ''
-          };
+          const normCitUrl = normalizeSourceUrl_(citation.url);
+          if (normCitUrl) {
+            citationsByUrl[normCitUrl] = {
+              url: citation.url,
+              title: citation.title || ''
+            };
+          }
         });
       });
     });
@@ -309,8 +317,9 @@ function extractGroundingMetadata_(response) {
   if (Object.keys(citationsByUrl).length === 0 && fallbackCitations.length > 0) {
     fallbackCitations.forEach(function(item) {
       const url = typeof item === 'string' ? item : (item && (item.url || item.uri) ? (item.url || item.uri) : '');
-      if (url && /^https?:\/\//i.test(url)) {
-        citationsByUrl[normalizeSourceUrl_(url)] = {
+      const normFallbackUrl = url ? normalizeSourceUrl_(url) : '';
+      if (normFallbackUrl) {
+        citationsByUrl[normFallbackUrl] = {
           url: url,
           title: (item && item.title) ? item.title : ''
         };
@@ -343,15 +352,16 @@ function cleanJsonString_(text) {
 }
 
 /**
- * Normalizes source URLs for accurate indexing and comparison.
+ * Canonical source URL normalizer used across ResearchResults, CompanyDiscovery,
+ * PersonaMapper & PersonaEnrichment (case-insensitive, fragment-stripped, HTTP/HTTPS only).
  * 
  * @param {string} url Source URL
- * @return {string} Normalized URL
+ * @return {string} Normalized URL or '' if invalid
  */
 function normalizeSourceUrl_(url) {
-  return String(url || '')
-    .trim()
-    .replace(/\/+$/, '');
+  const clean = String(url || '').trim().split('#')[0].replace(/\/+$/, '');
+  if (!clean || !/^https?:\/\//i.test(clean) || /\s|\.\.\.|[<>{}\[\]]/.test(clean)) return '';
+  return clean.toLowerCase();
 }
 
 /**

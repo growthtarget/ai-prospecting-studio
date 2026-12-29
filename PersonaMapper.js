@@ -1026,11 +1026,6 @@ function sanitizeHttpUrl_(rawUrl) {
   return clean;
 }
 
-function normalizeSourceUrl_(url) {
-  const clean = sanitizeHttpUrl_(url);
-  return clean ? clean.toLowerCase() : '';
-}
-
 function isValidRealPersonName_(rawName, title, companyName) {
   const clean = String(rawName || '').replace(/\s+/g, ' ').trim();
   if (!clean || clean.length < 4 || /[@\/\\<>\[\]{}|0-9]|\.\.\./.test(clean)) return false;
