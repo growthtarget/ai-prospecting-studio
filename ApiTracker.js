@@ -1792,8 +1792,9 @@ function getClientAlertEmail_(clientName) {
  * Dispatches a cooldown-protected (6 hour) email warning when any Search API, B2B DB,
  * or Email Verifier runs out of credits so the pipeline can bypass safely without halting.
  */
-function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail) {
+function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail, options) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const isHalted = Boolean(options && options.halted);
   let cleanClient = '';
   try {
     cleanClient = resolveTrackerClientName_(ss, campaignId, clientName, {
@@ -1804,9 +1805,9 @@ function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, re
   cleanClient = cleanClient || String(clientName || '').trim() || 'Unresolved Client';
 
   const cleanService = String(serviceLabel || 'External Service').trim();
-  const reason = String(reasonDetail || 'Credits or monthly quota exhausted.').trim();
+  const reason = sanitizeTrackerDetails_(reasonDetail || 'Credits or monthly quota exhausted.').trim();
   const warningText = '⚠️ OUT OF CREDITS [' + cleanClient + ' / ' + cleanService + ']: ' +
-    reason + ' Service bypassed automatically so workflow continued using fallback.';
+    reason + (isHalted ? ' Run halted.' : ' Service bypassed automatically so workflow continued using fallback.');
 
   try {
     const cooldownKey = 'OUT_OF_CREDITS_' +
@@ -1819,16 +1820,23 @@ function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, re
 
     const alertEmail = getClientAlertEmail_(cleanClient);
     if (alertEmail) {
-      const subject = '⚠️ Out of Credits Warning: ' + cleanService + ' bypassed [' + cleanClient + ']';
+      const subject = isHalted
+        ? ('⚠️ Out of Credits / Billing Blocked: ' + cleanService + ' [' + cleanClient + ']')
+        : ('⚠️ Out of Credits Warning: ' + cleanService + ' bypassed [' + cleanClient + ']');
+      const happenedBlock = isHalted
+        ? ('What Happened:\n' +
+          '- The workflow halted because "' + cleanService + '" is required as the Primary AI provider.\n\n' +
+          'Please fund billing credits or switch to an active unbilled Free Tier project key in Project Settings > Script Properties.\n\n')
+        : ('What Happened:\n' +
+          '- The workflow did NOT halt. It safely bypassed "' + cleanService + '" for this run and continued using the client\'s next available fallback method.\n' +
+          '- Unverified fallback emails (if no Email Verifier or verified B2B match was available) are safely held as "unverified" / "Needs Review" so they will never auto-send.\n\n' +
+          'Please top up "' + cleanService + '" for "' + cleanClient + '" when convenient.\n\n');
       const body =
         'Hello,\n\n' +
         'AI Prospecting Studio detected that "' + cleanService + '" for client "' + cleanClient + '" ' +
-        '(Campaign: ' + (campaignId || 'Active') + ') has run out of credits or hit its quota limit.\n\n' +
+        '(Campaign: ' + (campaignId || 'Active') + ') has run out of credits or hit its quota/billing limit.\n\n' +
         'Details: ' + reason + '\n\n' +
-        'What Happened:\n' +
-        '- The workflow did NOT halt. It safely bypassed "' + cleanService + '" for this run and continued using the client\'s next available fallback method.\n' +
-        '- Unverified fallback emails (if no Email Verifier or verified B2B match was available) are safely held as "unverified" / "Needs Review" so they will never auto-send.\n\n' +
-        'Please top up "' + cleanService + '" for "' + cleanClient + '" when convenient.\n\n' +
+        happenedBlock +
         '- AI Prospecting Studio System';
       MailApp.sendEmail(alertEmail, subject, body);
       if (cache) cache.put(cooldownKey, '1', 21600);
@@ -1843,11 +1851,11 @@ function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, re
 
 /**
  * Dispatches a cooldown-protected (6 hour) email warning when any Search API, B2B DB,
- * or Email Verifier fails authentication/permission (HTTP 401/403) so the operator
- * is alerted instead of silently falling back to higher-cost AI Grounding.
+ * Email Verifier, or Primary AI fails authentication/permission (HTTP 401/403).
  */
-function notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDetail) {
+function notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDetail, options) {
   const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const isHalted = Boolean(options && options.halted);
   let cleanClient = '';
   try {
     cleanClient = resolveTrackerClientName_(ss, campaignId, clientName, {
@@ -1860,7 +1868,7 @@ function notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDe
   const cleanService = String(serviceLabel || 'External Service').trim();
   const reason = sanitizeTrackerDetails_(reasonDetail || 'Authentication or permission check failed (401/403).').trim();
   const warningText = '⚠️ AUTH FAILED (401/403) [' + cleanClient + ' / ' + cleanService + ']: ' +
-    reason + ' Service bypassed automatically for this run.';
+    reason + (isHalted ? ' Run halted.' : ' Service bypassed automatically for this run.');
 
   try {
     const cooldownKey = 'AUTH_FAILED_' +
@@ -1873,14 +1881,20 @@ function notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDe
 
     const alertEmail = getClientAlertEmail_(cleanClient);
     if (alertEmail) {
-      const subject = '⚠️ API Key / Auth Failed (401/403): ' + cleanService + ' bypassed [' + cleanClient + ']';
+      const subject = isHalted
+        ? ('⚠️ API Key / Auth Failed (401/403): ' + cleanService + ' [' + cleanClient + ']')
+        : ('⚠️ API Key / Auth Failed (401/403): ' + cleanService + ' bypassed [' + cleanClient + ']');
+      const happenedBlock = isHalted
+        ? ('What Happened:\n' +
+          '- The workflow halted because "' + cleanService + '" is required as the Primary AI provider.\n\n')
+        : ('What Happened:\n' +
+          '- The workflow bypassed "' + cleanService + '" for this run and continued via fallback (which may use higher-cost AI Grounding or hold emails as "unverified").\n\n');
       const body =
         'Hello,\n\n' +
         'AI Prospecting Studio detected an authentication or permission failure (HTTP 401/403) for "' +
         cleanService + '" under client "' + cleanClient + '" (Campaign: ' + (campaignId || 'Active') + ').\n\n' +
         'Details: ' + reason + '\n\n' +
-        'What Happened:\n' +
-        '- The workflow bypassed "' + cleanService + '" for this run and continued via fallback (which may use higher-cost AI Grounding or hold emails as "unverified").\n\n' +
+        happenedBlock +
         'Recommended Action:\n' +
         '1. Check the API key for "' + cleanService + '" in Project Settings > Script Properties.\n' +
         '2. Run "🩺 Test Connections & Budget ($0.00 Dry-Run)" in the Control Panel to confirm it passes.\n\n' +
@@ -2822,6 +2836,26 @@ function auditAiConnection_(ss, clientName, campaignId, isLocal, aiProvider, aiM
         message: 'Gemini auth failed (' + errMsg + ') via ' + resolved.propertyUsed
       };
     }
+    let recent402Blocked = false;
+    try {
+      const billingCacheKey = (typeof buildGeminiBillingBlockCacheKey_ === 'function')
+        ? buildGeminiBillingBlockCacheKey_(clientName, resolved.key)
+        : ('GEMINI_BILLING_402_' + (normalizeTrackerClientKey_(clientName) || 'UNRESOLVED').slice(0, 60) + '_' + String(resolved.key || '').trim().slice(-6));
+      if (billingCacheKey) {
+        recent402Blocked = Boolean(CacheService.getScriptCache().get(billingCacheKey));
+      }
+    } catch (eCache) {}
+
+    if (recent402Blocked) {
+      return {
+        status: 'FAIL',
+        provider: 'GEMINI',
+        model: aiModel,
+        propertyUsed: resolved.propertyUsed,
+        message: 'Key (' + resolved.propertyUsed + ', ...' + String(resolved.key).slice(-4) + ') listed /models (200), but recent generateContent failed with HTTP 402 (Tier 1 / $0 Prepay depleted). Fund Prepay or switch to an unbilled Free Tier project key.'
+      };
+    }
+
     const json = JSON.parse(res.getContentText() || '{}');
     const modelNames = Array.isArray(json.models)
       ? json.models.map(function(m) { return String(m.name || '').replace(/^models\//, ''); })

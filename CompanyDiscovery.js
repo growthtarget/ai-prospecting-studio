@@ -377,6 +377,20 @@ function logDiscoveryFailureEvent_(ss, campaignId, clientName, error) {
   } else if (low.indexOf('missing') >= 0 && (low.indexOf('api_key') >= 0 || low.indexOf('credential') >= 0)) {
     action = 'SERVICE_BYPASSED';
     target = low.indexOf('openai') >= 0 ? 'OPENAI_API_KEY' : 'GEMINI_API_KEY';
+  } else if ((error && error.isBillingCreditsExhausted) ||
+             /\b(?:http|openai http)\s*402\b|gemini api error \(402\b|\bprepayment\s+credits\b|\binsufficient_quota\b|\bbilling_hard_limit\b|\bbilling_not_active\b/i.test(errMsg)) {
+    action = 'OUT_OF_CREDITS';
+    target = low.indexOf('openai') >= 0 ? 'OpenAI' : (low.indexOf('gemini') >= 0 ? 'Google Gemini' : 'Primary AI');
+    if (typeof notifyServiceCreditsExhausted_ === 'function') {
+      notifyServiceCreditsExhausted_(target, clientName, campaignId, errMsg.slice(0, 260), { halted: true });
+    }
+  } else if ((error && error.isApiKeyInvalid) ||
+             /\b(?:http|openai http)\s*(?:401|403)\b|gemini api error \((?:401|403)\b|\bapi_key_invalid\b|\binvalid_api_key\b|\bapi key not valid\b/i.test(errMsg)) {
+    action = 'AUTH_FAILED';
+    target = low.indexOf('openai') >= 0 ? 'OpenAI' : (low.indexOf('gemini') >= 0 ? 'Google Gemini' : 'Primary AI');
+    if (typeof notifyServiceAuthFailed_ === 'function') {
+      notifyServiceAuthFailed_(target, clientName, campaignId, errMsg.slice(0, 260), { halted: true });
+    }
   }
 
   logDiscoveryExecutionEvent_(

@@ -1741,7 +1741,8 @@ function scheduleAutoPipelineContinuation_(stateObj) {
 }
 
 function isAutoPipelineFatalError_(msg) {
-  const low = String(msg || '').toLowerCase();
+  const raw = String(msg || '');
+  const low = raw.toLowerCase();
   return (
     low.indexOf('runaway loop aborted') >= 0 ||
     low.indexOf('daily_spend_cap') >= 0 ||
@@ -1755,10 +1756,17 @@ function isAutoPipelineFatalError_(msg) {
     low.indexOf('missing local agency credential') >= 0 ||
     low.indexOf('api_key_invalid') >= 0 ||
     low.indexOf('invalid_api_key') >= 0 ||
-    low.indexOf('http 401') >= 0 ||
-    low.indexOf('http 403') >= 0 ||
-    low.indexOf('http 429') >= 0 ||
-    low.indexOf('insufficient_quota') >= 0
+    low.indexOf('api key not valid') >= 0 ||
+    low.indexOf('insufficient_quota') >= 0 ||
+    low.indexOf('prepayment credits') >= 0 ||
+    low.indexOf('billing_hard_limit') >= 0 ||
+    low.indexOf('billing_not_active') >= 0 ||
+    low.indexOf('ai billing / credits exhausted') >= 0 ||
+    low.indexOf('ai quota exhausted') >= 0 ||
+    low.indexOf('ai permission error (403)') >= 0 ||
+    low.indexOf('ai rate limit (429)') >= 0 ||
+    /\b(?:http|openai http)\s*(?:401|402|403|429)\b/i.test(raw) ||
+    /gemini api error \((?:401|402|403|429)\b/i.test(raw)
   );
 }
 

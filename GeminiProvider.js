@@ -7,12 +7,12 @@
  *
  * Connects directly to Google Generative Language API (v1beta)
  * with real-time Google Search Grounding, Gemini 4 + Gemini 3 compatibility,
- * free-tier/unpaid fallback safety, cost-aware model cascading
- * (4-hydrogen / 3.8-flash -> 3.6-flash -> 3.5-flash-lite),
- * bounded UrlFetchApp timeouts, explicit Execution Logs fallback attribution,
- * thinkingConfig management, resilient JSON parsing, fail-closed ownership
- * verification, strict Script Properties key resolution, per-call pre-flight
- * budget reservation (including grounding query buffer), and ApiTracker logging.
+ * free-tier/unpaid fallback safety, cost-aware downward model cascading
+ * (3.8-flash -> 3.6-flash -> 3.5-flash-lite; Gemini 4 -> 4-hydrogen -> 3.8-flash...),
+ * fail-fast HTTP 402 billing detection, bounded UrlFetchApp timeouts, explicit
+ * Execution Logs fallback attribution, thinkingConfig management, resilient JSON
+ * parsing, fail-closed ownership verification, strict Script Properties key
+ * resolution, per-call pre-flight budget reservation, and ApiTracker logging.
  * ============================================================================
  */
 
@@ -25,6 +25,21 @@ function redactGeminiSecrets_(text) {
     .replace(/([?&](?:key|api_key|api)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
     .replace(/\bAQ\.[0-9A-Za-z._-]{20,}\b/g, '[REDACTED_KEY]');
+}
+
+function buildGeminiBillingBlockCacheKey_(clientName, apiKey) {
+  const keySuffix = String(apiKey || '').trim().slice(-6);
+  if (!keySuffix) return '';
+  let clientKey = '';
+  if (typeof normalizeTrackerClientKey_ === 'function') {
+    clientKey = normalizeTrackerClientKey_(clientName);
+  } else {
+    const norm = String(clientName || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    clientKey = (norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT')
+      ? 'GROWTHTARGET'
+      : norm;
+  }
+  return 'GEMINI_BILLING_402_' + (clientKey || 'UNRESOLVED').slice(0, 60) + '_' + keySuffix;
 }
 
 function resolveGeminiTimeoutSeconds_(options, enableGroundingTool, startTimeMs) {
@@ -112,7 +127,7 @@ function callGemini_(options) {
   // 2. Respect Configured Model (Including Gemini 4 & Future Models) + Cost-Safe Cascade
   const defaultModel = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.defaultGeminiModel)
     ? String(APP_CONFIG.defaultGeminiModel).trim()
-    : 'gemini-4-hydrogen';
+    : 'gemini-3.8-flash';
 
   let primaryModel = String(scopedOptions.model || defaultModel).trim();
   const retiredLegacyModels = {
@@ -157,7 +172,8 @@ function callGemini_(options) {
       } catch (groundingErr) {
         lastError = groundingErr;
 
-        if (groundingErr && groundingErr.isApiKeyInvalid) {
+        if (groundingErr && (groundingErr.isApiKeyInvalid || groundingErr.isBillingCreditsExhausted)) {
+          logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
           throw groundingErr;
         }
 
@@ -177,6 +193,10 @@ function callGemini_(options) {
             break;
           } catch (ungroundedErr) {
             lastError = ungroundedErr;
+            if (ungroundedErr && (ungroundedErr.isApiKeyInvalid || ungroundedErr.isBillingCreditsExhausted)) {
+              logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
+              throw ungroundedErr;
+            }
             if (ungroundedErr && ungroundedErr.isModelFallbackEligible && i < candidateModels.length - 1) {
               const reasonSnippet = String(ungroundedErr.message || '').replace(/\s+/g, ' ').slice(0, 100);
               fallbackSteps.push(activeModel + ' (' + reasonSnippet + ')');
@@ -214,7 +234,8 @@ function callGemini_(options) {
         break;
       } catch (err) {
         lastError = err;
-        if (err && err.isApiKeyInvalid) {
+        if (err && (err.isApiKeyInvalid || err.isBillingCreditsExhausted)) {
+          logGeminiExecutionFallback_(scopedOptions.spreadsheet, scopedOptions.campaignId, verifiedClientName, primaryModel, '', fallbackSteps, true);
           throw err;
         }
         if (err && err.isModelFallbackEligible && i < candidateModels.length - 1) {
@@ -297,17 +318,23 @@ function callGemini_(options) {
 
 /**
  * Builds a cost-aware Gemini model cascade list honoring the configured primary model.
- * Never auto-upgrades a budget -lite model into expensive paid-only Carbon/Neon/Argon models.
+ * - Cascades downward in cost (3.8-flash -> 3.6-flash -> 3.5-flash-lite -> 4-hydrogen).
+ * - When starting on 3.6-flash, falls back to 3.5-flash-lite before 3.8-flash / 4-hydrogen.
+ * - Never auto-upgrades a budget -lite model into Gemini 4 models.
  */
 function buildGeminiCandidateModels_(primaryModel, defaultModel) {
-  const cleanPrimary = String(primaryModel || defaultModel || 'gemini-4-hydrogen').trim();
+  const cleanPrimary = String(primaryModel || defaultModel || 'gemini-3.8-flash').trim();
   const lowerPrimary = cleanPrimary.toLowerCase();
 
   let fallbacks;
   if (lowerPrimary.indexOf('lite') >= 0) {
-    fallbacks = [cleanPrimary, 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
-  } else {
+    fallbacks = [cleanPrimary, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash'];
+  } else if (/^gemini-(?:[4-9]|\d{2,})(?:[-.]|$)/.test(lowerPrimary)) {
     fallbacks = [cleanPrimary, 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+  } else if (lowerPrimary.indexOf('gemini-3.6') === 0) {
+    fallbacks = [cleanPrimary, 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
+  } else {
+    fallbacks = [cleanPrimary, 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
   }
 
   return fallbacks.filter(function(m, idx, arr) {
@@ -486,6 +513,11 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
   if (statusCode < 200 || statusCode >= 300) {
     const safeRawErr = redactGeminiSecrets_(rawText);
     const lowerErr = String(safeRawErr || '').toLowerCase();
+    const isBilling402 = (
+      statusCode === 402 ||
+      lowerErr.indexOf('prepayment credits are depleted') >= 0 ||
+      lowerErr.indexOf('billing_not_active') >= 0
+    );
 
     if (typeof logApiUsage_ === 'function') {
       logApiUsage_({
@@ -496,7 +528,7 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
         httpStatus: statusCode,
         inputUnits: 0,
         outputUnits: 0,
-        status: 'ERROR',
+        status: isBilling402 ? 'OUT_OF_CREDITS' : 'ERROR',
         details: (enableGroundingTool ? '[Grounded Attempt] ' : '[Standard JSON] ') + 'Model: ' + model + ' | ' + safeRawErr.slice(0, 550),
         modelName: model,
         reservationId: reservationId
@@ -509,20 +541,57 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
       return executeGeminiFetch_(cleanUrl, model, options, enableGroundingTool, false, resolvedKey);
     }
 
+    if (isBilling402) {
+      const billingCacheKey = buildGeminiBillingBlockCacheKey_(options.clientName, resolvedKey);
+      if (billingCacheKey) {
+        setCacheFlag_(billingCacheKey, 1800);
+      }
+      if (typeof notifyServiceCreditsExhausted_ === 'function') {
+        notifyServiceCreditsExhausted_(
+          'Google Gemini',
+          options.clientName,
+          options.campaignId,
+          'HTTP 402 (' + model + '): Prepayment credits are depleted. Fund Prepay in AI Studio or switch GEMINI_API_KEY to an unbilled Free Tier project.',
+          { halted: true }
+        );
+      }
+      const billingErr = new Error(
+        'Gemini API Error (402 on ' + model + '): Prepayment credits are depleted for this Google Cloud project. ' +
+        'All models on this project are blocked until Prepay is funded or GEMINI_API_KEY is switched to an unbilled Free Tier project. ' +
+        safeRawErr
+      );
+      billingErr.isBillingCreditsExhausted = true;
+      throw billingErr;
+    }
+
     const err = new Error('Gemini API Error (' + statusCode + ' on ' + model + '): ' + safeRawErr);
+    const isHardKeyRejectMsg = (
+      lowerErr.indexOf('api key not valid') >= 0 ||
+      lowerErr.indexOf('api_key_invalid') >= 0 ||
+      lowerErr.indexOf('key expired') >= 0 ||
+      lowerErr.indexOf('api_key_service_blocked') >= 0
+    );
     const isGroundingOnly403 = (
       enableGroundingTool &&
-      statusCode === 403 && (
+      statusCode === 403 &&
+      !isHardKeyRejectMsg && (
         lowerErr.indexOf('grounding') >= 0 ||
         lowerErr.indexOf('google_search') >= 0 ||
-        lowerErr.indexOf('search_retrieval') >= 0
+        lowerErr.indexOf('search_retrieval') >= 0 ||
+        (lowerErr.indexOf('search') >= 0 && (
+          lowerErr.indexOf('tier') >= 0 ||
+          lowerErr.indexOf('billing') >= 0 ||
+          lowerErr.indexOf('quota') >= 0 ||
+          lowerErr.indexOf('tool') >= 0 ||
+          lowerErr.indexOf('paid') >= 0 ||
+          lowerErr.indexOf('free') >= 0
+        ))
       )
     );
 
     if (statusCode === 401 ||
         (statusCode === 403 && !isGroundingOnly403) ||
-        lowerErr.indexOf('api key not valid') >= 0 ||
-        lowerErr.indexOf('api_key_invalid') >= 0) {
+        isHardKeyRejectMsg) {
       err.isApiKeyInvalid = true;
       throw err;
     }
@@ -534,7 +603,14 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
           lowerErr.indexOf('search_retrieval') >= 0 ||
           lowerErr.indexOf('grounding') >= 0 ||
           lowerErr.indexOf('mime') >= 0 ||
-          lowerErr.indexOf('tool') >= 0
+          lowerErr.indexOf('tool') >= 0 ||
+          (lowerErr.indexOf('search') >= 0 && (
+            lowerErr.indexOf('tier') >= 0 ||
+            lowerErr.indexOf('free') >= 0 ||
+            lowerErr.indexOf('paid') >= 0 ||
+            lowerErr.indexOf('billing') >= 0 ||
+            lowerErr.indexOf('not supported') >= 0
+          ))
         )) ||
         isGroundingOnly403 ||
         (statusCode === 429 && (
@@ -593,6 +669,11 @@ function executeGeminiFetch_(url, model, options, enableGroundingTool, allowThin
       releaseApiBudgetReservation_(options.campaignId, options.clientName, reservationId);
     }
     throw new Error('Gemini returned invalid JSON (' + statusCode + ' on ' + model + '): ' + parseErr.message);
+  }
+
+  const billingCacheKey = buildGeminiBillingBlockCacheKey_(options.clientName, resolvedKey);
+  if (billingCacheKey) {
+    clearCacheFlag_(billingCacheKey);
   }
 
   const usage = body.usageMetadata || {};
@@ -699,6 +780,12 @@ function isCacheFlagSet_(key) {
 function setCacheFlag_(key, seconds) {
   try {
     CacheService.getScriptCache().put(key, '1', Math.max(60, Math.min(21600, seconds || 300)));
+  } catch (e) {}
+}
+
+function clearCacheFlag_(key) {
+  try {
+    if (key) CacheService.getScriptCache().remove(key);
   } catch (e) {}
 }
 

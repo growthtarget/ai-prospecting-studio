@@ -1045,7 +1045,83 @@ function runOfflineSampleChecks() {
     );
   }
 
-  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier & Follow-Up Drafts.';
+  // 12. Test Gemini Default Model Alignment, Cost-Aware Cascade & 402/Fatal Guards
+  if (typeof APP_CONFIG === 'object') {
+    assert(APP_CONFIG.defaultGeminiModel === 'gemini-3.8-flash', 'Config.js defaultGeminiModel is gemini-3.8-flash');
+  }
+  if (typeof resolvePersonaAiModel_ === 'function') {
+    assert(resolvePersonaAiModel_('GEMINI', '') === 'gemini-3.8-flash', 'PersonaMapper default Gemini model resolves to gemini-3.8-flash');
+    assert(resolvePersonaAiModel_('OPENAI', '') === 'gpt-4o', 'PersonaMapper default OpenAI model resolves to gpt-4o');
+  }
+  if (typeof buildGeminiCandidateModels_ === 'function') {
+    const defCascade = buildGeminiCandidateModels_('', '');
+    assert(
+      defCascade.join(',') === 'gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-4-hydrogen',
+      'GeminiProvider default model cascade uses gemini-3.8-flash and descends by cost'
+    );
+    const c36 = buildGeminiCandidateModels_('gemini-3.6-flash', 'gemini-3.8-flash');
+    assert(
+      c36.join(',') === 'gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.8-flash,gemini-4-hydrogen',
+      'gemini-3.6-flash falls back to gemini-3.5-flash-lite before higher-cost models'
+    );
+    const cLite = buildGeminiCandidateModels_('gemini-3.5-flash-lite', 'gemini-3.8-flash');
+    assert(
+      cLite.indexOf('gemini-4-hydrogen') < 0 && cLite.join(',') === 'gemini-3.5-flash-lite,gemini-3.6-flash,gemini-3.8-flash',
+      '-lite Gemini model cascade never auto-upgrades into gemini-4-hydrogen'
+    );
+    const c4 = buildGeminiCandidateModels_('gemini-4-neon', 'gemini-3.8-flash');
+    assert(
+      c4.join(',') === 'gemini-4-neon,gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite',
+      'Gemini 4 model cascades smoothly through 4-hydrogen then 3.x Flash tiers'
+    );
+  }
+  if (typeof buildGeminiBillingBlockCacheKey_ === 'function') {
+    const bk1 = buildGeminiBillingBlockCacheKey_('Growth Target', 'AIzaSyTestKey123456');
+    const bk2 = buildGeminiBillingBlockCacheKey_('Pilot Acme', 'AIzaSyTestKey999999');
+    assert(
+      bk1 === 'GEMINI_BILLING_402_GROWTHTARGET_123456' && bk2 === 'GEMINI_BILLING_402_PILOTACME_999999',
+      'Gemini 402 audit cache key isolates cleanly by normalized client and key suffix'
+    );
+  }
+  if (typeof classifyPersonaAiBatchError_ === 'function') {
+    const gem402Stop = classifyPersonaAiBatchError_(
+      'Gemini API Error (402 on gemini-3.8-flash): Prepayment credits are depleted ... "status": "RESOURCE_EXHAUSTED"'
+    );
+    assert(
+      gem402Stop.isHardStop === false &&
+      gem402Stop.isProviderBatchStop === true &&
+      gem402Stop.note === 'AI Billing / Credits Exhausted (402)',
+      'PersonaMapper classifies Gemini 402 RESOURCE_EXHAUSTED as AI Billing / Credits Exhausted (402)'
+    );
+  }
+  if (typeof isAutoPipelineFatalError_ === 'function') {
+    assert(
+      isAutoPipelineFatalError_('Discovery failed: Gemini API Error (402 on gemini-3.8-flash): Prepayment credits are depleted') === true,
+      'AutoPipeline treats Gemini 402 Discovery error as fatal'
+    );
+    assert(
+      isAutoPipelineFatalError_('Discovery failed: Gemini API Error (401 on gemini-3.8-flash): API key not valid') === true,
+      'AutoPipeline treats Gemini 401 Discovery error as fatal'
+    );
+    assert(
+      isAutoPipelineFatalError_('Discovery failed: Gemini API Error (403 on gemini-3.8-flash): PERMISSION_DENIED') === true,
+      'AutoPipeline treats Gemini 403 Discovery error as fatal'
+    );
+    assert(
+      isAutoPipelineFatalError_('Discovery failed: Gemini API Error (429 on gemini-3.8-flash): RESOURCE_EXHAUSTED') === true,
+      'AutoPipeline treats Gemini 429 Discovery error as fatal'
+    );
+    assert(
+      isAutoPipelineFatalError_('Persona Mapper stopped on "Growth Target" due to AI Billing / Credits Exhausted (402).') === true,
+      'AutoPipeline treats PersonaMapper 402 stop as fatal'
+    );
+    assert(
+      isAutoPipelineFatalError_('Discovery failed: Gemini returned an empty response') === false,
+      'AutoPipeline does not misclassify empty Gemini response as fatal auth/billing error'
+    );
+  }
+
+  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier, Follow-Up Drafts & Gemini Cascade/402 Guards.';
   console.log(result);
   return result;
 }

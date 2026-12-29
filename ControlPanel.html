@@ -331,7 +331,7 @@
             <label for="aiModelCustomInput">Custom AI Model ID</label>
             <input type="text" id="aiModelCustomInput" placeholder="e.g. gemini-4-hydrogen or gpt-4.1">
           </div>
-          <div id="aiModelHint" class="hint">Supports Gemini 4 &amp; Gemini 3.x with Search Grounding and cost-aware automatic model cascading.</div>
+          <div id="aiModelHint" class="hint">Search Grounding requires a Paid Tier Gemini key; Free Tier keys run free in Standard JSON mode when paired with a Search API. Cascades downward by cost.</div>
         </div>
       </div>
     </div>
@@ -611,14 +611,14 @@
 
       var AI_MODELS_BY_PROVIDER_ = {
         GEMINI: [
-          { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Latest Gemini 4 Fast + Search)' },
-          { value: 'gemini-4-neon', label: 'gemini-4-neon (Gemini 4 Frontier Paid + Search)' },
-          { value: 'gemini-4-argon', label: 'gemini-4-argon (Gemini 4 Reasoning Paid + Search)' },
-          { value: 'gemini-4-carbon', label: 'gemini-4-carbon (Gemini 4 Top Reasoning Paid)' },
-          { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Balanced Default + Search)' },
-          { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash (Fast Flash + Search)' },
-          { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Lowest Cost / Free-Tier)' },
-          { value: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Legacy — Retiring Dec 2026)' }
+          { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Gemini 4 Fast — Free JSON / Paid Search)' },
+          { value: 'gemini-4-neon', label: 'gemini-4-neon (Gemini 4 Frontier — Paid + Search)' },
+          { value: 'gemini-4-argon', label: 'gemini-4-argon (Gemini 4 Reasoning — Paid + Search)' },
+          { value: 'gemini-4-carbon', label: 'gemini-4-carbon (Gemini 4 Top Reasoning — Paid)' },
+          { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Balanced Default — Free JSON / Paid Search)' },
+          { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash (Fast Flash — Free JSON / Paid Search)' },
+          { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Lowest Cost / Free JSON — Paid Search)' },
+          { value: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Legacy — Routes to 3.5-flash-lite)' }
         ],
         OPENAI: [
           { value: 'gpt-4o', label: 'gpt-4o (Recommended)' },
@@ -1062,7 +1062,7 @@
           if (prov === 'OPENAI') {
             hintEl.textContent = 'Showing OpenAI models only. Requires OPENAI_API_KEY (or CLIENT_{NAME}_OPENAI_API_KEY for external clients). gpt-4o, gpt-4.1 & o4-mini support Web Search; o1-mini runs without Web Search.';
           } else {
-            hintEl.textContent = 'Showing Gemini 4 & 3.x models with live Search Grounding. Transient overload cascades automatically across gemini-4-hydrogen / gemini-3.8-flash / gemini-3.6-flash / gemini-3.5-flash-lite.';
+            hintEl.textContent = 'Search Grounding requires a Paid Tier Gemini key; Free Tier keys work free in Standard JSON mode when paired with a Search API (Serper/SearchAPI/SerpApi). Cascades downward cleanly (e.g. 3.8-flash -> 3.6-flash -> 3.5-flash-lite).';
           }
         }
       }

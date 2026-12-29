@@ -110,14 +110,16 @@ function classifyPersonaAiBatchError_(errMsg) {
 
   const isPermissionError = /\bhttp\s*403\b|gemini api error \(403\b|\bpermission_denied\b|\bpermission denied\b/i.test(msg);
   const isRateLimitError = /\bhttp\s*429\b|gemini api error \(429\b|\bresource_exhausted\b|\brate[_\s-]*limit(?:_exceeded)?\b|\btoo many requests\b/i.test(msg);
-  const isQuotaError = /\bhttp\s*402\b|\binsufficient_quota\b|\bexceeded your current quota\b|\bquota[_\s-]*(?:exceeded|exhausted|limit)\b|\bbilling_hard_limit\b|\bbilling_not_active\b/i.test(msg);
+  const isQuotaError = /\bhttp\s*402\b|gemini api error \(402\b|\bprepayment\s+credits\b|\binsufficient_quota\b|\bexceeded your current quota\b|\bquota[_\s-]*(?:exceeded|exhausted|limit)\b|\bbilling_hard_limit\b|\bbilling_not_active\b/i.test(msg);
 
   if (isPermissionError || isRateLimitError || isQuotaError) {
     let note = 'AI Quota / Rate Limit';
     if (isPermissionError && !isRateLimitError && !isQuotaError) {
       note = 'AI Permission Error (403)';
     } else if (isQuotaError) {
-      note = 'AI Quota Exhausted';
+      note = /\b402\b|prepayment\s+credits|billing_not_active/i.test(msg)
+        ? 'AI Billing / Credits Exhausted (402)'
+        : 'AI Quota Exhausted';
     } else if (isRateLimitError) {
       note = 'AI Rate Limit (429)';
     }
@@ -921,7 +923,7 @@ function resolvePersonaAiModel_(provider, modelSetting) {
   const configured = String(modelSetting || '').trim();
   if (configured) return configured;
   if (p.indexOf('OPENAI') >= 0) return 'gpt-4o';
-  return (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.defaultGeminiModel) ? String(APP_CONFIG.defaultGeminiModel).trim() : 'gemini-4-hydrogen';
+  return (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.defaultGeminiModel) ? String(APP_CONFIG.defaultGeminiModel).trim() : 'gemini-3.8-flash';
 }
 
 function formatPersonaIsoTimestamp_(dateVal, ss) {
