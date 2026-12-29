@@ -949,7 +949,7 @@ function normalizeDiscoveryB2bCandidate_(rawObj, providerName) {
 /**
  * Apollo Company Search (POST /api/v1/mixed_companies/search) — $0.00 discovery endpoint.
  */
-function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
+function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState, excludedCount) {
   if (!apiKey || (runtimeState && runtimeState.b2bExhausted['Apollo.io'])) return [];
   const campaignId = config.id;
   const clientName = config.department;
@@ -966,11 +966,12 @@ function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
   const industries = splitTargetingList_(config.industry, false);
   const keywords = splitTargetingList_(config.searchKeywords, false);
   const empRange = parseEmployeeSizeRange_(config.size);
+  const apolloPerPage = Math.min(100, Math.max(25, ((Number(excludedCount) || 0) + (Number(targetCount) || 8)) * 2));
 
   function executeApolloSearch(tagList) {
     const payload = {
       page: 1,
-      per_page: Math.min(25, Math.max(5, targetCount))
+      per_page: apolloPerPage
     };
     if (countries.length > 0) payload.organization_locations = countries.slice(0, 5);
     if (empRange) {
@@ -1050,10 +1051,61 @@ function callApolloCompanySearch_(apiKey, config, targetCount, runtimeState) {
   }).filter(Boolean);
 }
 
+function mapDiscoveryCountriesToIso2_(rawCountryStr) {
+  const tokens = splitTargetingList_(rawCountryStr, true);
+  if (!tokens.length) return [];
+  const isoMap = {
+    'united states': 'US', 'united states of america': 'US', 'usa': 'US', 'us': 'US', 'u.s.': 'US', 'u.s.a.': 'US',
+    'canada': 'CA', 'ca': 'CA',
+    'united kingdom': 'GB', 'uk': 'GB', 'u.k.': 'GB', 'great britain': 'GB', 'england': 'GB',
+    'germany': 'DE', 'deutschland': 'DE', 'france': 'FR', 'sweden': 'SE', 'norway': 'NO',
+    'denmark': 'DK', 'finland': 'FI', 'netherlands': 'NL', 'holland': 'NL', 'ireland': 'IE',
+    'switzerland': 'CH', 'belgium': 'BE', 'austria': 'AT', 'spain': 'ES', 'italy': 'IT',
+    'portugal': 'PT', 'poland': 'PL', 'australia': 'AU', 'new zealand': 'NZ',
+    'singapore': 'SG', 'india': 'IN', 'japan': 'JP', 'mexico': 'MX', 'brazil': 'BR'
+  };
+  const codes = [];
+  const seen = {};
+  for (let i = 0; i < tokens.length; i++) {
+    const clean = String(tokens[i] || '').replace(/\bonly\b/gi, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!clean) continue;
+    if (clean === 'global' || clean === 'any' || clean === 'all' || clean === 'worldwide' ||
+        clean === 'europe' || clean === 'eu' || clean === 'european union' || clean === 'north america') {
+      return [];
+    }
+    const iso = isoMap[clean];
+    if (!iso) return [];
+    if (!seen[iso]) {
+      seen[iso] = true;
+      codes.push(iso);
+    }
+  }
+  return codes;
+}
+
+function mapSizeRangeToHunterHeadcounts_(sizeStr) {
+  const empRange = parseEmployeeSizeRange_(sizeStr);
+  if (!empRange) return [];
+  const maxVal = empRange.max || Infinity;
+  const bands = [
+    { label: '1-10', min: 1, max: 10 },
+    { label: '11-50', min: 11, max: 50 },
+    { label: '51-200', min: 51, max: 200 },
+    { label: '201-500', min: 201, max: 500 },
+    { label: '501-1000', min: 501, max: 1000 },
+    { label: '1001-5000', min: 1001, max: 5000 },
+    { label: '5001-10000', min: 5001, max: 10000 },
+    { label: '10001+', min: 10001, max: Infinity }
+  ];
+  return bands.filter(function(b) {
+    return b.max >= empRange.min && b.min <= maxVal;
+  }).map(function(b) { return b.label; });
+}
+
 /**
  * Hunter.io Discover (POST /v2/discover) — Free ($0.00) company discovery endpoint.
  */
-function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState) {
+function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState, excludedDomains) {
   if (!apiKey || (runtimeState && runtimeState.b2bExhausted['Hunter.io'])) return [];
   const campaignId = config.id;
   const clientName = config.department;
@@ -1074,29 +1126,61 @@ function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState) {
   if (config.searchKeywords) queryParts.push('related to ' + config.searchKeywords);
   const nlQuery = queryParts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 280);
 
-  let res, code, text;
-  try {
-    res = UrlFetchApp.fetch(url, {
+  const structuredBody = { query: nlQuery, limit: 100 };
+  const isoCountries = mapDiscoveryCountriesToIso2_(config.country);
+  if (isoCountries.length > 0) {
+    structuredBody.headquarters_location = {
+      include: isoCountries.slice(0, 5).map(function(c) { return { country: c }; })
+    };
+  }
+  const hunterHeadcounts = mapSizeRangeToHunterHeadcounts_(config.size);
+  if (hunterHeadcounts.length > 0) {
+    structuredBody.headcount = hunterHeadcounts;
+  }
+  const cleanExcludes = Array.isArray(excludedDomains)
+    ? excludedDomains.map(function(d) { return extractDiscoveryDomainFromUrl_(d); }).filter(Boolean).slice(0, 100)
+    : [];
+  if (cleanExcludes.length > 0) {
+    structuredBody.organization = { exclude: { domain: cleanExcludes } };
+  }
+  const hasStructuredFilters = Boolean(
+    structuredBody.headquarters_location || structuredBody.headcount || structuredBody.organization
+  );
+
+  function postHunterDiscover(bodyObj) {
+    const r = UrlFetchApp.fetch(url, {
       method: 'post',
       contentType: 'application/json',
       headers: { 'X-API-KEY': apiKey, Accept: 'application/json' },
-      payload: JSON.stringify({
-        query: nlQuery,
-        limit: Math.min(100, Math.max(10, targetCount))
-      }),
+      payload: JSON.stringify(bodyObj),
       timeoutSeconds: DISCOVERY_REST_TIMEOUT_SECONDS_,
       muteHttpExceptions: true
     });
-    code = res.getResponseCode();
-    text = res.getContentText() || '';
+    const c = r.getResponseCode();
+    const t = r.getContentText() || '';
+    let p = {};
+    try { p = JSON.parse(t || '{}'); } catch (e) {}
+    return { code: c, text: t, parsed: p };
+  }
+
+  let resp;
+  try {
+    resp = postHunterDiscover(structuredBody);
+    if (hasStructuredFilters && (resp.code === 400 || resp.code === 403 || resp.code === 422 || resp.parsed.errors)) {
+      const errLower = (JSON.stringify(resp.parsed.errors || '') + ' ' + resp.text).toLowerCase();
+      if (resp.code !== 401 && errLower.indexOf('api key') < 0 && errLower.indexOf('invalid key') < 0) {
+        resp = postHunterDiscover({ query: nlQuery, limit: 100 });
+      }
+    }
   } catch (netErr) {
     logDiscoveryB2bUsage_(campaignId, clientName, 'Hunter Discover', 'HunterDiscover', 500, 0, 0, 'ERROR', 'Network/Timeout error: ' + netErr.message.slice(0, 150), '');
     handleDiscoveryServiceBypass_(runtimeState, 'Hunter.io', clientName, campaignId, 'HunterDiscover network/timeout error: ' + netErr.message, false);
     return [];
   }
 
-  let parsed = {};
-  try { parsed = JSON.parse(text || '{}'); } catch (e) {}
+  const code = resp.code;
+  const text = resp.text;
+  const parsed = resp.parsed;
 
   if (code < 200 || code >= 300 || parsed.errors) {
     const errText = parsed.errors ? JSON.stringify(parsed.errors) : text.slice(0, 180);
@@ -1131,7 +1215,7 @@ function callHunterCompanyDiscover_(apiKey, config, targetCount, runtimeState) {
 /**
  * People Data Labs Company Search (POST /v5/company/search) — $0.100 per returned record.
  */
-function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
+function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState, excludedDomains) {
   if (!apiKey || (runtimeState && runtimeState.b2bExhausted['People Data Labs'])) return [];
   const campaignId = config.id;
   const clientName = config.department;
@@ -1140,7 +1224,7 @@ function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
     ? (Number(calculateApiCost_('PDL Company', 1, 0, 'PDL Company')) || 0.100)
     : 0.100;
 
-  let pdlSize = Math.min(25, Math.max(1, targetCount));
+  let pdlSize = Math.min(8, Math.max(1, targetCount));
 
   if (typeof getClientBudgetSummary_ === 'function') {
     const summary = getClientBudgetSummary_(campaignId, clientName, runtimeState ? runtimeState.spreadsheet : null);
@@ -1196,6 +1280,12 @@ function callPdlCompanySearch_(apiKey, config, targetCount, runtimeState) {
   });
 
   const esBool = { must: mustClauses };
+  const pdlExcluded = Array.isArray(excludedDomains)
+    ? excludedDomains.map(function(d) { return extractDiscoveryDomainFromUrl_(d); }).filter(Boolean).slice(0, 200)
+    : [];
+  if (pdlExcluded.length > 0) {
+    esBool.must_not = [{ terms: { website: pdlExcluded } }];
+  }
   if (shouldClauses.length > 0) {
     esBool.should = shouldClauses;
     esBool.minimum_should_match = 1;
@@ -1334,7 +1424,7 @@ function fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existing
   const result = { candidates: [], providersUsed: [] };
   if (!b2bPlan || !Array.isArray(b2bPlan.providers) || !b2bPlan.providers.length) return result;
 
-  const targetPool = Math.min(25, Math.max(1, remainingNeeded + 4));
+  const targetPool = Math.min(8, Math.max(1, remainingNeeded));
   const syntheticExisting = (existingCompanies || []).map(function(item) {
     return {
       'Campaign ID': config.id,
@@ -1351,14 +1441,14 @@ function fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existing
     const prov = b2bPlan.providers[i];
     if (!prov || !prov.key || (runtimeState && runtimeState.b2bExhausted[prov.name])) continue;
 
-    const slotsLeft = Math.min(25, Math.max(1, targetPool - result.candidates.length));
+    const slotsLeft = Math.min(8, Math.max(1, targetPool - result.candidates.length));
     let fetched = [];
     if (prov.name === 'Apollo.io') {
-      fetched = callApolloCompanySearch_(prov.key, config, slotsLeft, runtimeState);
+      fetched = callApolloCompanySearch_(prov.key, config, slotsLeft, runtimeState, excludedDomains.length);
     } else if (prov.name === 'Hunter.io') {
-      fetched = callHunterCompanyDiscover_(prov.key, config, slotsLeft, runtimeState);
+      fetched = callHunterCompanyDiscover_(prov.key, config, slotsLeft, runtimeState, excludedDomains);
     } else if (prov.name === 'People Data Labs') {
-      fetched = callPdlCompanySearch_(prov.key, config, slotsLeft, runtimeState);
+      fetched = callPdlCompanySearch_(prov.key, config, slotsLeft, runtimeState, excludedDomains);
     } else if (prov.name.toLowerCase().indexOf('custom') >= 0) {
       fetched = callCustomB2bCompanySearch_(prov.key, prov.endpoint, config, slotsLeft, excludedDomains, runtimeState);
     }
@@ -1371,6 +1461,11 @@ function fetchDiscoveryB2bCandidates_(config, b2bPlan, remainingNeeded, existing
       if (result.candidates.length >= targetPool) return;
       if (isDiscoveryDomainSuppressed_(cand.domain, suppressedDomains)) return;
       if (isDuplicateCompanyInCampaign_(cand.companyName, cand.domain, syntheticExisting, config.id)) return;
+
+      // Universal $0.00 ICP pre-filter across ALL B2B providers before Search API or AI spend
+      if (!isDiscoveryMissingFact_(cand.headquarters) && !isCandidateCountryWithinTarget_(cand.headquarters, config.country)) return;
+      if (!isDiscoveryMissingFact_(cand.employeeSize) && !isCandidateSizeWithinTarget_(cand.employeeSize, config.size)) return;
+      if (!isDiscoveryMissingFact_(cand.industry) && !isCandidateIndustryWithinTarget_(cand.industry, config.industry)) return;
 
       syntheticExisting.push({
         'Campaign ID': config.id,
@@ -1676,7 +1771,7 @@ function executeCompanyDiscoveryBatch_(ss, campaignId, options) {
       };
     }
 
-    const batchTarget = Math.min(25, remainingNeeded);
+    const batchTarget = Math.min(8, remainingNeeded);
 
     // Stage 0: Fail-closed budget & AI key check before spending any Search/B2B credits
     validateDiscoveryPreRunGuardrails_(spreadsheet, config);
@@ -1913,7 +2008,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
       return;
     }
 
-    const batchTarget = Math.min(25, remainingNeeded);
+    const batchTarget = Math.min(8, remainingNeeded);
 
     validateDiscoveryPreRunGuardrails_(spreadsheet, config);
 
