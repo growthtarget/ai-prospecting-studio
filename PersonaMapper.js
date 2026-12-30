@@ -472,22 +472,38 @@ function executePersonaMapperBatch_(spreadsheet, activeId, options) {
     const rawJsonOrParsed = (aiResponse && aiResponse.json && typeof aiResponse.json === 'object')
       ? aiResponse.json
       : (aiResponse && aiResponse.text ? parsePersonaStandaloneJson_(aiResponse.text) : null);
-    const parsedPayload = (rawJsonOrParsed && typeof rawJsonOrParsed === 'object' && !Array.isArray(rawJsonOrParsed))
-      ? rawJsonOrParsed
-      : null;
+    const parsedPayload = Array.isArray(rawJsonOrParsed)
+      ? { personas: rawJsonOrParsed }
+      : ((rawJsonOrParsed && typeof rawJsonOrParsed === 'object') ? rawJsonOrParsed : null);
 
+    const rawResponsePreview = String((aiResponse && aiResponse.text) || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     let rawPersonasEntries = null;
     let schemaFailureNote = 'Invalid AI Response';
-    let schemaFailureLogMsg = '[' + clientName + '] AI returned invalid or incomplete JSON — recorded as Failed Run (no 30-day cooldown).';
+    let schemaFailureLogMsg = '[' + clientName + '] AI returned invalid or incomplete JSON — recorded as Failed Run (no 30-day cooldown).' +
+      (rawResponsePreview ? (' Preview: ' + rawResponsePreview) : '');
     let schemaFailureWarnMsg = '⚠️ ' + companyName + ': Invalid AI response — marked Failed Run (no 30-day cooldown; retry anytime).';
 
     if (parsedPayload) {
-      if (parsedPayload.personas !== undefined) {
-        if (Array.isArray(parsedPayload.personas)) {
-          rawPersonasEntries = parsedPayload.personas;
-        }
-      } else if (parsedPayload.persona && typeof parsedPayload.persona === 'object' && !Array.isArray(parsedPayload.persona)) {
+      if (Array.isArray(parsedPayload.personas)) {
+        rawPersonasEntries = parsedPayload.personas;
+      } else if (Array.isArray(parsedPayload.persona)) {
+        rawPersonasEntries = parsedPayload.persona;
+      } else if (parsedPayload.persona && typeof parsedPayload.persona === 'object') {
         rawPersonasEntries = [parsedPayload.persona];
+      } else if (Array.isArray(parsedPayload.leads)) {
+        rawPersonasEntries = parsedPayload.leads;
+      } else if (Array.isArray(parsedPayload.candidates)) {
+        rawPersonasEntries = parsedPayload.candidates;
+      } else if (Array.isArray(parsedPayload.results)) {
+        rawPersonasEntries = parsedPayload.results;
+      } else if (Array.isArray(parsedPayload.decisionMakers)) {
+        rawPersonasEntries = parsedPayload.decisionMakers;
+      } else if (Array.isArray(parsedPayload.contacts)) {
+        rawPersonasEntries = parsedPayload.contacts;
+      } else if (parsedPayload.data && Array.isArray(parsedPayload.data.personas)) {
+        rawPersonasEntries = parsedPayload.data.personas;
+      } else if (Array.isArray(parsedPayload.data)) {
+        rawPersonasEntries = parsedPayload.data;
       }
     }
 
@@ -2916,9 +2932,19 @@ function parsePersonaStandaloneJson_(rawText) {
   } catch (e) {
     const firstBrace = clean.indexOf('{');
     const lastBrace = clean.lastIndexOf('}');
+    const firstBracket = clean.indexOf('[');
+    const lastBracket = clean.lastIndexOf(']');
+    const slices = [];
     if (firstBrace >= 0 && lastBrace > firstBrace) {
+      slices.push({ idx: firstBrace, str: clean.slice(firstBrace, lastBrace + 1) });
+    }
+    if (firstBracket >= 0 && lastBracket > firstBracket) {
+      slices.push({ idx: firstBracket, str: clean.slice(firstBracket, lastBracket + 1) });
+    }
+    slices.sort(function(a, b) { return a.idx - b.idx; });
+    for (let i = 0; i < slices.length; i++) {
       try {
-        return JSON.parse(clean.slice(firstBrace, lastBrace + 1));
+        return JSON.parse(slices[i].str);
       } catch (nestedErr) {}
     }
     return null;

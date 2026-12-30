@@ -43,10 +43,26 @@ function detectEmailPatternName_(email, personName) {
     if (local === tok.firstInitial + '.' + l) return 'f.last';
     if (local === tok.first + '_' + l) return 'first_last';
     if (local === tok.first + l) return 'firstlast';
+    if (local === l + tok.firstInitial) return 'lastf';
   }
   if (local === tok.first) return 'first';
   if (local === tok.first + tok.last.charAt(0)) return 'firstl';
   return '';
+}
+
+function parseHunterEmailPattern_(rawPattern) {
+  const clean = String(rawPattern || '').trim().toLowerCase().replace(/\s+/g, '');
+  const map = {
+    '{first}.{last}': 'first.last',
+    '{f}{last}': 'flast',
+    '{f}.{last}': 'f.last',
+    '{first}_{last}': 'first_last',
+    '{first}{last}': 'firstlast',
+    '{last}{f}': 'lastf',
+    '{first}': 'first',
+    '{first}{l}': 'firstl'
+  };
+  return map[clean] || '';
 }
 
 function buildEmailFromPattern_(patternName, tok, domain, preferNoHyphen) {
@@ -59,6 +75,7 @@ function buildEmailFromPattern_(patternName, tok, domain, preferNoHyphen) {
   else if (patternName === 'f.last') local = tok.firstInitial + '.' + lastVal;
   else if (patternName === 'first_last') local = tok.first + '_' + lastVal;
   else if (patternName === 'firstlast') local = tok.first + lastVal;
+  else if (patternName === 'lastf') local = lastVal + tok.firstInitial;
   else if (patternName === 'first') local = tok.first;
   else if (patternName === 'firstl') local = tok.first + tok.last.charAt(0);
   if (!local) return '';
@@ -120,7 +137,9 @@ function formatDomainPatternHint_(domainStats, domain) {
   const validList = Object.keys(domainStats.validPatterns || {}).sort(function(a, b) { return domainStats.validPatterns[b] - domainStats.validPatterns[a]; });
   const unverifiedList = Object.keys(domainStats.unverifiedPatterns || {}).filter(function(p) { return !domainStats.invalidPatterns[p] && validList.indexOf(p) < 0; })
     .sort(function(a, b) { return domainStats.unverifiedPatterns[b] - domainStats.unverifiedPatterns[a]; });
-  const invalidList = Object.keys(domainStats.invalidPatterns || {}).filter(function(p) { return validList.indexOf(p) < 0; });
+  const invalidList = Object.keys(domainStats.invalidPatterns || {}).filter(function(p) {
+    return validList.indexOf(p) < 0 && domainStats.invalidPatterns[p] >= 2;
+  });
 
   const lines = [];
   if (validList.length > 0) lines.push('PROVEN VALID EMAIL PATTERN FOR @' + domain + ': Use "' + validList[0] + '@' + domain + '" (' + domainStats.validPatterns[validList[0]] + ' verified lead(s)).');
@@ -138,7 +157,7 @@ function buildAlternateEmailCandidates_(personaName, domain, primaryEmail, domai
     ? Object.keys(domainStats.validPatterns).sort(function(a, b) { return domainStats.validPatterns[b] - domainStats.validPatterns[a]; })
     : [];
   const uniquePatterns = [];
-  validOrdered.concat(['flast', 'first.last', 'f.last', 'first_last', 'firstlast']).forEach(function(p) {
+  validOrdered.concat(['first.last', 'flast', 'f.last', 'firstlast', 'first_last', 'lastf']).forEach(function(p) {
     if (uniquePatterns.indexOf(p) < 0) uniquePatterns.push(p);
   });
 
@@ -154,12 +173,13 @@ function buildAlternateEmailCandidates_(personaName, domain, primaryEmail, domai
     candidates.push(em);
   }
   if (tok.lastHyphen !== tok.lastFirstPart) {
-    addCand(buildEmailFromPattern_('flast', tok, domain, true));
     addCand(buildEmailFromPattern_('first.last', tok, domain, true));
+    addCand(buildEmailFromPattern_('flast', tok, domain, true));
   }
   uniquePatterns.forEach(function(pat) {
     if (pat === primaryPat) return;
-    if (domainStats && domainStats.invalidPatterns && domainStats.invalidPatterns[pat] && !domainStats.validPatterns[pat]) return;
+    if (domainStats && domainStats.invalidPatterns && domainStats.invalidPatterns[pat] >= 2 &&
+        !(domainStats.validPatterns && domainStats.validPatterns[pat])) return;
     addCand(buildEmailFromPattern_(pat, tok, domain, false));
   });
   return candidates;
@@ -957,7 +977,7 @@ function fetchB2bStage1Discovery_(company, settings, spreadsheet, b2bPlan, searc
   return empty;
 }
 
-function lookupEmailInB2bProviders_(persona, companyDomain, companyName, settings, b2bPlan, b2bDiscovery, runtimeState) {
+function lookupEmailInB2bProviders_(persona, companyDomain, companyName, settings, b2bPlan, b2bDiscovery, runtimeState, domainPatternMemory) {
   const normLi = normalizeLinkedInUrl_(persona.linkedinUrl || '');
   const normName = normalizePersonaName_(persona.name || '');
   const cachedMatch = (b2bDiscovery && b2bDiscovery.preEnrichedByLinkedIn && normLi && b2bDiscovery.preEnrichedByLinkedIn[normLi]) ||
@@ -979,7 +999,51 @@ function lookupEmailInB2bProviders_(persona, companyDomain, companyName, setting
 
     let res = null;
     if (prov.name === 'Apollo.io') res = callApolloPeopleMatch_(prov.key, params, companyDomain, companyName, campaignId, clientName, runtimeState);
-    else if (prov.name === 'Hunter.io') res = callHunterEmailFinder_(prov.key, params, companyDomain, companyName, campaignId, clientName, runtimeState);
+    else if (prov.name === 'Hunter.io') {
+      res = callHunterEmailFinder_(prov.key, params, companyDomain, companyName, campaignId, clientName, runtimeState);
+      // 1-time per-company Domain Search rescue (learns verified pattern + active contacts before falling to PDL / blind guessing)
+      if ((!res || !res.email) && companyDomain && !(runtimeState && runtimeState.b2bExhausted['Hunter.io'])) {
+        const hasProvenNow = Boolean(
+          domainPatternMemory && domainPatternMemory[companyDomain] &&
+          domainPatternMemory[companyDomain].validPatterns &&
+          Object.keys(domainPatternMemory[companyDomain].validPatterns).length > 0
+        );
+        const checkedMap = runtimeState ? (runtimeState.hunterDomainChecked = runtimeState.hunterDomainChecked || {}) : {};
+        if (!hasProvenNow && !checkedMap[companyDomain]) {
+          checkedMap[companyDomain] = true;
+          const domRes = callHunterDomainSearch_(prov.key, companyDomain, companyName, campaignId, clientName, runtimeState);
+          if (domRes) {
+            const parsedPat = parseHunterEmailPattern_(domRes.pattern);
+            if (parsedPat && domainPatternMemory) {
+              if (!domainPatternMemory[companyDomain]) {
+                domainPatternMemory[companyDomain] = { validPatterns: {}, unverifiedPatterns: {}, invalidPatterns: {}, invalidEmails: {} };
+              }
+              domainPatternMemory[companyDomain].validPatterns[parsedPat] =
+                (domainPatternMemory[companyDomain].validPatterns[parsedPat] || 0) + 1;
+            }
+            if (Array.isArray(domRes.contacts)) {
+              domRes.contacts.forEach(function(c) {
+                if (!c || !c.email) return;
+                if (b2bDiscovery) {
+                  if (c.fullName && b2bDiscovery.preEnrichedByName) {
+                    b2bDiscovery.preEnrichedByName[normalizePersonaName_(c.fullName)] = c;
+                  }
+                  if (c.linkedinUrl && b2bDiscovery.preEnrichedByLinkedIn) {
+                    const cLi = normalizeLinkedInUrl_(c.linkedinUrl);
+                    if (cLi) b2bDiscovery.preEnrichedByLinkedIn[cLi] = c;
+                  }
+                }
+                const cNormLi = c.linkedinUrl ? normalizeLinkedInUrl_(c.linkedinUrl) : '';
+                const cNormName = c.fullName ? normalizePersonaName_(c.fullName) : '';
+                if (!res && ((normLi && cNormLi && cNormLi === normLi) || (normName && cNormName && cNormName === normName))) {
+                  res = c;
+                }
+              });
+            }
+          }
+        }
+      }
+    }
     else if (prov.name === 'People Data Labs') res = callPdlPersonEnrich_(prov.key, params, companyDomain, companyName, campaignId, clientName, runtimeState);
     else if (prov.name.toLowerCase().indexOf('custom') >= 0) res = callCustomB2bEnrich_(prov.key, prov.endpoint, params, companyDomain, companyName, campaignId, clientName, runtimeState);
 
@@ -1134,7 +1198,7 @@ function prepareEmailIntelligence_(persona, company, settings, spreadsheet, supp
 
   // PATH 3: Optional B2B DB Lookup
   if (hasB2bProviders && companyDomain) {
-    const b2bMatch = lookupEmailInB2bProviders_(persona, companyDomain, companyName, settings, b2bPlan, b2bDiscovery, runtimeState);
+    const b2bMatch = lookupEmailInB2bProviders_(persona, companyDomain, companyName, settings, b2bPlan, b2bDiscovery, runtimeState, domainPatternMemory);
     if (b2bMatch && b2bMatch.email) {
       const b2bDom = b2bMatch.email.slice(b2bMatch.email.lastIndexOf('@') + 1);
       const b2bSource = sourceUrl || b2bMatch.sourceUrl || '';
@@ -1169,6 +1233,31 @@ function prepareEmailIntelligence_(persona, company, settings, spreadsheet, supp
   }
 
   if (hasActiveVerifier && !(runtimeState && runtimeState.verifierExhausted)) {
+    const latestDomainStats = (domainPatternMemory && activeDomain && domainPatternMemory[activeDomain])
+      ? domainPatternMemory[activeDomain]
+      : domainStats;
+    const validPatternKeys = (latestDomainStats && latestDomainStats.validPatterns)
+      ? Object.keys(latestDomainStats.validPatterns).sort(function(a, b) {
+        return latestDomainStats.validPatterns[b] - latestDomainStats.validPatterns[a];
+      })
+      : [];
+    const hasLiveProven = validPatternKeys.length > 0;
+
+    // If Path 3 (e.g. Hunter Domain Search) discovered a proven pattern, switch before spending a verifier credit
+    if (!alreadyVerifiedInvalid && !isPublishedEmail && hasLiveProven && /pattern/i.test(normalizedMethod)) {
+      const tokForProven = extractFirstAndLastTokens_(persona.name || '');
+      if (tokForProven) {
+        const provenCand = buildEmailFromPattern_(validPatternKeys[0], tokForProven, activeDomain, false);
+        const alreadyBad = Boolean(
+          (rules.emails && rules.emails.indexOf(provenCand) >= 0) ||
+          (latestDomainStats.invalidEmails && latestDomainStats.invalidEmails[provenCand])
+        );
+        if (provenCand && !alreadyBad) {
+          activeEmail = provenCand;
+        }
+      }
+    }
+
     let verifier = alreadyVerifiedInvalid
       ? { configured: true, status: 'invalid', subStatus: '', provider: verifierProviderName, notes: alreadyVerifiedInvalidNotes || (verifierProviderName + ': invalid') }
       : callConfiguredEmailVerifier_(activeEmail, settings, spreadsheet, runtimeState);
@@ -1185,16 +1274,22 @@ function prepareEmailIntelligence_(persona, company, settings, spreadsheet, supp
     const deadMx = { 'no_dns_entries': true, 'mx_not_found': true, 'domain_not_found': true, 'disposable': true, 'toxic': true };
     if (verifier.configured && normalizedStatus === 'invalid' && !deadMx[String(verifier.subStatus || '').toLowerCase()] &&
         /pattern/i.test(normalizedMethod) && !(runtimeState && runtimeState.verifierExhausted)) {
-      const alternates = buildAlternateEmailCandidates_(persona.name, activeDomain, activeEmail, domainStats, rules);
-      if (alternates.length > 0) {
-        const altEmail = alternates[0];
+      const alternates = buildAlternateEmailCandidates_(persona.name, activeDomain, activeEmail, latestDomainStats, rules);
+      const maxAltTries = hasLiveProven ? 1 : 2;
+      for (let aIdx = 0; aIdx < Math.min(maxAltTries, alternates.length); aIdx++) {
+        if (runtimeState && runtimeState.verifierExhausted) break;
+        const altEmail = alternates[aIdx];
         const altVerifier = callConfiguredEmailVerifier_(altEmail, settings, spreadsheet, runtimeState);
         const altStatus = normalizeEmailVerificationStatus_(altVerifier.configured ? altVerifier.status : 'unverified');
         if (domainPatternMemory && altVerifier.configured) recordDomainPatternOutcome_(domainPatternMemory, activeDomain, persona.name, altEmail, altStatus);
         if (altStatus === 'valid' || altStatus === 'catch-all' || altStatus === 'risky') {
           activeEmail = altEmail; verifier = altVerifier; normalizedStatus = altStatus; rescuedByFallback = true;
+          break;
         } else if (altStatus === 'invalid') {
+          trackInvalidEmail(altEmail, altVerifier.notes);
           activeEmail = altEmail; verifier = altVerifier; normalizedStatus = 'invalid';
+        } else {
+          break;
         }
       }
     }

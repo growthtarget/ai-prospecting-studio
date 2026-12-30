@@ -105,6 +105,7 @@ const APP_CONFIG = Object.freeze({
       'gemini-4-carbon':         { inputPer1M: 2.00,  outputPer1M: 10.00 },
       'gemini-4-argon':          { inputPer1M: 2.00,  outputPer1M: 10.00 },
       'gemini-4-neon':           { inputPer1M: 3.00,  outputPer1M: 15.00 },
+      'gemini-helium':           { inputPer1M: 1.50,  outputPer1M: 7.50 },
       'gemini-4-hydrogen':       { inputPer1M: 1.50,  outputPer1M: 7.50 },
       'gemini-3.8-flash':        { inputPer1M: 0.75,  outputPer1M: 3.75 },
       'gemini-3.6-flash':        { inputPer1M: 0.75,  outputPer1M: 3.75 },

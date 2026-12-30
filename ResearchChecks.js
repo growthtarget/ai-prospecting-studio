@@ -1132,7 +1132,82 @@ function runOfflineSampleChecks() {
     );
   }
 
-  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier, Follow-Up Drafts & Gemini Cascade/402 Guards.';
+  // 13. Test gemini-helium Support, Pattern Prediction Upgrades & Provider-Agnostic B2B Helpers
+  if (typeof APP_CONFIG === 'object' && APP_CONFIG.guardrails && APP_CONFIG.guardrails.pricing) {
+    const hRate = APP_CONFIG.guardrails.pricing['gemini-helium'];
+    assert(
+      Boolean(hRate && hRate.inputPer1M === 1.50 && hRate.outputPer1M === 7.50),
+      'Config.js includes exact gemini-helium pricing ($1.50 / $7.50 per 1M)'
+    );
+  }
+  if (typeof buildGeminiCandidateModels_ === 'function') {
+    const cHelium = buildGeminiCandidateModels_('gemini-helium', 'gemini-3.8-flash');
+    assert(
+      cHelium.join(',') === 'gemini-helium,gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite',
+      'gemini-helium cascades cleanly as a Gemini 4-tier model'
+    );
+  }
+  if (typeof buildGeminiGenerationConfig_ === 'function') {
+    const hCfg = buildGeminiGenerationConfig_('gemini-helium', { json: true }, false, true);
+    assert(
+      hCfg.temperature === undefined && hCfg.thinkingConfig && hCfg.thinkingConfig.thinkingLevel === 'low',
+      'gemini-helium omits temperature and defaults thinkingLevel to low'
+    );
+    const hCfgMin = buildGeminiGenerationConfig_('gemini-helium', { json: true, thinkingLevel: 'minimal' }, false, true);
+    assert(
+      hCfgMin.temperature === undefined && hCfgMin.thinkingConfig && hCfgMin.thinkingConfig.thinkingLevel === 'minimal',
+      'gemini-helium honors explicit minimal thinkingLevel'
+    );
+  }
+  if (typeof detectEmailPatternName_ === 'function' &&
+      typeof buildEmailFromPattern_ === 'function' &&
+      typeof extractFirstAndLastTokens_ === 'function' &&
+      typeof parseHunterEmailPattern_ === 'function' &&
+      typeof buildAlternateEmailCandidates_ === 'function') {
+    assert(
+      detectEmailPatternName_('deroched@westinghouse.com', 'Dustin DeRoche') === 'lastf',
+      'detectEmailPatternName_ recognizes lastf pattern'
+    );
+    assert(
+      buildEmailFromPattern_('lastf', extractFirstAndLastTokens_('John Gehrling'), 'westinghouse.com', false) === 'gehrlingj@westinghouse.com',
+      'buildEmailFromPattern_ builds lastf email'
+    );
+    assert(
+      parseHunterEmailPattern_('{f}{last}') === 'flast' &&
+      parseHunterEmailPattern_('{first}.{last}') === 'first.last' &&
+      parseHunterEmailPattern_('{last}{f}') === 'lastf',
+      'parseHunterEmailPattern_ maps Hunter pattern tokens cleanly'
+    );
+    const altsOneFail = buildAlternateEmailCandidates_(
+      'John Gehrling',
+      'westinghouse.com',
+      'gehrlingj@westinghouse.com',
+      { invalidPatterns: { flast: 1 }, validPatterns: {}, invalidEmails: { 'dderoche@westinghouse.com': true } },
+      { emails: [] }
+    );
+    assert(
+      altsOneFail[0] === 'john.gehrling@westinghouse.com' && altsOneFail[1] === 'jgehrling@westinghouse.com',
+      'Single invalid email does not poison flast and prioritizes first.last -> flast'
+    );
+    const altsTwoFails = buildAlternateEmailCandidates_(
+      'John Gehrling',
+      'westinghouse.com',
+      'gehrlingj@westinghouse.com',
+      { invalidPatterns: { flast: 2 }, validPatterns: {}, invalidEmails: {} },
+      { emails: [] }
+    );
+    assert(
+      altsTwoFails.indexOf('jgehrling@westinghouse.com') < 0,
+      'Two invalid outcomes on a pattern exclude it from alternates'
+    );
+  }
+  if (typeof mapDiscoveryCountriesToIso2_ === 'function' && typeof mapSizeRangeToHunterHeadcounts_ === 'function') {
+    assert(mapDiscoveryCountriesToIso2_('United States Only').join(',') === 'US', 'ISO-2 country mapper resolves United States Only -> US');
+    assert(mapDiscoveryCountriesToIso2_('United Kingdom & Europe').length === 0, 'ISO-2 country mapper skips broad region targets');
+    assert(mapSizeRangeToHunterHeadcounts_('500 - 1000').join(',') === '201-500,501-1000', 'Headcount mapper overlaps 500 - 1000 cleanly');
+  }
+
+  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier, Follow-Up Drafts, Gemini Cascade/402/Helium & Pattern Prediction.';
   console.log(result);
   return result;
 }

@@ -1308,7 +1308,7 @@ function setupCampaignConfigurationTab(ss) {
     'MAX_COMPANIES': ['3', '5', '10', '25', '50'],
     'MIN_EMAIL_PRIORITY_SCORE': ['70', '75', '80', '85', '90'],
     'AI_MODEL': [
-      'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon',
+      'gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon',
       'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash',
       'gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o1-mini'
     ]
@@ -1995,7 +1995,7 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
   const agentKeyDropdowns = {
     'PRIMARYAIPROVIDER': ['GEMINI', 'OPENAI'],
     'GEMINIMODEL': [
-      'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon',
+      'gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon',
       'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'
     ],
     'OPENAIMODEL': ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o1-mini'],

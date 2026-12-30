@@ -329,7 +329,7 @@ function buildGeminiCandidateModels_(primaryModel, defaultModel) {
   let fallbacks;
   if (lowerPrimary.indexOf('lite') >= 0) {
     fallbacks = [cleanPrimary, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash'];
-  } else if (/^gemini-(?:[4-9]|\d{2,})(?:[-.]|$)/.test(lowerPrimary)) {
+  } else if (/^gemini-(?:[4-9]|\d{2,}|helium)(?:[-.]|$)/.test(lowerPrimary)) {
     fallbacks = [cleanPrimary, 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
   } else if (lowerPrimary.indexOf('gemini-3.6') === 0) {
     fallbacks = [cleanPrimary, 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
@@ -350,7 +350,8 @@ function buildGeminiCandidateModels_(primaryModel, defaultModel) {
  */
 function buildGeminiGenerationConfig_(model, options, enableGroundingTool, allowThinkingConfig) {
   const lowerModel = String(model || '').trim().toLowerCase();
-  const isGemini4Plus = /^gemini-(?:[4-9]|\d{2,})(?:[-.]|$)/.test(lowerModel);
+  const isGeminiHelium = /^gemini-helium(?:[-.]|$)/.test(lowerModel);
+  const isGemini4Plus = isGeminiHelium || /^gemini-(?:[4-9]|\d{2,})(?:[-.]|$)/.test(lowerModel);
   const isGemini3 = /^gemini-3(?:[-.]|$)/.test(lowerModel);
   const isGemini25 = /^gemini-2\.5(?:[-.]|$)/.test(lowerModel);
   const isLite = lowerModel.indexOf('lite') >= 0;
@@ -377,7 +378,9 @@ function buildGeminiGenerationConfig_(model, options, enableGroundingTool, allow
 
     if (isGemini4Plus) {
       generationConfig.thinkingConfig = {
-        thinkingLevel: (requestedLevel && requestedLevel !== 'minimal') ? requestedLevel : 'low'
+        thinkingLevel: requestedLevel
+          ? ((requestedLevel === 'minimal' && !isGeminiHelium) ? 'low' : requestedLevel)
+          : 'low'
       };
     } else if (isGemini3 && !isLite) {
       generationConfig.thinkingConfig = {
