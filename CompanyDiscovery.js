@@ -37,16 +37,26 @@
 const DISCOVERY_REST_TIMEOUT_SECONDS_ = 30;
 const DISCOVERY_AI_BATCH_BUDGET_MS_ = 220000;
 
+function getDiscoverySpreadsheet_() {
+  if (typeof getMasterSpreadsheet_ === 'function') {
+    return getMasterSpreadsheet_();
+  }
+  if (typeof getStudioSpreadsheet_ === 'function') {
+    return getStudioSpreadsheet_();
+  }
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+}
+
 function formatDiscoveryIsoTimestamp_(dateVal, ss) {
   const d = (dateVal instanceof Date) ? dateVal : new Date();
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDiscoverySpreadsheet_();
   const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
   return Utilities.formatDate(d, tz, 'yyyy-MM-dd HH:mm:ss');
 }
 
 function formatDiscoveryIsoDate_(dateVal, ss) {
   const d = (dateVal instanceof Date) ? dateVal : new Date();
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDiscoverySpreadsheet_();
   const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
   return Utilities.formatDate(d, tz, 'yyyy-MM-dd');
 }
@@ -1705,7 +1715,10 @@ function fetchDiscoverySearchContext_(ss, config, b2bCandidates, remainingNeeded
  */
 
 function runCompanyDiscoveryFromSidebar(campaignId) {
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const spreadsheet = getDiscoverySpreadsheet_();
   const lock = LockService.getDocumentLock();
 
   if (!lock.tryLock(5000)) {
@@ -1720,7 +1733,7 @@ function runCompanyDiscoveryFromSidebar(campaignId) {
 }
 
 function executeCompanyDiscoveryBatch_(ss, campaignId, options) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDiscoverySpreadsheet_();
   const opts = options || {};
   let resolvedCampaignId = String(campaignId || '').trim();
   let resolvedClientName = '';
@@ -1765,6 +1778,9 @@ function executeCompanyDiscoveryBatch_(ss, campaignId, options) {
         success: true,
         count: 0,
         alreadyAtLimit: true,
+        activeTotal: existingCount,
+        companyLimit: companyLimit,
+        remainingNeeded: 0,
         message: 'No new companies added: Campaign ' + config.id + ' already has ' + existingCount +
           ' active company record(s) (Qualified or Needs Review), meeting your Discovery Limit of ' + companyLimit +
           '. Increase Discovery Limit above ' + existingCount + ' in the Control Panel to discover more.'
@@ -1914,6 +1930,9 @@ function executeCompanyDiscoveryBatch_(ss, campaignId, options) {
       return {
         success: false,
         count: 0,
+        activeTotal: activeTotalAfterRun,
+        companyLimit: companyLimit,
+        remainingNeeded: Math.max(0, companyLimit - activeTotalAfterRun),
         hasWarnings: hasWarnings,
         warnings: runtimeState.warnings,
         message: discoveryMethodLabel + ' returned only duplicate, suppressed, or placeholder companies for ' + config.id +
@@ -1929,6 +1948,9 @@ function executeCompanyDiscoveryBatch_(ss, campaignId, options) {
     return {
       success: true,
       count: addedCount,
+      activeTotal: activeTotalAfterRun,
+      companyLimit: companyLimit,
+      remainingNeeded: stillRemainingAfterRun,
       hasWarnings: hasWarnings,
       warnings: runtimeState.warnings,
       message: 'Discovered ' + addedCount + ' net-new company record(s) (Active campaign total: ' +
@@ -1949,7 +1971,7 @@ function runCompanyDiscoveryForSelectedCampaign() {
     ui = SpreadsheetApp.getUi();
   } catch (e) {}
 
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = getDiscoverySpreadsheet_();
   const lock = LockService.getDocumentLock();
 
   if (!lock.tryLock(5000)) {
@@ -3647,7 +3669,7 @@ function getCampaignConfigurationRecord_(spreadsheet, campaignId) {
 }
 
 function getActiveCampaignId_(spreadsheet, ui) {
-  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = spreadsheet || getDiscoverySpreadsheet_();
   if (!ss) return '';
 
   const dashSheet = ss.getSheetByName('Dashboard');

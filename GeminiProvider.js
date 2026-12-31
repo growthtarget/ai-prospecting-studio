@@ -67,7 +67,11 @@ function resolveGeminiTimeoutSeconds_(options, enableGroundingTool, startTimeMs)
 function logGeminiExecutionFallback_(ss, campaignId, clientName, primaryModel, finalModel, fallbackSteps, isFinalFailure) {
   if (!fallbackSteps || !fallbackSteps.length) return;
   try {
-    const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+    const spreadsheet = ss || ((typeof getMasterSpreadsheet_ === 'function')
+      ? getMasterSpreadsheet_()
+      : ((typeof getStudioSpreadsheet_ === 'function')
+        ? getStudioSpreadsheet_()
+        : (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive())));
     if (!spreadsheet) return;
 
     const targetLabel = isFinalFailure
@@ -877,7 +881,11 @@ function isValidGeminiKeyValue_(val) {
  */
 function isGeminiSearchGroundingEnabled_(options) {
   try {
-    const ss = (options && options.spreadsheet) || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+    const ss = (options && options.spreadsheet) || ((typeof getMasterSpreadsheet_ === 'function')
+      ? getMasterSpreadsheet_()
+      : ((typeof getStudioSpreadsheet_ === 'function')
+        ? getStudioSpreadsheet_()
+        : (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive())));
     let clientName = '';
     let isLocal = false;
 

@@ -1,0 +1,601 @@
+<script>
+(function() {
+'use strict';
+
+var GS = window.GS;
+if (!GS) return;
+
+var SEQ_STATUS_ORDER = [
+'Draft Only (Awaiting Email 1)',
+'Active (Next Due)',
+'Paused (Out of Office)',
+'Stopped — Replied (Action Needed)',
+'Stopped — Deferred',
+'Stopped — Referral',
+'Closed — Not Interested',
+'Suppressed - Opt-Out',
+'Suppressed - Hard Bounce',
+'Completed (3/3 Sent)'
+];
+
+var repState = {
+lastPayload: null,
+lastTemplate: 'executive',
+lastScope: 'campaign',
+lastContextKey: '',
+loading: false,
+initialized: false
+};
+
+function $(id) { return document.getElementById(id); }
+
+function svgEl(tag, attrs, text) {
+var node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+if (attrs) {
+Object.keys(attrs).forEach(function(k) {
+if (attrs[k] !== null && attrs[k] !== undefined) node.setAttribute(k, String(attrs[k]));
+});
+}
+if (text !== undefined && text !== null) node.textContent = String(text);
+return node;
+}
+
+function contextKey(st) {
+return String((st && st.selectedClientName) || '') + '||' + String((st && st.selectedCampaignId) || '');
+}
+
+function setExportsEnabled(enabled) {
+['btn-rep-print', 'btn-rep-export-csv', 'btn-rep-export-html'].forEach(function(id) {
+var b = $(id);
+if (b) b.disabled = !enabled;
+});
+}
+
+function syncUnredactedBanner() {
+var chk = $('rep-redact-costs');
+var warn = $('rep-unredacted-warn');
+if (warn && chk) warn.classList.toggle('hidden', chk.checked);
+}
+
+function clearPreview(title, detail) {
+repState.lastPayload = null;
+setExportsEnabled(false);
+var stamp = $('rep-mismatch-stamp');
+if (stamp) stamp.classList.add('hidden');
+var mount = $('report-preview-mount');
+if (!mount) return;
+GS.clear(mount);
+mount.appendChild(GS.h('div', { class: 'empty-state' }, [
+GS.h('strong', { text: title || 'Ready to build an ephemeral Growth Signal report.' }),
+detail ? document.createTextNode(detail) : null
+]));
+}
+
+function applyTemplateDefaults(template) {
+var setChk = function(id, val) { var el = $(id); if (el) el.checked = val; };
+if (template === 'executive') {
+setChk('rep-sec-funnel', true);
+setChk('rep-sec-deliv', true);
+setChk('rep-sec-seq', true);
+setChk('rep-sec-accounts', true);
+setChk('rep-sec-evidence', true);
+} else if (template === 'evidence_dossier') {
+setChk('rep-sec-funnel', true);
+setChk('rep-sec-deliv', false);
+setChk('rep-sec-seq', false);
+setChk('rep-sec-accounts', true);
+setChk('rep-sec-evidence', true);
+} else if (template === 'deliverability_audit') {
+setChk('rep-sec-funnel', false);
+setChk('rep-sec-deliv', true);
+setChk('rep-sec-seq', true);
+setChk('rep-sec-accounts', false);
+setChk('rep-sec-evidence', false);
+} else if (template === 'internal_cost') {
+setChk('rep-sec-funnel', true);
+setChk('rep-sec-deliv', true);
+setChk('rep-sec-seq', false);
+setChk('rep-sec-accounts', false);
+setChk('rep-sec-evidence', false);
+var rc = $('rep-redact-costs');
+if (rc && rc.checked) {
+GS.openGenericConfirm(
+'Disable Cost Redaction for Internal ROI?',
+'Internal Cost & ROI Summary displays API spend and unit economics. Confirm you want to turn OFF cost redaction for this internal report (do not share externally).',
+'Show Internal Costs',
+true,
+function() {
+rc.checked = false;
+syncUnredactedBanner();
+generateReport();
+}
+);
+}
+}
+}
+
+// ==========================================================================
+// SVG FUNNEL CHART (PURE DOM createElementNS — ZERO innerHTML)
+// ==========================================================================
+function renderFunnelSvg(funnel) {
+var f = funnel || {};
+var steps = [
+{ label: 'Discovered', value: Number(f.discovered) || 0, color: '#38bdf8' },
+{ label: 'Qualified', value: Number(f.qualified) || 0, color: '#22d3ee' },
+{ label: 'Accepted (2A)', value: Number(f.accepted) || 0, color: '#10b981' },
+{ label: 'Personas', value: Number(f.personasMapped) || 0, color: '#8b5cf6' },
+{ label: 'Valid Emails', value: Number(f.validEmails) || 0, color: '#a78bfa' },
+{ label: 'Approved', value: Number(f.approved) || 0, color: '#34d399' },
+{ label: 'Drafts', value: Number(f.draftsCreated) || 0, color: '#60a5fa' },
+{ label: 'Sent', value: Number(f.sent) || 0, color: '#0ea5e9' },
+{ label: 'Delivered', value: Number(f.delivered) || 0, color: '#059669' },
+{ label: 'Replied', value: Number(f.replied) || 0, color: '#c084fc' }
+];
+var maxVal = 1;
+steps.forEach(function(s) { if (s.value > maxVal) maxVal = s.value; });
+
+var W = 680, rowH = 26, padL = 112, padR = 56, padT = 10;
+var H = padT * 2 + steps.length * rowH;
+var plotW = W - padL - padR;
+
+var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'svg-chart', role: 'img', 'aria-label': 'Campaign conversion funnel chart' });
+steps.forEach(function(s, idx) {
+var y = padT + idx * rowH;
+var bw = Math.max(s.value > 0 ? 4 : 0, (s.value / maxVal) * plotW);
+svg.appendChild(svgEl('text', { x: padL - 10, y: y + 15, 'text-anchor': 'end', fill: '#cbd5e1', 'font-size': 11, 'font-family': 'monospace' }, s.label));
+svg.appendChild(svgEl('rect', { x: padL, y: y + 4, width: plotW, height: 16, rx: 4, fill: 'rgba(148,163,184,0.12)' }));
+var bar = svgEl('rect', { x: padL, y: y + 4, width: bw.toFixed(1), height: 16, rx: 4, fill: s.color });
+bar.appendChild(svgEl('title', null, s.label + ': ' + s.value));
+svg.appendChild(bar);
+svg.appendChild(svgEl('text', { x: padL + plotW + 8, y: y + 15, fill: '#f1f5f9', 'font-size': 11, 'font-weight': 700, 'font-family': 'monospace' }, s.value));
+});
+return svg;
+}
+
+function renderCostBarSvg(title, objMap, color) {
+var keys = Object.keys(objMap || {}).sort(function(a, b) { return (Number(objMap[b]) || 0) - (Number(objMap[a]) || 0); });
+if (!keys.length) return GS.h('div', { class: 'text-dim', text: 'No ' + title + ' spend logged.' });
+var maxVal = Math.max(0.0001, Number(objMap[keys[0]]) || 0.0001);
+var W = 420, rowH = 24, padL = 135, padR = 72, padT = 6;
+var H = padT * 2 + Math.min(8, keys.length) * rowH;
+var plotW = W - padL - padR;
+var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'svg-chart' });
+keys.slice(0, 8).forEach(function(k, idx) {
+var val = Number(objMap[k]) || 0;
+var y = padT + idx * rowH;
+var bw = Math.max(val > 0 ? 3 : 0, (val / maxVal) * plotW);
+svg.appendChild(svgEl('text', { x: padL - 8, y: y + 15, 'text-anchor': 'end', fill: '#cbd5e1', 'font-size': 10, 'font-family': 'monospace' }, k.slice(0, 20)));
+svg.appendChild(svgEl('rect', { x: padL, y: y + 4, width: plotW, height: 14, rx: 3, fill: 'rgba(148,163,184,0.12)' }));
+svg.appendChild(svgEl('rect', { x: padL, y: y + 4, width: bw.toFixed(1), height: 14, rx: 3, fill: color }));
+svg.appendChild(svgEl('text', { x: padL + plotW + 6, y: y + 15, fill: '#f1f5f9', 'font-size': 10, 'font-family': 'monospace' }, '$' + val.toFixed(4)));
+});
+return svg;
+}
+
+// ==========================================================================
+// FETCH & RENDER EPHEMERAL REPORT PREVIEW
+// ==========================================================================
+function generateReport() {
+var clientName = GS.state.selectedClientName || '';
+var campaignId = GS.state.selectedCampaignId || '';
+var scope = $('rep-scope') ? $('rep-scope').value : 'campaign';
+var template = $('rep-template') ? $('rep-template').value : 'executive';
+var redact = $('rep-redact-costs') ? Boolean($('rep-redact-costs').checked) : true;
+
+if (!clientName) {
+GS.toast('Select a Client / Owner before generating a report.', 'warn');
+return;
+}
+if (scope === 'campaign' && !campaignId) {
+GS.toast('Select a campaign (or switch Scope to Active Client Portfolio).', 'warn');
+return;
+}
+
+repState.loading = true;
+repState.lastTemplate = template;
+repState.lastScope = scope;
+var genBtn = $('btn-rep-generate');
+if (genBtn) { genBtn.disabled = true; genBtn.textContent = 'Generating…'; }
+clearPreview('Generating ephemeral report…', 'Fetching single-client aggregates on demand (0 B written to PropertiesService).');
+
+GS.call('getReportStudioPayload', {
+scope: scope,
+clientName: clientName,
+campaignId: scope === 'campaign' ? campaignId : '',
+redactInternalCosts: redact
+}).then(function(res) {
+repState.loading = false;
+if (genBtn) { genBtn.disabled = false; genBtn.textContent = 'Generate Preview'; }
+if (!res || !res.success) {
+clearPreview('Report generation failed.', 'No data returned.');
+return;
+}
+// Strict cross-client response check
+if (res.meta && String(res.meta.clientName || '').toLowerCase() !== clientName.toLowerCase()) {
+clearPreview('Isolation Guard Blocked Report', 'Server response client did not match selected workspace.');
+return;
+}
+repState.lastPayload = res;
+repState.lastContextKey = contextKey(GS.state);
+renderReportPreview(res, template);
+setExportsEnabled(true);
+GS.toast('Ephemeral report preview ready (0 B persisted server-side).', 'success');
+}).catch(function(err) {
+repState.loading = false;
+if (genBtn) { genBtn.disabled = false; genBtn.textContent = 'Generate Preview'; }
+clearPreview('Could not build report.', err.message);
+GS.toast('Report error: ' + err.message, 'error');
+});
+}
+
+function renderReportPreview(data, template) {
+var mount = $('report-preview-mount');
+if (!mount) return;
+GS.clear(mount);
+
+var m = data.meta || {};
+var deliv = data.deliverability || {};
+var dm = deliv.metrics || {};
+var sRec = deliv.scopedReconciliation || { status: 'RECONCILED', diagnostics: [] };
+var shRec = deliv.sheetReconciliation || { status: 'NOT_INITIALIZED' };
+var isMismatch = sRec.status === 'MISMATCH' || shRec.status === 'MISMATCH';
+
+var customTitle = $('rep-title-override') ? $('rep-title-override').value.trim() : '';
+var brandTitle = customTitle || m.appName || 'Growth Signal';
+var templateLabels = {
+executive: 'Executive Client Brief',
+evidence_dossier: 'Account & Evidence Dossier',
+deliverability_audit: 'Deliverability & Sequence Health Report',
+internal_cost: 'Internal Cost & ROI Summary'
+};
+
+// Force prominent reconciliation stamp when MISMATCH
+var stampEl = $('rep-mismatch-stamp');
+if (stampEl) {
+stampEl.classList.toggle('hidden', !isMismatch);
+if (isMismatch) {
+GS.setText('rep-mismatch-stamp-text',
+'Scoped check: ' + sRec.status + (sRec.diagnostics && sRec.diagnostics.length ? ' (' + sRec.diagnostics.join(' ') + ')' : '') +
+' | Master Sheet D89: ' + shRec.status + (shRec.note ? ' — ' + shRec.note : ''));
+}
+}
+
+// Header
+mount.appendChild(GS.h('div', { class: 'report-header' }, [
+GS.h('div', null, [
+GS.h('div', { class: 'mono text-cyan', style: 'font-size:10px;letter-spacing:0.1em;text-transform:uppercase;', text: templateLabels[template] || 'Client Report' }),
+GS.h('h2', { style: 'margin:4px 0 4px;font-size:22px;font-weight:800;', text: brandTitle }),
+GS.h('div', { class: 'hint mono', text: 'Client: ' + m.clientName + ' · Scope: ' + m.campaignName + ' (' + m.campaignId + ') · Generated: ' + m.generatedAt })
+]),
+GS.h('div', { class: 'flex flex-col gap-xs', style: 'align-items:flex-end;' }, [
+GS.h('span', { class: 'reconcile-badge ' + (isMismatch ? 'mismatch' : 'reconciled'), text: isMismatch ? 'MISMATCH' : 'RECONCILED' }),
+GS.pill(m.redactInternalCosts ? 'Client-Safe (Costs Redacted)' : 'Internal Only (Unredacted Costs)', m.redactInternalCosts ? 'pill-emerald' : 'pill-rose'),
+GS.pill('Quota Safe · 0B PropertiesService Blobs', 'pill-cyan mono')
+])
+]));
+
+if (isMismatch) {
+mount.appendChild(GS.h('div', { class: 'lock-banner banner-mismatch mb-md' }, [
+GS.h('div', { class: 'lock-banner-main' }, [
+GS.h('span', { class: 'lock-banner-icon', text: '🚨' }),
+GS.h('div', null, [
+GS.h('div', { class: 'lock-banner-title', text: 'RECONCILIATION MISMATCH — PROVISIONAL FIGURES' }),
+GS.h('div', { text: 'Scoped status: ' + sRec.status + ' | Sheet D89: ' + shRec.status + '. ' + ((sRec.diagnostics || []).join(' ') || shRec.note || '') })
+])
+])
+]));
+}
+
+var showFunnel = $('rep-sec-funnel') ? $('rep-sec-funnel').checked : true;
+var showDeliv = $('rep-sec-deliv') ? $('rep-sec-deliv').checked : true;
+var showSeq = $('rep-sec-seq') ? $('rep-sec-seq').checked : true;
+var showAccounts = $('rep-sec-accounts') ? $('rep-sec-accounts').checked : true;
+var showEvidence = $('rep-sec-evidence') ? $('rep-sec-evidence').checked : true;
+
+// 1. Funnel Section
+if (showFunnel && data.funnel) {
+var f = data.funnel;
+mount.appendChild(GS.h('div', { class: 'report-section' }, [
+GS.h('h3', { text: 'Prospecting & Outreach Funnel' }),
+GS.h('div', { class: 'kpi-grid' }, [
+GS.h('div', { class: 'kpi-card cyan' }, [GS.h('div', { class: 'kpi-label', text: 'Discovered' }), GS.h('div', { class: 'kpi-value', text: String(f.discovered || 0) })]),
+GS.h('div', { class: 'kpi-card emerald' }, [GS.h('div', { class: 'kpi-label', text: 'Accepted (2A)' }), GS.h('div', { class: 'kpi-value emerald', text: String(f.accepted || 0) })]),
+GS.h('div', { class: 'kpi-card violet' }, [GS.h('div', { class: 'kpi-label', text: 'Valid Emails' }), GS.h('div', { class: 'kpi-value violet', text: String(f.validEmails || 0) })]),
+GS.h('div', { class: 'kpi-card cyan' }, [GS.h('div', { class: 'kpi-label', text: 'Drafts / Sent' }), GS.h('div', { class: 'kpi-value', text: (f.draftsCreated || 0) + ' / ' + (f.sent || 0) })]),
+GS.h('div', { class: 'kpi-card violet' }, [GS.h('div', { class: 'kpi-label', text: 'Replies' }), GS.h('div', { class: 'kpi-value violet', text: String(f.replied || 0) })])
+]),
+renderFunnelSvg(f)
+]));
+}
+
+// 2. Deliverability Section
+if (showDeliv) {
+var dSec = GS.h('div', { class: 'report-section' }, [
+GS.h('h3', { text: 'Deliverability & Reconciliation Health' }),
+GS.h('div', { class: 'kpi-grid' }, [
+GS.h('div', { class: 'kpi-card' }, [GS.h('div', { class: 'kpi-label', text: 'Sent / Delivered' }), GS.h('div', { class: 'kpi-value', text: (dm.sent || 0) + ' / ' + (dm.delivered || 0) }), GS.h('div', { class: 'kpi-meta', text: 'Delivery: ' + GS.fmtPct(dm.deliveryRate) })]),
+GS.h('div', { class: 'kpi-card rose' }, [GS.h('div', { class: 'kpi-label', text: 'Hard / Soft Bounces' }), GS.h('div', { class: 'kpi-value rose', text: (dm.hardBounces || 0) + ' / ' + (dm.softBounces || 0) }), GS.h('div', { class: 'kpi-meta', text: 'Bounce: ' + GS.fmtPct(dm.bounceRate) })]),
+GS.h('div', { class: 'kpi-card violet' }, [GS.h('div', { class: 'kpi-label', text: 'Replies' }), GS.h('div', { class: 'kpi-value violet', text: String(dm.replied || 0) }), GS.h('div', { class: 'kpi-meta', text: 'Reply: ' + GS.fmtPct(dm.replyRate) })]),
+GS.h('div', { class: 'kpi-card ' + (isMismatch ? 'rose' : 'emerald') }, [GS.h('div', { class: 'kpi-label', text: 'Reconciliation' }), GS.h('div', { class: 'kpi-value ' + (isMismatch ? 'rose' : 'emerald'), style: 'font-size:16px;', text: isMismatch ? 'MISMATCH' : 'RECONCILED' }), GS.h('div', { class: 'kpi-meta mono', text: 'Sheet D89: ' + shRec.status })])
+]),
+GS.h('div', { class: 'grid-2' }, [
+GS.h('div', { class: 'card-flat' }, [GS.h('div', { class: 'kpi-label mb-xs', text: 'Daily Volume (30 Active Days)' }), GS.h('div', { id: 'rep-chart-daily' })]),
+GS.h('div', { class: 'card-flat' }, [GS.h('div', { class: 'kpi-label mb-xs', text: 'SMTP Bounce Codes' }), GS.h('div', { id: 'rep-chart-smtp' })])
+])
+]);
+mount.appendChild(dSec);
+GS.renderBarChart('rep-chart-daily', deliv.dailyVolume || [], [
+{ key: 'sent', label: 'Sent', color: '#38bdf8' },
+{ key: 'delivered', label: 'Delivered', color: '#34d399' },
+{ key: 'bounced', label: 'Bounced', color: '#f43f5e' },
+{ key: 'replied', label: 'Replied', color: '#a78bfa' }
+], 'date');
+GS.renderDonutChart('rep-chart-smtp', deliv.smtpDistribution || []);
+}
+
+// 3. Sequence Summary (AY:BB — 10 Neutral Statuses)
+if (showSeq && data.sequenceSummary) {
+var seqGrid = GS.h('div', { class: 'key-badge-grid' });
+SEQ_STATUS_ORDER.forEach(function(stName) {
+var val = Number(data.sequenceSummary[stName]) || 0;
+var cls = val === 0 ? 'missing' : (stName.indexOf('Suppressed') === 0 ? 'missing' : (stName.indexOf('Paused') === 0 ? 'partial' : 'ready'));
+seqGrid.appendChild(GS.h('div', { class: 'key-badge ' + cls }, [
+GS.h('span', { text: stName }),
+GS.h('strong', { class: 'mono', text: String(val) })
+]));
+});
+var rb = deliv.replyBreakdown || {};
+mount.appendChild(GS.h('div', { class: 'report-section' }, [
+GS.h('h3', { text: '3-Email Drafts-Only Sequence Pipeline (AY:BB)' }),
+seqGrid,
+GS.h('div', { class: 'hint mt-sm', text: 'Neutral Reply Classification — OOO: ' + (rb.ooo || 0) + ' · Action Needed: ' + (rb.actionNeeded || 0) + ' · Deferred: ' + (rb.deferred || 0) + ' · Referral: ' + (rb.referral || 0) + ' · Not Interested: ' + (rb.notInterested || 0) + ' · Opt-Out: ' + (rb.optOut || 0) + ' (no premature "Sales Qualified" tag).' })
+]));
+}
+
+// 4. Internal Cost Summary (ONLY when redactInternalCosts === false AND server returned costSummary)
+if (!m.redactInternalCosts && data.costSummary) {
+var cs = data.costSummary;
+mount.appendChild(GS.h('div', { class: 'report-section', style: 'border-color:rgba(251,113,133,0.45);' }, [
+GS.h('h3', { style: 'color:#fda4af;', text: 'INTERNAL ONLY — API Spend & ROI Summary' }),
+GS.h('div', { class: 'kpi-grid' }, [
+GS.h('div', { class: 'kpi-card rose' }, [GS.h('div', { class: 'kpi-label', text: 'Total Spend (USD)' }), GS.h('div', { class: 'kpi-value rose', text: GS.fmtUsd(cs.totalSpendUsd, 4) }), GS.h('div', { class: 'kpi-meta mono', text: cs.callsCount + ' logged calls' })]),
+GS.h('div', { class: 'kpi-card amber' }, [GS.h('div', { class: 'kpi-label', text: 'Cost / Qualified Co.' }), GS.h('div', { class: 'kpi-value amber', text: cs.costPerQualifiedCompany !== null ? GS.fmtUsd(cs.costPerQualifiedCompany, 4) : '—' })]),
+GS.h('div', { class: 'kpi-card violet' }, [GS.h('div', { class: 'kpi-label', text: 'Cost / Verified Lead' }), GS.h('div', { class: 'kpi-value violet', text: cs.costPerVerifiedLead !== null ? GS.fmtUsd(cs.costPerVerifiedLead, 4) : '—' })])
+]),
+GS.h('div', { class: 'grid-2' }, [
+GS.h('div', { class: 'card-flat' }, [GS.h('div', { class: 'kpi-label mb-xs', text: 'Spend by Service' }), renderCostBarSvg('service', cs.byService, '#38bdf8')]),
+GS.h('div', { class: 'card-flat' }, [GS.h('div', { class: 'kpi-label mb-xs', text: 'Spend by Model' }), renderCostBarSvg('model', cs.byModel, '#a78bfa')])
+])
+]));
+}
+
+// 5. Top Accounts Table
+if (showAccounts && Array.isArray(data.topAccounts)) {
+var includeRat = !m.redactInternalCosts;
+var theadCols = ['Company', 'Country / Industry', 'Size', 'Score', 'Business Triggers', 'Status'];
+if (includeRat) theadCols.push('Score Rationale (Internal)');
+var accBody = GS.h('tbody');
+if (data.topAccounts.length === 0) {
+accBody.appendChild(GS.h('tr', null, [GS.h('td', { colspan: theadCols.length, class: 'empty-state', text: 'No accounts in scope.' })]));
+} else {
+data.topAccounts.forEach(function(a) {
+var tds = [
+GS.h('td', null, [GS.h('strong', { text: a.companyName })]),
+GS.h('td', { text: (a.country || 'Not found') + ' · ' + (a.industry || 'Not found') }),
+GS.h('td', { class: 'mono nowrap', text: a.companySize || '—' }),
+GS.h('td', { class: 'text-right mono', text: String(a.score || 0) }),
+GS.h('td', { class: 'cell-truncate', title: a.businessTriggers, text: a.businessTriggers || 'Not found' }),
+GS.h('td', null, [GS.pill(a.humanReviewStatus || 'Pending', a.humanReviewStatus === 'Accepted' ? 'pill-emerald' : 'pill-amber')])
+];
+if (includeRat) tds.push(GS.h('td', { class: 'cell-truncate', title: a.scoreRationale || '', text: a.scoreRationale || '—' }));
+accBody.appendChild(GS.h('tr', null, tds));
+});
+}
+mount.appendChild(GS.h('div', { class: 'report-section' }, [
+GS.h('h3', { text: 'Top Accounts (' + data.topAccounts.length + ')' }),
+GS.h('div', { class: 'table-wrap compact' }, [
+GS.h('table', { class: 'data-table' }, [
+GS.h('thead', null, [GS.h('tr', null, theadCols.map(function(c) { return GS.h('th', { text: c }); }))]),
+accBody
+])
+])
+]));
+}
+
+// 6. Grounded Evidence Highlights
+if (showEvidence && Array.isArray(data.evidenceHighlights)) {
+var evWrap = GS.h('div');
+if (data.evidenceHighlights.length === 0) {
+evWrap.appendChild(GS.h('div', { class: 'text-dim', text: 'No Research Evidence rows captured yet.' }));
+} else {
+data.evidenceHighlights.forEach(function(ev) {
+var safe = GS.safeUrl(ev.url);
+evWrap.appendChild(GS.h('div', { class: 'evidence-item' }, [
+GS.h('div', { class: 'flex items-center justify-between gap-xs mb-xs' }, [
+GS.h('div', { class: 'flex gap-xs items-center' }, [
+GS.pill(ev.verificationScore || 'Unknown', ev.verificationScore === 'High' ? 'pill-emerald' : (ev.verificationScore === 'Medium' ? 'pill-amber' : 'pill-slate')),
+GS.h('strong', { style: 'font-size:12px;', text: ev.entityName }),
+GS.h('span', { class: 'hint mono', text: ev.entityType })
+]),
+GS.h('span', { class: 'hint mono', text: ev.dateCaptured || '' })
+]),
+GS.h('div', { style: 'font-size:12px;margin-bottom:4px;', text: ev.snippet }),
+safe ? GS.h('a', { href: safe, class: 'mono', style: 'font-size:10.5px;word-break:break-all;', text: safe }) : null
+]));
+});
+}
+mount.appendChild(GS.h('div', { class: 'report-section' }, [
+GS.h('h3', { text: 'Grounded Evidence Highlights (' + data.evidenceHighlights.length + ')' }),
+evWrap
+]));
+}
+
+// Footer
+mount.appendChild(GS.h('div', { class: 'hint mono', style: 'text-align:center;margin-top:12px;', text: brandTitle + ' · Single-Client Isolated Report (' + m.clientName + ') · ' + (m.storagePolicy || 'Ephemeral JSON — 0 B stored in PropertiesService') }));
+}
+
+// ==========================================================================
+// CLIENT-SIDE EPHEMERAL BLOB EXPORTS (CSV DATA PACK & STANDALONE HTML)
+// ==========================================================================
+function csvCell(val) {
+var s = String(val === null || val === undefined ? '' : val);
+// Guard against spreadsheet formula injection on exported CSV
+if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+return s;
+}
+
+function downloadBlob(content, mimeType, filename) {
+var blob = new Blob([content], { type: mimeType });
+var url = URL.createObjectURL(blob);
+var a = document.createElement('a');
+a.href = url;
+a.download = filename;
+document.body.appendChild(a);
+a.click();
+document.body.removeChild(a);
+setTimeout(function() { URL.revokeObjectURL(url); }, 1500);
+}
+
+function safeSlug(s) {
+return String(s || 'report').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'report';
+}
+
+function buildCsvPack(data) {
+var m = data.meta || {};
+var f = data.funnel || {};
+var dm = (data.deliverability && data.deliverability.metrics) || {};
+var sRec = (data.deliverability && data.deliverability.scopedReconciliation) || {};
+var shRec = (data.deliverability && data.deliverability.sheetReconciliation) || {};
+var lines = [];
+var push = function(arr) { lines.push(arr.map(csvCell).join(',')); };
+
+push(['Section', 'Field', 'Value', 'Extra']);
+push(['Meta', 'App', m.appName || 'Growth Signal', '']);
+push(['Meta', 'Client', m.clientName || '', 'Single-client isolated']);
+push(['Meta', 'Scope', m.scope || '', m.campaignId || '']);
+push(['Meta', 'Generated At', m.generatedAt || '', m.storagePolicy || '']);
+push(['Meta', 'Costs Redacted', String(Boolean(m.redactInternalCosts)), '']);
+push(['Reconciliation', 'Scoped Status', sRec.status || 'UNKNOWN', (sRec.diagnostics || []).join('; ')]);
+push(['Reconciliation', 'Master Sheet D89', shRec.status || 'UNKNOWN', shRec.note || '']);
+
+Object.keys(f).forEach(function(k) { push(['Funnel', k, f[k], '']); });
+push(['Deliverability', 'Sent', dm.sent || 0, '']);
+push(['Deliverability', 'Delivered', dm.delivered || 0, 'Rate: ' + GS.fmtPct(dm.deliveryRate)]);
+push(['Deliverability', 'Hard Bounces', dm.hardBounces || 0, '']);
+push(['Deliverability', 'Soft Bounces', dm.softBounces || 0, 'Bounce Rate: ' + GS.fmtPct(dm.bounceRate)]);
+push(['Deliverability', 'Replied', dm.replied || 0, 'Reply Rate: ' + GS.fmtPct(dm.replyRate)]);
+
+if (data.sequenceSummary) {
+SEQ_STATUS_ORDER.forEach(function(st) { push(['Sequence', st, data.sequenceSummary[st] || 0, '']); });
+}
+
+if (!m.redactInternalCosts && data.costSummary) {
+push(['Internal Cost', 'Total Spend USD', data.costSummary.totalSpendUsd, 'Calls: ' + data.costSummary.callsCount]);
+push(['Internal Cost', 'Cost / Qualified Co', data.costSummary.costPerQualifiedCompany, '']);
+push(['Internal Cost', 'Cost / Verified Lead', data.costSummary.costPerVerifiedLead, '']);
+Object.keys(data.costSummary.byService || {}).forEach(function(k) { push(['Cost by Service', k, data.costSummary.byService[k], '']); });
+Object.keys(data.costSummary.byModel || {}).forEach(function(k) { push(['Cost by Model', k, data.costSummary.byModel[k], '']); });
+}
+
+lines.push('');
+var accHdr = ['Top Accounts', 'Company', 'Country', 'Industry', 'Size', 'Score', 'Triggers', 'Human Status', 'Evidence URLs'];
+if (!m.redactInternalCosts) accHdr.push('Internal Score Rationale');
+push(accHdr);
+(data.topAccounts || []).forEach(function(a) {
+var row = ['Account', a.companyName, a.country, a.industry, a.companySize, a.score, a.businessTriggers, a.humanReviewStatus, (a.evidenceUrls || []).join(' | ')];
+if (!m.redactInternalCosts) row.push(a.scoreRationale || '');
+push(row);
+});
+
+lines.push('');
+push(['Evidence', 'Entity', 'Type', 'Verification Score', 'URL', 'Snippet', 'Date']);
+(data.evidenceHighlights || []).forEach(function(ev) {
+push(['Evidence', ev.entityName, ev.entityType, ev.verificationScore, ev.url, ev.snippet, ev.dateCaptured]);
+});
+
+return lines.join('\r\n');
+}
+
+function serializeSvgMarkup(containerId) {
+var wrap = $(containerId);
+if (!wrap) return '';
+var svg = wrap.querySelector('svg');
+if (!svg) return '';
+try {
+return new XMLSerializer().serializeToString(svg);
+} catch (e) {
+return '';
+}
+}
+
+function buildStandaloneHtml(data) {
+var esc = GS.esc;
+var m = data.meta || {};
+var f = data.funnel || {};
+var deliv = data.deliverability || {};
+var dm = deliv.metrics || {};
+var sRec = deliv.scopedReconciliation || {};
+var shRec = deliv.sheetReconciliation || {};
+var isMismatch = sRec.status === 'MISMATCH' || shRec.status === 'MISMATCH';
+var customTitle = $('rep-title-override') ? $('rep-title-override').value.trim() : '';
+var brandTitle = customTitle || m.appName || 'Growth Signal';
+
+var out = [];
+out.push('<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">');
+out.push('<title>' + esc(brandTitle) + ' — ' + esc(m.clientName) + '</title>');
+out.push('<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#0f172a;background:#fff;margin:24px auto;max-width:980px;padding:0 16px;font-size:13px;line-height:1.45;}' +
+'.hdr{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #0f172a;padding-bottom:12px;margin-bottom:18px;gap:12px;flex-wrap:wrap;}' +
+'.badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;font-family:monospace;border:1px solid #cbd5e1;background:#f8fafc;}' +
+'.ok{background:#ecfdf5;color:#065f46;border-color:#10b981;}.bad{background:#fff1f2;color:#9f1239;border-color:#e11d48;}.warn{background:#fffbeb;color:#92400e;border-color:#f59e0b;}' +
+'.sec{border:1px solid #cbd5e1;border-radius:8px;padding:14px;margin-bottom:16px;break-inside:avoid;}' +
+'.sec h2{margin:0 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:#0369a1;font-family:monospace;}' +
+'.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:10px;}' +
+'.kpi{border:1px solid #e2e8f0;border-radius:6px;padding:10px;background:#f8fafc;}.kpi-l{font-size:10px;color:#475569;text-transform:uppercase;font-family:monospace;font-weight:700;}' +
+'.kpi-v{font-size:20px;font-weight:800;font-family:monospace;margin-top:3px;}' +
+'table{width:100%;border-collapse:collapse;font-size:12px;}th,td{border-bottom:1px solid #e2e8f0;padding:7px 8px;text-align:left;vertical-align:top;}th{background:#f1f5f9;font-size:10px;text-transform:uppercase;font-family:monospace;}' +
+'svg{max-width:100%;height:auto;background:#0f172a;border-radius:6px;padding:6px;}' +
+'.ft{text-align:center;color:#64748b;font-size:11px;font-family:monospace;margin-top:18px;}a{color:#0369a1;word-break:break-all;}</style></head><body>');
+Code
+}
+function confirmUnredactedExport(fn) {
+if (!repState.lastPayload) return;
+if (repState.lastPayload.meta && repState.lastPayload.meta.redactInternalCosts === false) {
+GS.openGenericConfirm(
+'Export Contains Unredacted Internal Costs',
+'This report includes internal API spend and score rationales. Confirm this export is for internal agency use only.',
+'Proceed with Export',
+true,
+fn
+);
+return;
+}
+fn();
+}
+function bindControlsOnce() {
+if (repState.initialized) return;
+repState.initialized = true;
+Code
+}
+window.GrowthSignalReportView = {
+onActivate: function(gsState) {
+bindControlsOnce();
+var nextKey = contextKey(gsState);
+if (repState.lastContextKey && repState.lastContextKey !== nextKey) {
+clearPreview('Workspace changed — regenerate report.', 'Single-client isolation cleared previous preview for ' + (gsState.selectedClientName || 'current client') + '.');
+}
+repState.lastContextKey = nextKey;
+},
+onContextChange: function(gsState) {
+bindControlsOnce();
+var nextKey = contextKey(gsState);
+if (repState.lastContextKey !== nextKey) {
+repState.lastContextKey = nextKey;
+clearPreview('Client / campaign switched.', 'Click Generate Preview to fetch isolated aggregates for ' + (gsState.selectedClientName || 'this client') + '.');
+}
+},
+generate: generateReport
+};
+document.addEventListener('DOMContentLoaded', bindControlsOnce);
+})();
+</script>

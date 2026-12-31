@@ -70,9 +70,19 @@ const EMAIL_EVENTS_HEADERS = [
  * Standardizes a Date instance or date string to ISO format: yyyy-MM-dd HH:mm:ss
  * using the spreadsheet's timezone (falling back to script timezone if unavailable).
  */
+function getDeliverabilitySpreadsheet_() {
+  if (typeof getMasterSpreadsheet_ === 'function') {
+    return getMasterSpreadsheet_();
+  }
+  if (typeof getStudioSpreadsheet_ === 'function') {
+    return getStudioSpreadsheet_();
+  }
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+}
+
 function getStudioDeliverabilityIsoTimestamp_(d, ss) {
   const spreadsheet = ss || (function() {
-    try { return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive(); } catch (e) { return null; }
+    try { return getDeliverabilitySpreadsheet_(); } catch (e) { return null; }
   })();
   const tz = (spreadsheet && typeof spreadsheet.getSpreadsheetTimeZone === 'function')
     ? spreadsheet.getSpreadsheetTimeZone()
@@ -404,7 +414,7 @@ function releaseDeliverabilitySyncLease_(ownerId) {
  * tabs, formulas, dropdown validations, reconciliation panel, and embedded charts.
  */
 function setupEmailDeliverabilityModule(ssOverride) {
-  const ss = ssOverride || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = ssOverride || getDeliverabilitySpreadsheet_();
   if (!ss) return;
 
   setupEmailEventsTab_(ss);
@@ -425,7 +435,7 @@ function setupEmailDeliverabilityModule(ssOverride) {
  * auto-upgrading legacy $1000-capped sheets automatically).
  */
 function openEmailDeliverabilitySheet() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getDeliverabilitySpreadsheet_();
   if (!ss) return { success: false, message: 'Spreadsheet not accessible.' };
 
   setupEmailEventsTab_(ss);
@@ -444,7 +454,7 @@ function openEmailDeliverabilitySheet() {
  * and 5000 always retain formatting and validations.
  */
 function setupEmailEventsTab_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDeliverabilitySpreadsheet_();
   if (!spreadsheet) return null;
 
   let sheet = spreadsheet.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
@@ -489,7 +499,7 @@ function setupEmailEventsTab_(ss) {
  * automatically upgrades legacy $1000-capped sheets while preserving B3/D3 filters.
  */
 function ensureDeliverabilityDashboardCurrent_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDeliverabilitySpreadsheet_();
   if (!spreadsheet) return null;
 
   const dash = spreadsheet.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
@@ -535,7 +545,7 @@ function ensureDeliverabilityDashboardCurrent_(ss) {
  * Count Reconciliation section (Rows 82-89), and 3 embedded charts.
  */
 function setupEmailDeliverabilityDashboardTab_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDeliverabilitySpreadsheet_();
   if (!spreadsheet) return null;
 
   let sheet = spreadsheet.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
@@ -955,7 +965,7 @@ function setupEmailDeliverabilityDashboardTab_(ss) {
  * Auto-upgrades legacy $1000-capped sheets unless options.skipUpgradeCheck is true.
  */
 function refreshDeliverabilityFilterDropdowns_(ss, extraClient, extraCampaign, options) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDeliverabilitySpreadsheet_();
   if (!spreadsheet) return;
 
   const opts = options || {};
@@ -1032,7 +1042,7 @@ function refreshDeliverabilityFilterDropdowns_(ss, extraClient, extraCampaign, o
  * while guaranteeing values exist in the dropdown validation list.
  */
 function syncDeliverabilityTabFilters_(ss, clientFilter, campaignFilter) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getDeliverabilitySpreadsheet_();
   if (!spreadsheet) return;
   const dash = spreadsheet.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
   if (!dash) return;
@@ -1055,7 +1065,7 @@ function syncDeliverabilityTabFilters_(ss, clientFilter, campaignFilter) {
  * EmailEvents directly using the existing Client / Owner and Campaign filters.
  */
 function queryEmailDeliverabilityMetrics(clientFilter, campaignFilter) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getDeliverabilitySpreadsheet_();
   if (!ss) {
     return { success: false, error: 'Spreadsheet not accessible.' };
   }
@@ -1149,6 +1159,345 @@ function queryEmailDeliverabilityMetrics(clientFilter, campaignFilter) {
   }
 
   return result;
+}
+
+/**
+ * Comprehensive read-only Deliverability & Reconciliation payload for Growth Signal.
+ * Computes non-mutating JS reconciliation for the requested (clientFilter, campaignFilter)
+ * AND reads live Master Sheet Email Deliverability reconciliation (B3/D3/D84:D89/E89)
+ * without mutating sheet filters or storing blobs in PropertiesService.
+ */
+function getDeliverabilityOverviewAndEvents_(ssOverride, clientFilter, campaignFilter, options) {
+  const ss = ssOverride || getDeliverabilitySpreadsheet_();
+  if (!ss) {
+    return { success: false, error: 'Master spreadsheet not accessible.' };
+  }
+
+  const opts = options || {};
+  const cleanClient = String(clientFilter || '').trim();
+  const cleanCamp = String(campaignFilter || '').trim();
+  const matchAllClients = (!cleanClient || cleanClient === 'All Clients' || cleanClient === '__ALL__');
+  const matchAllCampaigns = (!cleanCamp || cleanCamp === 'All Campaigns' || cleanCamp === '__NEW_CAMPAIGN__' || cleanCamp === '__ALL__');
+  const eventTypeFilter = String(opts.eventType || '').trim().toLowerCase();
+  const searchFilter = String(opts.search || '').trim().toLowerCase();
+  const page = Math.max(1, parseInt(opts.page, 10) || 1);
+  const pageSize = Math.max(10, Math.min(200, parseInt(opts.pageSize, 10) || 25));
+  const tz = (typeof ss.getSpreadsheetTimeZone === 'function')
+    ? ss.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+
+  const metrics = queryEmailDeliverabilityMetrics(
+    matchAllClients ? 'All Clients' : cleanClient,
+    matchAllCampaigns ? 'All Campaigns' : cleanCamp
+  );
+
+  // 1. Read live Master Sheet Email Deliverability reconciliation snapshot (read-only)
+  const delivDash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
+  let sheetRecon = {
+    initialized: false,
+    clientFilter: 'All Clients',
+    campaignFilter: 'All Campaigns',
+    latestEvent: '',
+    lastPopulatedRow: 1,
+    totalEventsAllScopes: 0,
+    scopedEvents: 0,
+    reportKpiTotal: 0,
+    campaignTableTotal: 0,
+    status: 'NOT_INITIALIZED',
+    note: 'Email Deliverability tab not initialized yet.'
+  };
+  if (delivDash) {
+    const d89Raw = String(delivDash.getRange('D89').getDisplayValue() || '').trim();
+    sheetRecon = {
+      initialized: true,
+      clientFilter: String(delivDash.getRange('B3').getDisplayValue() || 'All Clients').trim(),
+      campaignFilter: String(delivDash.getRange('D3').getDisplayValue() || 'All Campaigns').trim(),
+      latestEvent: String(delivDash.getRange('I1').getDisplayValue() || '').trim(),
+      lastPopulatedRow: Number(delivDash.getRange('D84').getValue()) || 1,
+      totalEventsAllScopes: Number(delivDash.getRange('D85').getValue()) || 0,
+      scopedEvents: Number(delivDash.getRange('D86').getValue()) || 0,
+      reportKpiTotal: Number(delivDash.getRange('D87').getValue()) || 0,
+      campaignTableTotal: Number(delivDash.getRange('D88').getValue()) || 0,
+      status: d89Raw || 'UNKNOWN',
+      note: String(delivDash.getRange('E89').getDisplayValue() || '').trim()
+    };
+  }
+
+  const eventsSheet = ss.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
+  if (!eventsSheet || eventsSheet.getLastRow() <= 1) {
+    return {
+      success: true,
+      metrics: metrics,
+      sheetReconciliation: sheetRecon,
+      scopedReconciliation: {
+        status: 'RECONCILED',
+        scopedEventsTotal: 0,
+        reportKpiTotal: 0,
+        campaignComparisonTotal: 0,
+        campaignComparisonTop15Total: 0,
+        campaignsOverflowed15: false,
+        diagnostics: []
+      },
+      campaignComparison: [],
+      smtpDistribution: [],
+      dailyVolume: [],
+      replyBreakdown: { ooo: 0, actionNeeded: 0, deferred: 0, referral: 0, notInterested: 0, optOut: 0, other: 0 },
+      eventsPage: { totalRows: 0, page: 1, pageSize: pageSize, totalPages: 1, rows: [] }
+    };
+  }
+
+  // Fallback client lookup from Campaigns if any EmailEvents row lacks client_id
+  const campClientFallback = {};
+  const campSheet = ss.getSheetByName('Campaigns');
+  if (campSheet && campSheet.getLastRow() > 1) {
+    const cRows = campSheet.getRange(2, 1, campSheet.getLastRow() - 1, 3).getValues();
+    cRows.forEach(function(cr) {
+      const cid = String(cr[0] || '').trim();
+      const dept = String(cr[2] || '').trim();
+      if (cid && dept) campClientFallback[cid] = dept;
+    });
+  }
+
+  const rawRows = eventsSheet.getRange(2, 1, eventsSheet.getLastRow() - 1, EMAIL_EVENTS_HEADERS.length).getValues();
+  const byCampaign = {};
+  const smtpMap = {};
+  const dailyMap = {};
+  const replyBreakdown = { ooo: 0, actionNeeded: 0, deferred: 0, referral: 0, notInterested: 0, optOut: 0, other: 0 };
+  const filteredEventRows = [];
+
+  let scopedEventsTotal = 0;
+  let blankClientCount = 0;
+  let blankCampaignCount = 0;
+  let missingBounceTypeCount = 0;
+  let unknownEventTypeCount = 0;
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const r = rawRows[i];
+    const eId = String(r[0] || '').trim();
+    const rClient = String(r[1] || '').trim();
+    const rCamp = String(r[2] || '').trim();
+    const rProv = String(r[3] || '').trim();
+    const rMsgId = String(r[4] || '').trim();
+    const rType = String(r[5] || '').trim();
+    const rDate = r[6];
+    const rRecip = String(r[7] || '').trim();
+    const rSmtp = String(r[8] || '').trim();
+    const rBounce = String(r[9] || '').trim();
+    const rReason = String(r[10] || '').trim();
+
+    if (!eId && !rType && !rRecip) continue;
+    if (!matchAllClients && rClient.toLowerCase() !== cleanClient.toLowerCase()) continue;
+    if (!matchAllCampaigns && rCamp.toLowerCase() !== cleanCamp.toLowerCase()) continue;
+
+    if (eId) scopedEventsTotal++;
+    if (!rClient) blankClientCount++;
+    if (!rCamp) blankCampaignCount++;
+
+    const dateObj = (rDate instanceof Date) ? rDate : (rDate ? new Date(rDate) : null);
+    const hasValidDate = Boolean(dateObj && !isNaN(dateObj.getTime()));
+    const dateTimeIso = hasValidDate ? Utilities.formatDate(dateObj, tz, 'yyyy-MM-dd HH:mm:ss') : String(rDate || '');
+    const dateOnlyIso = hasValidDate ? Utilities.formatDate(dateObj, tz, 'yyyy-MM-dd') : '';
+
+    if (rCamp) {
+      if (!byCampaign[rCamp]) {
+        byCampaign[rCamp] = {
+          campaignId: rCamp,
+          client: rClient || campClientFallback[rCamp] || '',
+          sent: 0,
+          delivered: 0,
+          hardBounces: 0,
+          softBounces: 0,
+          replied: 0
+        };
+      }
+      if (rType === 'Sent') byCampaign[rCamp].sent++;
+      else if (rType === 'Delivered') byCampaign[rCamp].delivered++;
+      else if (rType === 'Replied') byCampaign[rCamp].replied++;
+      else if (rType === 'Bounced') {
+        if (rBounce.toLowerCase() === 'hard') byCampaign[rCamp].hardBounces++;
+        else if (rBounce.toLowerCase() === 'soft') byCampaign[rCamp].softBounces++;
+        else missingBounceTypeCount++;
+      } else {
+        unknownEventTypeCount++;
+      }
+    } else if (rType === 'Bounced' && rBounce.toLowerCase() !== 'hard' && rBounce.toLowerCase() !== 'soft') {
+      missingBounceTypeCount++;
+    }
+
+    if (rType === 'Bounced') {
+      const codeKey = rSmtp || 'UNKNOWN';
+      if (!smtpMap[codeKey]) {
+        smtpMap[codeKey] = {
+          smtpCode: codeKey,
+          count: 0,
+          bounceType: rBounce || 'Soft',
+          sampleReason: rReason
+        };
+      }
+      smtpMap[codeKey].count++;
+      if (!smtpMap[codeKey].sampleReason && rReason) smtpMap[codeKey].sampleReason = rReason;
+    }
+
+    if (rType === 'Replied') {
+      const rLow = rReason.toLowerCase();
+      if (rLow.indexOf('opt-out/unsubscribe') >= 0 || rLow.indexOf('opt-out reply') >= 0) replyBreakdown.optOut++;
+      else if (rLow.indexOf('[auto-reply / ooo]') >= 0 || rLow.indexOf('out of office') >= 0) replyBreakdown.ooo++;
+      else if (rLow.indexOf('[not interested]') >= 0) replyBreakdown.notInterested++;
+      else if (rLow.indexOf('[referral]') >= 0) replyBreakdown.referral++;
+      else if (rLow.indexOf('[deferred]') >= 0) replyBreakdown.deferred++;
+      else if (rLow.indexOf('[action needed]') >= 0) replyBreakdown.actionNeeded++;
+      else replyBreakdown.other++;
+    }
+
+    if (dateOnlyIso) {
+      if (!dailyMap[dateOnlyIso]) {
+        dailyMap[dateOnlyIso] = { date: dateOnlyIso, sent: 0, delivered: 0, bounced: 0, replied: 0 };
+      }
+      if (rType === 'Sent') dailyMap[dateOnlyIso].sent++;
+      else if (rType === 'Delivered') dailyMap[dateOnlyIso].delivered++;
+      else if (rType === 'Bounced') dailyMap[dateOnlyIso].bounced++;
+      else if (rType === 'Replied') dailyMap[dateOnlyIso].replied++;
+    }
+
+    const matchesType = !eventTypeFilter || rType.toLowerCase() === eventTypeFilter;
+    const matchesSearch = !searchFilter ||
+      rRecip.toLowerCase().indexOf(searchFilter) >= 0 ||
+      rCamp.toLowerCase().indexOf(searchFilter) >= 0 ||
+      rReason.toLowerCase().indexOf(searchFilter) >= 0 ||
+      rSmtp.toLowerCase().indexOf(searchFilter) >= 0 ||
+      eId.toLowerCase().indexOf(searchFilter) >= 0;
+
+    if (matchesType && matchesSearch) {
+      filteredEventRows.push({
+        eventId: eId,
+        clientId: rClient,
+        campaignId: rCamp,
+        provider: rProv,
+        providerMessageId: rMsgId,
+        eventType: rType,
+        eventDate: dateTimeIso,
+        _tsMs: hasValidDate ? dateObj.getTime() : 0,
+        recipient: rRecip,
+        smtpCode: rSmtp,
+        bounceType: rBounce,
+        reason: rReason
+      });
+    }
+  }
+
+  const campaignComparison = Object.keys(byCampaign).sort().map(function(cid) {
+    const c = byCampaign[cid];
+    const bSum = c.hardBounces + c.softBounces;
+    return {
+      campaignId: c.campaignId,
+      client: c.client,
+      sent: c.sent,
+      delivered: c.delivered,
+      hardBounces: c.hardBounces,
+      softBounces: c.softBounces,
+      replied: c.replied,
+      deliveryRate: c.sent > 0 ? (c.delivered / c.sent) : 0,
+      bounceRate: c.sent > 0 ? (bSum / c.sent) : 0,
+      replyRate: c.delivered > 0 ? (c.replied / c.delivered) : (c.sent > 0 ? (c.replied / c.sent) : 0)
+    };
+  });
+
+  const totalBouncesInScope = metrics.hardBounces + metrics.softBounces;
+  const smtpDistribution = Object.keys(smtpMap)
+    .map(function(k) {
+      const s = smtpMap[k];
+      return {
+        smtpCode: s.smtpCode,
+        count: s.count,
+        bounceType: s.bounceType,
+        pct: totalBouncesInScope > 0 ? (s.count / totalBouncesInScope) : 0,
+        sampleReason: s.sampleReason
+      };
+    })
+    .sort(function(a, b) { return b.count - a.count; })
+    .slice(0, 15);
+
+  const dailyVolume = Object.keys(dailyMap)
+    .sort()
+    .slice(-30)
+    .map(function(d) { return dailyMap[d]; });
+
+  const reportKpiTotal = metrics.sent + metrics.delivered + metrics.hardBounces + metrics.softBounces + metrics.replied;
+  const campaignComparisonTotal = campaignComparison.reduce(function(acc, c) {
+    return acc + c.sent + c.delivered + c.hardBounces + c.softBounces + c.replied;
+  }, 0);
+  const campaignComparisonTop15Total = campaignComparison.slice(0, 15).reduce(function(acc, c) {
+    return acc + c.sent + c.delivered + c.hardBounces + c.softBounces + c.replied;
+  }, 0);
+  const campaignsOverflowed15 = campaignComparison.length > 15;
+
+  const diagnostics = [];
+  if (scopedEventsTotal !== reportKpiTotal) {
+    diagnostics.push('Scoped EmailEvents (' + scopedEventsTotal + ') != Report KPI sum (' + reportKpiTotal + ').');
+  }
+  if (reportKpiTotal !== campaignComparisonTotal) {
+    diagnostics.push('Report KPI sum (' + reportKpiTotal + ') != Campaign breakdown (' + campaignComparisonTotal + ').');
+  }
+  if (campaignsOverflowed15) {
+    diagnostics.push(campaignComparison.length + ' campaigns in scope exceed the 15-row Campaign Comparison table limit on Email Deliverability (B15:F29).');
+  }
+  if (blankClientCount > 0) diagnostics.push(blankClientCount + ' event row(s) missing client_id.');
+  if (blankCampaignCount > 0) diagnostics.push(blankCampaignCount + ' event row(s) missing campaign_id.');
+  if (missingBounceTypeCount > 0) diagnostics.push(missingBounceTypeCount + ' Bounced event(s) missing Hard/Soft bounce_type.');
+  if (unknownEventTypeCount > 0) diagnostics.push(unknownEventTypeCount + ' event row(s) have unrecognized event_type.');
+
+  const scopedReconStatus = (
+    scopedEventsTotal === reportKpiTotal &&
+    reportKpiTotal === campaignComparisonTotal &&
+    !campaignsOverflowed15
+  ) ? 'RECONCILED' : 'MISMATCH';
+
+  filteredEventRows.sort(function(a, b) { return b._tsMs - a._tsMs; });
+  const totalFiltered = filteredEventRows.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const startIdx = (safePage - 1) * pageSize;
+  const pageRows = filteredEventRows.slice(startIdx, startIdx + pageSize).map(function(row) {
+    return {
+      eventId: row.eventId,
+      clientId: row.clientId,
+      campaignId: row.campaignId,
+      provider: row.provider,
+      providerMessageId: row.providerMessageId,
+      eventType: row.eventType,
+      eventDate: row.eventDate,
+      recipient: row.recipient,
+      smtpCode: row.smtpCode,
+      bounceType: row.bounceType,
+      reason: row.reason
+    };
+  });
+
+  return {
+    success: true,
+    metrics: metrics,
+    sheetReconciliation: sheetRecon,
+    scopedReconciliation: {
+      status: scopedReconStatus,
+      scopedEventsTotal: scopedEventsTotal,
+      reportKpiTotal: reportKpiTotal,
+      campaignComparisonTotal: campaignComparisonTotal,
+      campaignComparisonTop15Total: campaignComparisonTop15Total,
+      campaignsOverflowed15: campaignsOverflowed15,
+      diagnostics: diagnostics
+    },
+    campaignComparison: campaignComparison,
+    smtpDistribution: smtpDistribution,
+    dailyVolume: dailyVolume,
+    replyBreakdown: replyBreakdown,
+    eventsPage: {
+      totalRows: totalFiltered,
+      page: safePage,
+      pageSize: pageSize,
+      totalPages: totalPages,
+      rows: pageRows
+    }
+  };
 }
 
 /**
@@ -2126,7 +2475,7 @@ function syncQueueWithOptOutSuppressions_(ss, optOutMap) {
  */
 function recordEmailEvent_(eventObj, spreadsheet) {
   if (!eventObj) return false;
-  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = spreadsheet || getDeliverabilitySpreadsheet_();
   if (!ss) return false;
 
   const lock = LockService.getScriptLock();
@@ -2237,6 +2586,44 @@ function installDeliverabilitySyncTrigger() {
 }
 
 /**
+ * Headless trigger toggle for Growth Signal Automation Monitor (installs or removes
+ * hourly syncEmailDeliverabilityEvents trigger without calling getUi()).
+ */
+function toggleDeliverabilityHourlyTrigger(enabled) {
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+
+  const wantEnabled = Boolean(enabled);
+  const triggers = ScriptApp.getProjectTriggers();
+  let foundCount = 0;
+
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'syncEmailDeliverabilityEvents') {
+      foundCount++;
+      if (!wantEnabled) {
+        ScriptApp.deleteTrigger(triggers[i]);
+      }
+    }
+  }
+
+  if (wantEnabled && foundCount === 0) {
+    ScriptApp.newTrigger('syncEmailDeliverabilityEvents')
+      .timeBased()
+      .everyHours(1)
+      .create();
+  }
+
+  return {
+    success: true,
+    hourlySyncActive: wantEnabled,
+    message: wantEnabled
+      ? (foundCount > 0 ? 'Hourly Deliverability Sync trigger is already active.' : 'Hourly Deliverability Sync trigger enabled.')
+      : 'Hourly Deliverability Sync trigger disabled.'
+  };
+}
+
+/**
  * Menu & Time-Trigger Entry Point (syncs all active non-archived clients;
  * shows summary dialog when run interactively from menu).
  */
@@ -2248,7 +2635,7 @@ function syncEmailDeliverabilityEvents() {
  * Silent Sidebar Entry Point (never blocks ControlPanel.html with a modal ui.alert).
  */
 function syncEmailDeliverabilityFromSidebar(clientFilter, campaignFilter) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getDeliverabilitySpreadsheet_();
   let resolvedClient = (clientFilter !== undefined && clientFilter !== null) ? String(clientFilter).trim() : '';
   let resolvedCamp = (campaignFilter !== undefined && campaignFilter !== null) ? String(campaignFilter).trim() : '';
 
@@ -2300,7 +2687,7 @@ function runEmailDeliverabilitySync_(silentMode, options) {
     try { ui = SpreadsheetApp.getUi(); } catch (e) {}
   }
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getDeliverabilitySpreadsheet_();
   if (!ss) return { success: false, message: 'No active spreadsheet found.' };
 
   // PHASE 1: Acquire lightweight sync lease under sub-second ScriptLock
@@ -2876,7 +3263,10 @@ function runEmailDeliverabilitySync_(silentMode, options) {
       hasWarnings: clientNotes.length > 0,
       addedCount: addedCount,
       promotedCount: promotedCount,
+      sequenceUpdatedCount: _postLockSeqUpdated || 0,
+      actionRepliesCount: newlyActionReplies.length,
       autoSuppressedCount: totalAutoSuppressed,
+      autoSuppressedBounces: autoSuppressedBounces,
       autoSuppressedOptOuts: autoSuppressedOptOuts,
       queueSuppressedUpdated: totalQueueSuppressedUpdated,
       targetsChecked: mailboxTargets.length,
@@ -4369,7 +4759,7 @@ function buildEmailEventsOver1000TestFixture_(clientName, campaignId, totalEvent
  * filters to the test client/campaign so values beyond row 1000 can be inspected.
  */
 function seedDeliverabilityOver1000Fixture(totalEventCount) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getDeliverabilitySpreadsheet_();
   if (!ss) throw new Error('No active spreadsheet found.');
 
   cleanupDeliverabilityOver1000Fixture();
@@ -4402,7 +4792,7 @@ function seedDeliverabilityOver1000Fixture(totalEventCount) {
  * Removes all rows added by seedDeliverabilityOver1000Fixture() and restores filters.
  */
 function cleanupDeliverabilityOver1000Fixture(restoreClient, restoreCampaign) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getDeliverabilitySpreadsheet_();
   if (!ss) return 0;
 
   const eventsSheet = ss.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
@@ -4449,7 +4839,7 @@ function cleanupDeliverabilityOver1000Fixture(restoreClient, restoreCampaign) {
  * Pass keepFixture = true only if you want to leave the 1,020 test rows in the sheet.
  */
 function testDeliverabilityBeyondRow1000(keepFixture) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getDeliverabilitySpreadsheet_();
   if (!ss) throw new Error('No active spreadsheet found.');
 
   const existingDash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);

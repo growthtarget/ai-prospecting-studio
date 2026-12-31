@@ -41,6 +41,16 @@ const OUTREACH_PERSISTED_GUARDS_PROP_KEY_ = 'OUTREACH_PERSISTED_DISPATCH_GUARDS'
 const OUTREACH_MAX_BATCH_RUNTIME_MS_ = 260000; // ~4.3 min graceful cutoff leaving safe headroom before 6-min Apps Script limit
 const EMAIL_VERIFICATION_TTL_DAYS_DEFAULT_ = 90; // Verification validity window (90 days)
 
+function getSenderSpreadsheet_() {
+  if (typeof getMasterSpreadsheet_ === 'function') {
+    return getMasterSpreadsheet_();
+  }
+  if (typeof getStudioSpreadsheet_ === 'function') {
+    return getStudioSpreadsheet_();
+  }
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+}
+
 /**
  * Universal sender: Dispatches outreach for the Active Campaign based on its configured provider.
  */
@@ -61,6 +71,117 @@ function createGmailDraftsForApprovedProspects() {
   createDueFollowUpDrafts_({
     showEmptyAlert: !hasE1Activity,
     emptyFallbackMsg: (e1Res && e1Res.noReady && e1Res.message) ? e1Res.message : ''
+  });
+}
+
+/**
+ * Headless Web App endpoint: Creates Email 1 safe drafts AND any due Email 2/3 follow-up drafts
+ * (always Drafts Only, never auto-sends).
+ */
+function runSafeDraftsForCampaign(campaignId) {
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const cid = String(campaignId || '').trim();
+  if (!cid) {
+    return { success: false, email1Count: 0, followUpCount: 0, totalCreated: 0, message: 'Campaign ID is required.' };
+  }
+
+  const e1Res = processOutreachQueue_(true, {
+    silent: true,
+    campaignId: cid,
+    suppressEmptyAlert: true
+  }) || { success: false, count: 0 };
+
+  const blockedEarly = Boolean(
+    !e1Res.success &&
+    !e1Res.noReady &&
+    Number(e1Res.count || 0) === 0 &&
+    Number(e1Res.failCount || 0) === 0 &&
+    Number(e1Res.ambiguousFailCount || 0) === 0
+  );
+  if (blockedEarly) {
+    return {
+      success: false,
+      campaignId: cid,
+      email1Count: 0,
+      followUpCount: 0,
+      totalCreated: 0,
+      message: e1Res.message || 'Outreach drafting could not start.'
+    };
+  }
+
+  const fuRes = createDueFollowUpDrafts_({
+    silent: true,
+    campaignId: cid
+  }) || { success: true, count: 0, failCount: 0 };
+
+  const e1Count = Number(e1Res.count) || 0;
+  const fuCount = Number(fuRes.count) || 0;
+  const totalCreated = e1Count + fuCount;
+  const parts = [];
+  if (e1Res.message && !e1Res.noReady) parts.push(e1Res.message);
+  if (fuCount > 0 || Number(fuRes.failCount || 0) > 0) {
+    if (fuRes.message) parts.push(fuRes.message);
+  }
+  if (parts.length === 0) {
+    parts.push('No Email 1 or follow-up drafts (Email 2/3) are ready or due today for "' + cid + '".');
+  }
+
+  return {
+    success: Boolean((e1Res.success || e1Res.noReady) && fuRes.success) || totalCreated > 0,
+    campaignId: cid,
+    email1Count: e1Count,
+    followUpCount: fuCount,
+    totalCreated: totalCreated,
+    email1FailCount: Number(e1Res.failCount) || 0,
+    followUpFailCount: Number(fuRes.failCount) || 0,
+    ambiguousFailCount: Number(e1Res.ambiguousFailCount) || 0,
+    pausedByLimitCount: Number(e1Res.pausedByLimitCount) || 0,
+    pausedVerificationCount: Number(e1Res.pausedVerificationCount) || 0,
+    stoppedByTimeBudgetCount: Number(e1Res.stoppedByTimeBudgetCount) || 0,
+    message: parts.join('\n\n')
+  };
+}
+
+/**
+ * Headless Web App endpoint for manual Live Direct Send / Sequencer push (Email 1 Queued rows only).
+ * Requires explicit confirmationPhrase === 'YES' and Active (non-Draft) campaign status.
+ */
+function runManualDirectSendForCampaign(campaignId, confirmationPhrase) {
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const cid = String(campaignId || '').trim();
+  if (!cid) {
+    return { success: false, count: 0, message: 'Campaign ID is required.' };
+  }
+  if (String(confirmationPhrase || '').trim().toUpperCase() !== 'YES') {
+    throw new Error('Live Direct Send requires explicit typed "YES" confirmation.');
+  }
+
+  const ss = getSenderSpreadsheet_();
+  if (!ss) throw new Error('Master spreadsheet not accessible.');
+
+  if (typeof assertCampaignRunnable_ === 'function') {
+    assertCampaignRunnable_(ss, cid, {
+      allowDraft: false,
+      actionLabel: 'Live Outreach Sending'
+    });
+  }
+
+  const senderCfg = getCampaignSenderSettings_(ss, cid);
+  const provStr = String(senderCfg.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
+  if (provStr.toLowerCase().indexOf('draft') >= 0) {
+    throw new Error(
+      'Campaign "' + cid + '" is configured for "' + provStr + '". ' +
+      'Use "Create Outreach Drafts" instead (or change Email Sender Provider to Direct Send in Config).'
+    );
+  }
+
+  return processOutreachQueue_(false, {
+    silent: true,
+    campaignId: cid
   });
 }
 
@@ -1189,7 +1310,7 @@ function processOutreachQueue_(forceDrafts, options) {
     return { success: false, count: 0, message: depMsg };
   }
 
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = getSenderSpreadsheet_();
   if (!spreadsheet) {
     Logger.log('Error: Active spreadsheet not accessible.');
     return { success: false, count: 0, message: 'Active spreadsheet not accessible.' };
@@ -2547,7 +2668,7 @@ function createDueFollowUpDrafts_(options) {
     return { success: false, count: 0, message: 'EmailDispatchers.js is not loaded.' };
   }
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getSenderSpreadsheet_();
   if (!ss) return { success: false, count: 0, message: 'Active spreadsheet not accessible.' };
 
   const activeCampaignId = String(
@@ -2824,4 +2945,464 @@ function createDueFollowUpDrafts_(options) {
   else Logger.log(msg);
 
   return { success: failCount === 0 || createdCount > 0, count: createdCount, failCount: failCount, message: msg };
+}
+
+function addSenderBusinessDaysIso_(baseDate, businessDays, ss) {
+  if (typeof addBusinessDaysIso_ === 'function') {
+    return addBusinessDaysIso_(baseDate, businessDays, ss);
+  }
+  const d = (baseDate instanceof Date && !isNaN(baseDate.getTime())) ? new Date(baseDate.getTime()) : new Date();
+  let remaining = Math.max(0, Math.floor(Number(businessDays) || 0));
+  while (remaining > 0) {
+    d.setDate(d.getDate() + 1);
+    const day = d.getDay();
+    if (day !== 0 && day !== 6) remaining--;
+  }
+  const tz = (ss && typeof ss.getSpreadsheetTimeZone === 'function')
+    ? ss.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
+  return Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+}
+
+/**
+ * Read-only Outreach & Sequence Readiness snapshot for Growth Signal Outreach screen.
+ * Uses buildOutreachQueueSnapshot_(..., false) with zero sheet writes.
+ */
+function getOutreachQueueReadiness_(ssOverride, campaignId) {
+  const ss = ssOverride || getSenderSpreadsheet_();
+  if (!ss) throw new Error('Master spreadsheet not accessible.');
+
+  const cid = String(campaignId || '').trim();
+  if (!cid) throw new Error('Campaign ID is required.');
+
+  const senderCfg = getCampaignSenderSettings_(ss, cid);
+  const clientName = senderCfg.clientName;
+  const provStr = String(senderCfg.emailSenderProvider || 'Workspace Gmail (Drafts Only)').trim();
+  const provLow = provStr.toLowerCase();
+  const isSequencerOrWebhook = (
+    provLow.indexOf('smartlead') >= 0 ||
+    provLow.indexOf('instantly') >= 0 ||
+    provLow.indexOf('webhook') >= 0 ||
+    provLow.indexOf('custom') >= 0
+  );
+  const isDirectSendChannel = provLow.indexOf('draft') < 0;
+
+  let hasCaslMailingAddress = false;
+  if (typeof getOptionalClientSenderProp_ === 'function') {
+    hasCaslMailingAddress = Boolean(
+      getOptionalClientSenderProp_(['CASL_MAILING_ADDRESS', 'COMPANY_MAILING_ADDRESS', 'MAILING_ADDRESS'], senderCfg, ss)
+    );
+  }
+
+  const emptyResult = {
+    success: true,
+    campaignId: cid,
+    clientName: clientName,
+    senderSettings: {
+      emailSenderProvider: provStr,
+      emailSenderEndpoint: senderCfg.emailSenderEndpoint || '',
+      senderName: senderCfg.senderName || '',
+      senderTitle: senderCfg.senderTitle || '',
+      senderCompany: senderCfg.senderCompany || '',
+      senderEmail: senderCfg.senderEmail || '',
+      replyToEmail: senderCfg.replyToEmail || senderCfg.senderEmail || '',
+      isDirectSendChannel: isDirectSendChannel,
+      isSequencerOrWebhook: isSequencerOrWebhook,
+      hasCaslMailingAddress: hasCaslMailingAddress
+    },
+    dailySendLimit: getClientDailySendLimit_(ss, clientName),
+    dailySendsUsedToday: 0,
+    email1ReadyCount: 0,
+    dueEmail2Count: 0,
+    dueEmail3Count: 0,
+    dueFollowUpsCount: 0,
+    dueFollowUpPausedVerificationCount: 0,
+    pausedVerificationCount: 0,
+    blockedSuppressedCount: 0,
+    duplicateBlockedCount: 0,
+    blockedUncertainCount: 0,
+    draftFailedCount: 0,
+    ambiguousHolds: [],
+    sequenceStatusCounts: {}
+  };
+
+  const sheet = ss.getSheetByName('Prospect Review Queue');
+  if (!sheet || sheet.getLastRow() < 2) {
+    emptyResult.dailySendsUsedToday = countClientSendsToday_(ss, clientName, [], -1, -1, -1, -1, loadOutreachPersistedGuards_());
+    return emptyResult;
+  }
+
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+    return String(h || '').trim();
+  });
+  const cols = mapSenderQueueColumns_(headers);
+  const cidLow = cid.toLowerCase();
+
+  const snapshot = buildOutreachQueueSnapshot_(ss, sheet, cols, cidLow, false, clientName);
+  const allData = snapshot.data || [];
+  const persistedGuards = snapshot.persistedGuards || {};
+  const tz = (ss && typeof ss.getSpreadsheetTimeZone === 'function') ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
+  const todayIso = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  const maxEmails = (typeof APP_CONFIG !== 'undefined' && Number(APP_CONFIG.sequenceMaxEmails) > 0)
+    ? Number(APP_CONFIG.sequenceMaxEmails)
+    : 3;
+
+  const suppressionRules = loadSenderSuppressionRules_(ss, clientName);
+  const rolePrefixes = ['info@', 'support@', 'sales@', 'admin@', 'billing@', 'contact@', 'help@', 'office@', 'jobs@', 'careers@'];
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  let dueEmail2Count = 0;
+  let dueEmail3Count = 0;
+  let dueFollowUpPausedVerificationCount = 0;
+  let draftFailedCount = 0;
+  const ambiguousHolds = [];
+  const sequenceStatusCounts = {};
+  const seenHoldDedup = {};
+
+  for (let i = 0; i < allData.length; i++) {
+    const row = allData[i];
+    const rowNum = i + 2;
+    const rowCid = cols.campIdCol >= 0 ? String(row[cols.campIdCol] || '').trim() : '';
+    if (rowCid.toLowerCase() !== cidLow) continue;
+
+    const email = cols.emailCol >= 0 ? String(row[cols.emailCol] || '').trim() : '';
+    const emailLow = email.toLowerCase();
+    const dedupKey = cidLow + '::' + emailLow;
+    const sendStatus = cols.sendStatusCol >= 0 ? String(row[cols.sendStatusCol] || '').trim() : '';
+    const sendStatusLow = sendStatus.toLowerCase();
+    const sendError = cols.sendErrorCol >= 0 ? String(row[cols.sendErrorCol] || '').trim() : '';
+    const seqStatus = cols.seqStatusCol >= 0 ? String(row[cols.seqStatusCol] || '').trim() : '';
+    const guard = persistedGuards[dedupKey] || null;
+
+    if (seqStatus) {
+      sequenceStatusCounts[seqStatus] = (sequenceStatusCounts[seqStatus] || 0) + 1;
+    }
+
+    if (sendStatusLow === 'draft failed') {
+      draftFailedCount++;
+    }
+
+    const hasUncertainErr = isBlockedUncertainSendError_(sendError);
+    const hasUncertainGuard = Boolean(guard && guard.status === 'Uncertain');
+    if (hasUncertainErr || hasUncertainGuard || sendStatusLow === 'draft failed') {
+      seenHoldDedup[dedupKey] = true;
+      ambiguousHolds.push({
+        rowIndex: rowNum,
+        rowKey: 'ROW-' + rowNum,
+        campaignId: rowCid,
+        leadName: cols.leadNameCol >= 0 ? String(row[cols.leadNameCol] || '').trim() : '',
+        companyName: cols.companyCol >= 0 ? String(row[cols.companyCol] || '').trim() : '',
+        email: email,
+        sendStatus: sendStatus || 'Queued',
+        sendError: sendError,
+        threadMsgId: cols.threadMsgIdCol >= 0 ? String(row[cols.threadMsgIdCol] || '').trim() : '',
+        draftCreatedAt: cols.draftCreatedAtCol >= 0 ? String(row[cols.draftCreatedAtCol] || '').trim() : '',
+        sentAt: cols.sentAtCol >= 0 ? String(row[cols.sentAtCol] || '').trim() : '',
+        isDoNotAutoRetry: hasUncertainErr || hasUncertainGuard,
+        hasPersistedGuard: Boolean(guard)
+      });
+    }
+
+    if (!isSequencerOrWebhook && sendStatusLow === 'sent' && cols.seqStepCol >= 0 && cols.seqStatusCol >= 0 && cols.nextDueCol >= 0) {
+      const currStep = parseInt(row[cols.seqStepCol], 10) || 0;
+      const seqStLow = seqStatus.toLowerCase();
+      if (currStep >= 1 && currStep < maxEmails &&
+          (seqStLow === 'active (next due)' || seqStLow === 'paused (out of office)')) {
+        const dueIso = formatSenderDateOnlyIso_(row[cols.nextDueCol], ss);
+        if (dueIso && dueIso <= todayIso) {
+          const emailDom = emailLow.indexOf('@') >= 0 ? emailLow.split('@')[1] : '';
+          const revLow = cols.reviewStatusCol >= 0 ? String(row[cols.reviewStatusCol] || '').trim().toLowerCase() : '';
+          const apprLow = cols.humanApprCol >= 0 ? String(row[cols.humanApprCol] || '').trim().toLowerCase() : '';
+          const compLow = cols.complianceCol >= 0 ? String(row[cols.complianceCol] || '').trim().toLowerCase() : '';
+          const suppLow = cols.suppressionCol >= 0 ? String(row[cols.suppressionCol] || '').trim().toLowerCase() : '';
+          const verifLow = cols.verifStatusCol >= 0 ? String(row[cols.verifStatusCol] || '').trim().toLowerCase() : '';
+          const verifDateRaw = cols.verifDateCol >= 0 ? row[cols.verifDateCol] : null;
+
+          const notBlocked = (
+            revLow !== 'rejected' &&
+            apprLow.indexOf('rejected') !== 0 &&
+            compLow.indexOf('failed') < 0 &&
+            suppLow.indexOf('blocked') < 0 &&
+            emailRegex.test(emailLow) &&
+            !rolePrefixes.some(function(p) { return emailLow.indexOf(p) === 0; }) &&
+            !suppressionRules.emails[emailLow] &&
+            !(emailDom && suppressionRules.domains[emailDom]) &&
+            Boolean(verifLow && verifLow !== 'unverified' && verifLow !== 'invalid')
+          );
+          if (notBlocked) {
+            if (isEmailVerificationExpired_(verifDateRaw, EMAIL_VERIFICATION_TTL_DAYS_DEFAULT_)) {
+              dueFollowUpPausedVerificationCount++;
+            } else if (currStep + 1 === 2) {
+              dueEmail2Count++;
+            } else if (currStep + 1 === 3) {
+              dueEmail3Count++;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (let gk in persistedGuards) {
+    if (seenHoldDedup[gk]) continue;
+    const g = persistedGuards[gk];
+    if (!g || String(g.campaignId || '').trim().toLowerCase() !== cidLow) continue;
+    if (g.status === 'Uncertain') {
+      ambiguousHolds.push({
+        rowIndex: 0,
+        rowKey: gk,
+        campaignId: cid,
+        leadName: '',
+        companyName: '',
+        email: g.email || '',
+        sendStatus: 'Uncertain (Property Guard)',
+        sendError: 'DO NOT AUTO-RETRY: Persisted guard (' + (g.mode || 'Unknown') + (g.dateIso ? ', ' + g.dateIso : '') + ')',
+        threadMsgId: '',
+        draftCreatedAt: '',
+        sentAt: '',
+        isDoNotAutoRetry: true,
+        hasPersistedGuard: true
+      });
+    }
+  }
+
+  const dailySendsUsedToday = countClientSendsToday_(
+    ss,
+    clientName,
+    allData,
+    cols.campIdCol,
+    cols.emailCol,
+    cols.sendStatusCol,
+    cols.sentAtCol,
+    persistedGuards
+  );
+
+  return {
+    success: true,
+    campaignId: cid,
+    clientName: clientName,
+    senderSettings: emptyResult.senderSettings,
+    dailySendLimit: emptyResult.dailySendLimit,
+    dailySendsUsedToday: dailySendsUsedToday,
+    email1ReadyCount: snapshot.queueToProcess.length,
+    dueEmail2Count: dueEmail2Count,
+    dueEmail3Count: dueEmail3Count,
+    dueFollowUpsCount: dueEmail2Count + dueEmail3Count,
+    dueFollowUpPausedVerificationCount: dueFollowUpPausedVerificationCount,
+    pausedVerificationCount: snapshot.pausedVerificationCount,
+    blockedSuppressedCount: snapshot.blockedSuppressedCount,
+    duplicateBlockedCount: snapshot.duplicateBlockedCount,
+    blockedUncertainCount: snapshot.blockedUncertainCount,
+    draftFailedCount: draftFailedCount,
+    ambiguousHolds: ambiguousHolds,
+    sequenceStatusCounts: sequenceStatusCounts
+  };
+}
+
+/**
+ * Operator-confirmed resolution for "DO NOT AUTO-RETRY:" / Uncertain / Draft Failed holds
+ * after checking the Sent/Drafts folder in the mailbox.
+ * - CONFIRM_ALREADY_SENT: marks Sent, stamps Sent At, arms AY:BB Step 1, clears guard, logs Sent to EmailEvents.
+ * - CONFIRM_NOT_SENT_REQUEUE: resets to Queued, clears Send Error & durable guard.
+ */
+function resolveAmbiguousOutreachHold(campaignId, prospectIdentifier, resolutionAction, operatorNote) {
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+
+  const cid = String(campaignId || '').trim();
+  const ident = String(prospectIdentifier || '').trim();
+  const action = String(resolutionAction || '').trim().toUpperCase();
+  const noteText = String(operatorNote || '').trim();
+
+  if (!cid || !ident) {
+    throw new Error('Campaign ID and prospect identifier are required.');
+  }
+  if (action !== 'CONFIRM_ALREADY_SENT' && action !== 'CONFIRM_NOT_SENT_REQUEUE') {
+    throw new Error('Invalid hold resolution action: "' + action + '".');
+  }
+
+  const ss = getSenderSpreadsheet_();
+  if (!ss) throw new Error('Master spreadsheet not accessible.');
+
+  if (typeof assertCampaignRunnable_ === 'function') {
+    assertCampaignRunnable_(ss, cid, { allowDraft: true, actionLabel: 'Outreach Hold Resolution' });
+  }
+  const senderCfg = getCampaignSenderSettings_(ss, cid);
+  const clientName = senderCfg.clientName;
+  const sheet = ss.getSheetByName('Prospect Review Queue');
+  if (!sheet || sheet.getLastRow() < 2) {
+    throw new Error('Prospect Review Queue has no rows.');
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('Spreadsheet lock busy. Please retry shortly.');
+  }
+
+  let inlineSentEventPayload = null;
+  let resolvedEmail = '';
+
+  try {
+    const activeLease = getOutreachBatchLease_();
+    if (activeLease && Number(activeLease.expiresAt) > Date.now()) {
+      throw new Error('Cannot resolve outreach hold while an Outreach batch is actively running (' + (activeLease.campaignId || 'active') + '). Wait for it to finish.');
+    }
+
+    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(function(h) {
+      return String(h || '').trim();
+    });
+    const cols = mapSenderQueueColumns_(headers);
+    const personaIdCol = findSenderHeaderCol_(headers, ['Persona ID']);
+    const cidLow = cid.toLowerCase();
+    const identLow = ident.toLowerCase();
+
+    const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
+    let targetRowIdx = -1;
+    let targetRowData = null;
+
+    for (let i = 0; i < rows.length; i++) {
+      const rCamp = cols.campIdCol >= 0 ? String(rows[i][cols.campIdCol] || '').trim().toLowerCase() : '';
+      if (rCamp !== cidLow) continue;
+
+      const rNum = i + 2;
+      const rEmail = cols.emailCol >= 0 ? String(rows[i][cols.emailCol] || '').trim().toLowerCase() : '';
+      const rPid = personaIdCol >= 0 ? String(rows[i][personaIdCol] || '').trim().toLowerCase() : '';
+      const rowKey = 'row-' + rNum;
+
+      if (identLow === rowKey || (rEmail && identLow === rEmail) || (rPid && identLow === rPid)) {
+        targetRowIdx = rNum;
+        targetRowData = rows[i];
+        resolvedEmail = rEmail;
+        break;
+      }
+    }
+
+    if (targetRowIdx < 2) {
+      // Fallback: clear an orphaned guard in Script Properties if no sheet row exists
+      const fallbackKey = identLow.indexOf('::') >= 0 ? identLow : (cidLow + '::' + identLow);
+      saveOutreachPersistedGuard_(fallbackKey, null);
+      return {
+        success: true,
+        campaignId: cid,
+        email: ident,
+        action: action,
+        message: 'Cleared persisted dispatch guard "' + fallbackKey + '" (no matching queue row found).'
+      };
+    }
+
+    const dedupKey = cidLow + '::' + resolvedEmail;
+    const inflight = getOutreachInflightReservation_();
+    if (inflight && String(inflight.key || '').trim().toLowerCase() === dedupKey) {
+      clearOutreachInflightReservation_();
+    }
+    saveOutreachPersistedGuard_(dedupKey, null);
+
+    const nowDate = new Date();
+    const nowIso = getStudioIsoTimestamp_(nowDate, ss);
+    const todayDateIso = nowIso.slice(0, 10);
+
+    if (action === 'CONFIRM_ALREADY_SENT') {
+      if (cols.sendStatusCol >= 0) writeSenderCellWithRetry_(sheet, targetRowIdx, cols.sendStatusCol, 'Sent');
+      if (cols.sentAtCol >= 0) writeSenderCellWithRetry_(sheet, targetRowIdx, cols.sentAtCol, nowIso, 'yyyy-mm-dd hh:mm:ss');
+      if (cols.sendErrorCol >= 0) writeSenderCellWithRetry_(sheet, targetRowIdx, cols.sendErrorCol, '');
+
+      const fu1Days = (typeof APP_CONFIG !== 'undefined' && Number(APP_CONFIG.followUp1WaitBusinessDays) > 0)
+        ? Number(APP_CONFIG.followUp1WaitBusinessDays)
+        : 5;
+      const dueIso = addSenderBusinessDaysIso_(nowDate, fu1Days, ss);
+      const currStep = cols.seqStepCol >= 0 ? (parseInt(targetRowData[cols.seqStepCol], 10) || 0) : 0;
+      const currSeqSt = cols.seqStatusCol >= 0 ? String(targetRowData[cols.seqStatusCol] || '').trim() : '';
+
+      if (cols.seqStepCol >= 0 && currStep === 0) {
+        writeSenderCellWithRetry_(sheet, targetRowIdx, cols.seqStepCol, 1, '0');
+      }
+      if (cols.seqStatusCol >= 0 && (!currSeqSt || currSeqSt === 'Draft Only (Awaiting Email 1)')) {
+        writeSenderCellWithRetry_(sheet, targetRowIdx, cols.seqStatusCol, 'Active (Next Due)');
+        if (cols.nextDueCol >= 0) {
+          writeSenderCellWithRetry_(sheet, targetRowIdx, cols.nextDueCol, dueIso, 'yyyy-mm-dd');
+        }
+        if (cols.seqNoteCol >= 0) {
+          writeSenderCellWithRetry_(
+            sheet,
+            targetRowIdx,
+            cols.seqNoteCol,
+            'Email 1 manually confirmed sent (' + todayDateIso + ') — Email 2 due ' + dueIso + ' (Drafts Only).'
+          );
+        }
+      }
+
+      const existingMsgId = cols.threadMsgIdCol >= 0 ? String(targetRowData[cols.threadMsgIdCol] || '').trim() : '';
+      const provStr = String(senderCfg.emailSenderProvider || '').toLowerCase();
+      const normalizedProv = (typeof isMicrosoft365Provider_ === 'function' && isMicrosoft365Provider_(provStr))
+        ? 'Microsoft 365'
+        : 'Gmail';
+
+      inlineSentEventPayload = {
+        client_id: clientName,
+        campaign_id: cid,
+        provider: normalizedProv,
+        provider_message_id: existingMsgId || ('manual-confirm-' + Utilities.getUuid().slice(0, 12)),
+        event_type: 'Sent',
+        event_date: nowIso,
+        recipient: resolvedEmail,
+        smtp_code: '250 2.0.0',
+        reason: 'Operator confirmed sent after ambiguous dispatch' + (noteText ? (': ' + noteText) : '')
+      };
+
+      logSenderExecutionEvent_(
+        ss,
+        cid,
+        'OUTREACH_HOLD_RESOLVED_SENT',
+        resolvedEmail,
+        'SUCCESS',
+        '[' + clientName + '] Operator confirmed Email 1 was sent in mailbox for row ' + targetRowIdx +
+          (noteText ? (' | Note: ' + noteText) : '')
+      );
+    } else {
+      if (cols.sendStatusCol >= 0) writeSenderCellWithRetry_(sheet, targetRowIdx, cols.sendStatusCol, 'Queued');
+      if (cols.sendErrorCol >= 0) writeSenderCellWithRetry_(sheet, targetRowIdx, cols.sendErrorCol, '');
+
+      logSenderExecutionEvent_(
+        ss,
+        cid,
+        'OUTREACH_HOLD_CLEARED_REQUEUED',
+        resolvedEmail,
+        'INFO',
+        '[' + clientName + '] Operator verified not sent in mailbox; cleared DO NOT AUTO-RETRY hold and re-queued row ' +
+          targetRowIdx + (noteText ? (' | Note: ' + noteText) : '')
+      );
+    }
+
+    SpreadsheetApp.flush();
+  } finally {
+    try { lock.releaseLock(); } catch (eRel) {}
+  }
+
+  if (inlineSentEventPayload && typeof recordEmailEvent_ === 'function') {
+    try {
+      recordEmailEvent_(inlineSentEventPayload, ss);
+    } catch (evtErr) {
+      Logger.log('EmailEvents inline Sent notice after hold resolution: ' + evtErr.message);
+    }
+  }
+
+  if (typeof updateDashboardForActiveCampaign === 'function' && typeof getStudioActiveCampaignId_ === 'function') {
+    try {
+      const activeId = getStudioActiveCampaignId_();
+      if (activeId && activeId.toLowerCase() === cid.toLowerCase()) {
+        updateDashboardForActiveCampaign(activeId);
+      }
+    } catch (eDash) {}
+  }
+
+  return {
+    success: true,
+    campaignId: cid,
+    email: resolvedEmail,
+    action: action,
+    message: action === 'CONFIRM_ALREADY_SENT'
+      ? ('Marked ' + resolvedEmail + ' as Sent, armed Email 2 follow-up schedule, and logged Sent event.')
+      : ('Cleared hold and re-queued ' + resolvedEmail + ' safely.')
+  };
 }

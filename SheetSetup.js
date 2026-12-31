@@ -28,8 +28,53 @@
  * ============================================================================
  */
 
+function getSetupSpreadsheet_() {
+  if (typeof getMasterSpreadsheet_ === 'function') {
+    return getMasterSpreadsheet_();
+  }
+  if (typeof getStudioSpreadsheet_ === 'function') {
+    return getStudioSpreadsheet_();
+  }
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+}
+
+function safeSetupToast_(ss, message, title, seconds) {
+  if (typeof safeToast_ === 'function') {
+    safeToast_(ss, message, title, seconds);
+    return;
+  }
+  try {
+    const target = ss || getSetupSpreadsheet_();
+    if (target && typeof target.toast === 'function') {
+      target.toast(String(message || ''), String(title || 'Growth Signal'), Number(seconds) || 5);
+    }
+  } catch (e) {}
+}
+
+/**
+ * Headless Web App wrapper to safely initialize/verify all 15 sheet formats & validations.
+ */
+function runHeadlessSheetsSetup() {
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('Spreadsheet is busy with another operation. Please retry shortly.');
+  }
+  try {
+    setupAllSheetsAndDropdowns();
+    return {
+      success: true,
+      message: 'All 15 tabs formatted, live Dashboard COUNTIFS applied, and dropdown validations verified.'
+    };
+  } finally {
+    try { lock.releaseLock(); } catch (eRel) {}
+  }
+}
+
 function setupAllSheetsAndDropdowns() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getSetupSpreadsheet_();
   if (!ss) return;
 
   // 1. Setup Dashboard if brand new (or upgrade/repair KPI & Rollup labels + live COUNTIFS formulas)
@@ -106,7 +151,7 @@ function setupAllSheetsAndDropdowns() {
   }
 
   SpreadsheetApp.flush();
-  ss.toast('All tabs formatted (live Dashboard COUNTIFS, trailing metadata/provenance cols, ISO dates, header notes & Execution Logs A:F), and dropdowns applied!', '✅ Setup Complete', 10);
+  safeSetupToast_(ss, 'All tabs formatted (live Dashboard COUNTIFS, trailing metadata/provenance cols, ISO dates, header notes & Execution Logs A:F), and dropdowns applied!', '✅ Setup Complete', 10);
   Logger.log('>>> ALL TABS & DROPDOWNS CONFIGURED SUCCESSFULLY <<<');
 }
 
@@ -116,7 +161,7 @@ function setupAllSheetsAndDropdowns() {
  * Only triggers full formatting if a required tab is missing.
  */
 function ensurePersonaMapperSheets_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const intel = spreadsheet.getSheetByName('Company Intelligence');
@@ -162,7 +207,7 @@ function ensurePersonaMapperSheets_(ss) {
  * Ensures Tab 14 is present and formatted to its canonical 6-column (A:F) layout.
  */
 function ensureCanonicalExecutionLogsSheet_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return null;
   setupExecutionLogsTab_(spreadsheet);
   return spreadsheet.getSheetByName('Execution Logs');
@@ -223,7 +268,7 @@ function normalizeSetupClientPrefix_(clientName) {
  * Never resurrects a client explicitly marked Inactive in Lists & Settings.
  */
 function getRegisteredClientsFromSettings_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   const clients = [];
   const seen = {};
   let hasAnyClientRow = false;
@@ -262,7 +307,7 @@ function getRegisteredClientsFromSettings_(ss) {
  * Returns Client - Account names explicitly marked Inactive in Tab 15 ("Lists & Settings").
  */
 function getInactiveClientsFromSettings_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   const inactive = [];
   const activeSet = {};
   const seenInactive = {};
@@ -302,7 +347,7 @@ function getInactiveClientsFromSettings_(ss) {
  * Preserves Client Scope (D), Reason / Source (E), and Date Added (F).
  */
 function sortListsAndSettingsTab_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const sheet = spreadsheet.getSheetByName('Lists & Settings');
@@ -407,7 +452,7 @@ function sortListsAndSettingsTab_(ss) {
  * followed by Inactive clients (so historical archived campaigns never show red errors).
  */
 function getAllClientsForCampaignsDropdown_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   const activeClients = getRegisteredClientsFromSettings_(spreadsheet);
   const inactiveClients = getInactiveClientsFromSettings_(spreadsheet);
   const combined = [];
@@ -432,7 +477,7 @@ function getAllClientsForCampaignsDropdown_(ss) {
  * (Filter B3/D3). Clears split rules before re-applying unified ranges.
  */
 function refreshClientDropdownValidations_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return [];
 
   const clientList = getRegisteredClientsFromSettings_(spreadsheet);
@@ -479,7 +524,7 @@ function refreshClientDropdownValidations_(ss) {
  * to "Growth Target" (for production/CMP-005) or "Pilot Acme" (for PILOT- campaigns).
  */
 function migrateLegacyClientNames_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const legacySet = {
@@ -818,7 +863,7 @@ function syncDashboardStandardLabels_(sheet) {
 }
 
 function setupDashboardTabIfEmpty_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const sheet = getOrCreateSheet(spreadsheet, 'Dashboard');
@@ -862,7 +907,7 @@ function setupDashboardTabIfEmpty_(ss) {
 }
 
 function setupHeaderOnlyTab_(ss, name, headers) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
   const sheet = getOrCreateSheet(spreadsheet, name);
   if (sheet.getLastRow() === 0 || sheet.getLastColumn() === 0) {
@@ -875,7 +920,7 @@ function setupHeaderOnlyTab_(ss, name, headers) {
  * Configures "Company Database" (10 Base Cols A:J + Trailing Col K "Persona Mapping Status").
  */
 function setupCompanyDatabaseTab_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const headers = [
@@ -896,7 +941,7 @@ function setupCompanyDatabaseTab_(ss) {
  * and migrates existing sheets safely by header name.
  */
 function setupPersonaMapperSettingsTabDropdowns_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const headers = [
@@ -1061,7 +1106,7 @@ function setupPersonaMapperSettingsTabDropdowns_(ss) {
  * Initializes, repairs & formats "Execution Logs" (6 Canonical Columns A:F).
  */
 function setupExecutionLogsTab_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const headers = ['Timestamp', 'Campaign ID', 'Action', 'Target', 'Status', 'Details'];
@@ -1179,7 +1224,7 @@ function setupExecutionLogsTab_(ss) {
  * ESG/eValuater toggles with BUSINESS_NEED_FIT_WEIGHT & ICP_FIT_WEIGHT).
  */
 function setupCampaignConfigurationTab(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const sheet = getOrCreateSheet(spreadsheet, 'Campaign Configuration');
@@ -1357,7 +1402,7 @@ function setupCampaignConfigurationTab(ss) {
  * Injects Dropdowns & Plain Integer Number Formats into "Campaigns" Tab (Locked 28 Columns)
  */
 function setupCampaignsTabDropdowns(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const headers = [
@@ -1407,7 +1452,7 @@ function setupCampaignsTabDropdowns(ss) {
  * "Lawful Basis / Provenance" in AW:AX) into "Prospect Review Queue" without shifting A:AS.
  */
 function setupReviewQueueTabDropdowns(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const baseHeaders = [
@@ -1533,7 +1578,7 @@ function setupReviewQueueTabDropdowns(ss) {
  * validations & date formats dynamically by header name.
  */
 function setupCompanyIntelligenceTabDropdowns(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const headers = [
@@ -1641,7 +1686,7 @@ function setupCompanyIntelligenceTabDropdowns(ss) {
  * Injects Dropdowns into "Persona Leads" Tab (29 Canonical Columns)
  */
 function setupPersonaLeadsTabDropdowns(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const headers = [
@@ -1677,7 +1722,7 @@ function setupPersonaLeadsTabDropdowns(ss) {
  * if missing, and pins all "Client - Account" rows cleanly at the top.
  */
 function setupListsAndSettingsTabDropdowns(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const headers = ['List name', 'Value', 'Active status', 'Client Scope', 'Reason / Source', 'Date Added'];
@@ -1730,7 +1775,7 @@ function setupListsAndSettingsTabDropdowns(ss) {
  * Removes obsolete duplicate EMAIL_VERIFICATION_API_KEY row cleanly (keeping VERIFIER_API_KEY).
  */
 function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const sheet = getOrCreateSheet(spreadsheet, 'Agent Settings');
@@ -2035,7 +2080,7 @@ function setupAgentSettingsTabDropdowns(ss, activeClientOverride) {
  * Filters "Agent Settings" Column A (Category) to show only the active Client / Owner's block.
  */
 function filterAgentSettingsByClient_(ss, explicitClientName) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const sheet = spreadsheet.getSheetByName('Agent Settings');
@@ -2116,7 +2161,7 @@ function filterAgentSettingsByClient_(ss, explicitClientName) {
  * Initializes and Formats "API_Usage_Log" Tab (Tab 4)
  */
 function setupApiUsageLogTab(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const sheet = getOrCreateSheet(spreadsheet, 'API_Usage_Log');
@@ -2148,7 +2193,7 @@ function setupApiUsageLogTab(ss) {
  * Adds concise tooltip notes to key status, configuration, cooldown, and compliance headers.
  */
 function applyWorkflowHeaderNotes_(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return;
 
   const notesBySheet = {
@@ -2266,7 +2311,7 @@ function applyDropdownToRange(range, items, allowInvalid) {
  * Safe Helper: Gets existing sheet or creates it with automatic spreadsheet resolution.
  */
 function getOrCreateSheet(ss, name) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getSetupSpreadsheet_();
   if (!spreadsheet) return null;
   let sheet = spreadsheet.getSheetByName(name);
   if (!sheet) {

@@ -266,7 +266,11 @@ function savePreparedResearchRows_(prepared) {
   let companyWritten = false;
 
   try {
-    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const spreadsheet = (typeof getMasterSpreadsheet_ === 'function')
+      ? getMasterSpreadsheet_()
+      : ((typeof getStudioSpreadsheet_ === 'function')
+        ? getStudioSpreadsheet_()
+        : (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive()));
     if (!spreadsheet) throw new Error('The master spreadsheet is not available.');
 
     const companyDefinition = APP_CONFIG.sheetDefinitions.find(function(definition) {
@@ -350,7 +354,11 @@ function savePreparedPersonaEvidenceRows_(campaignId, evidenceRows) {
   lock.waitLock(10000);
 
   try {
-    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const spreadsheet = (typeof getMasterSpreadsheet_ === 'function')
+      ? getMasterSpreadsheet_()
+      : ((typeof getStudioSpreadsheet_ === 'function')
+        ? getStudioSpreadsheet_()
+        : (SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive()));
     if (!spreadsheet) throw new Error('The master spreadsheet is not available.');
 
     const evidenceDefinition = APP_CONFIG.sheetDefinitions.find(function(definition) {

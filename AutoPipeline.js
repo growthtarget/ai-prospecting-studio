@@ -47,12 +47,25 @@ const AUTO_TRIAGE_COLORS_ = Object.freeze({
 // 1. PUBLIC ENTRY POINTS & CONTINUATION TRIGGER HANDLERS
 // ============================================================================
 
+function getAutoPipelineSpreadsheet_() {
+  if (typeof getMasterSpreadsheet_ === 'function') {
+    return getMasterSpreadsheet_();
+  }
+  if (typeof getStudioSpreadsheet_ === 'function') {
+    return getStudioSpreadsheet_();
+  }
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+}
+
 /**
- * Sidebar trigger: Runs one full Auto Pipeline tick for campaignId and
- * automatically schedules continuation if more batches remain.
+ * Sidebar / Web App trigger: Runs one full Auto Pipeline tick for campaignId and
+ * automatically schedules continuation if more batches remain (Drafts Only).
  */
 function runAutoPipelineFromSidebar(campaignId) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const ss = getAutoPipelineSpreadsheet_();
   if (!ss) return { success: false, message: 'No active spreadsheet found.' };
 
   const activeId = String(
@@ -72,7 +85,7 @@ function runAutoPipelineForSelectedCampaign() {
   let ui = null;
   try { ui = SpreadsheetApp.getUi(); } catch (e) {}
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getAutoPipelineSpreadsheet_();
   if (!ss) return;
 
   const activeId = (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '') || '';
@@ -95,7 +108,7 @@ function runAutoPipelineForSelectedCampaign() {
  * Time-based trigger callback for multi-batch campaigns (e.g., Discovery Limit = 50).
  */
 function runAutoPipelineContinuationTrigger() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getAutoPipelineSpreadsheet_();
   if (!ss) return;
 
   const state = loadAutoPipelineContinuationState_();
@@ -117,15 +130,30 @@ function saveAutoPipelineLastResult_(resultObj) {
   try {
     const src = (resultObj && typeof resultObj === 'object') ? resultObj : {};
     let msg = String(src.message || '').trim();
-    if (msg.length > 3000) {
-      msg = msg.slice(0, 2950) + '\n... (truncated for storage limit)';
+    if (msg.length > 2500) {
+      msg = msg.slice(0, 2450) + '\n... (truncated for storage limit)';
     }
 
+    const srcCounts = (src.counts && typeof src.counts === 'object') ? src.counts : null;
     const compact = {
       campaignId: String(src.campaignId || '').trim(),
       success: Boolean(src.success),
       autoScheduled: Boolean(src.autoScheduled),
       hasWarnings: Boolean(src.hasWarnings),
+      tickCount: Number(src.tickCount) || 0,
+      statusCode: String(src.statusCode || (src.success ? (src.autoScheduled ? 'SCHEDULED' : 'COMPLETE') : 'ERROR')).trim(),
+      counts: srcCounts ? {
+        discovered: Number(srcCounts.discovered) || 0,
+        coGreen: Number(srcCounts.coGreen) || 0,
+        coYellow: Number(srcCounts.coYellow) || 0,
+        coRed: Number(srcCounts.coRed) || 0,
+        mapped: Number(srcCounts.mapped) || 0,
+        pGreen: Number(srcCounts.pGreen) || 0,
+        pYellow: Number(srcCounts.pYellow) || 0,
+        pRed: Number(srcCounts.pRed) || 0,
+        draftsCreated: Number(srcCounts.draftsCreated) || 0,
+        slotsFreed: Number(srcCounts.slotsFreed) || 0
+      } : null,
       message: msg,
       updatedAt: Date.now()
     };
@@ -185,7 +213,10 @@ function clearAutoPipelineRunningState_() {
 }
 
 function stopAutoPipelineFromSidebar(campaignId) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const ss = getAutoPipelineSpreadsheet_();
   const state = loadAutoPipelineContinuationState_();
   const targetId = String(campaignId || (state && state.campaignId) || '').trim();
   clearAutoPipelineContinuation_();
@@ -196,6 +227,8 @@ function stopAutoPipelineFromSidebar(campaignId) {
     success: true,
     autoScheduled: false,
     hasWarnings: false,
+    tickCount: (state && Number(state.tickCount)) || 0,
+    statusCode: 'STOPPED',
     message: stopMsg
   });
 
@@ -341,6 +374,8 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
           success: false,
           autoScheduled: false,
           hasWarnings: true,
+          tickCount: activeTickNum,
+          statusCode: 'BLOCKED',
           message: guardMsg
         });
         logAutoPipelineEvent_(
@@ -375,6 +410,8 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
         success: true,
         autoScheduled: false,
         hasWarnings: true,
+        tickCount: tickCount,
+        statusCode: 'MAX_TICKS',
         message: capMsg
       });
       logAutoPipelineEvent_(ss, settings.id, 'AUTO_PIPELINE_STOPPED', settings.clientName, 'WARN', capMsg);
@@ -563,6 +600,19 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
 
     SpreadsheetApp.flush();
 
+    const runCounts = {
+      discovered: discoveredCount,
+      coGreen: companyTriageStats.green,
+      coYellow: companyTriageStats.yellow,
+      coRed: companyTriageStats.red,
+      mapped: mappedPersonasCount,
+      pGreen: personaTriageStats.green,
+      pYellow: personaTriageStats.yellow,
+      pRed: personaTriageStats.red,
+      draftsCreated: draftsCreatedCount,
+      slotsFreed: slotReleaseRes.releasedCount
+    };
+
     if (stoppedByError) {
       const stopErrMsg = 'Auto Pipeline stopped after retry/error: ' + errorReason +
         (warnings.length ? ('\n\n' + Array.from(new Set(warnings)).join('\n')) : '');
@@ -571,12 +621,18 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
         success: false,
         autoScheduled: false,
         hasWarnings: true,
+        tickCount: tickCount,
+        statusCode: 'ERROR',
+        counts: runCounts,
         message: stopErrMsg
       });
       return {
         success: false,
         autoScheduled: false,
         hasWarnings: true,
+        tickCount: tickCount,
+        statusCode: 'ERROR',
+        counts: runCounts,
         warnings: warnings,
         message: stopErrMsg
       };
@@ -610,6 +666,9 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
       success: true,
       autoScheduled: autoScheduled,
       hasWarnings: warnings.length > 0,
+      tickCount: tickCount,
+      statusCode: autoScheduled ? 'SCHEDULED' : 'COMPLETE',
+      counts: runCounts,
       warnings: warnings,
       message: userMsg
     };
@@ -623,6 +682,8 @@ function executeAutoPipelineTick_(ss, campaignId, options) {
       success: false,
       autoScheduled: false,
       hasWarnings: true,
+      tickCount: 0,
+      statusCode: 'ERROR',
       message: errText
     });
     logAutoPipelineEvent_(ss, campaignId, 'AUTO_PIPELINE_ERROR', 'Auto Orchestrator', 'ERROR', String(err && err.message ? err.message : err));

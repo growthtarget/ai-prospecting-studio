@@ -1,0 +1,1814 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title><?= (typeof appTitle !== 'undefined' && appTitle) ? appTitle : 'Growth Signal' ?> — Outbound Intelligence Cockpit</title>
+  <?!= includeWebAppPartial_('Styles'); ?>
+</head>
+<body>
+  <div class="app-shell" id="gs-app-shell">
+    <!-- ====================================================================
+         TOP TELEMETRY & WORKSPACE BAR
+         ==================================================================== -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button type="button" class="rail-toggle-btn" id="btn-rail-toggle" title="Toggle navigation rail" aria-label="Toggle navigation rail">☰</button>
+        <div class="topbar-brand">
+          <div class="brand-mark" aria-hidden="true">GS</div>
+          <div>
+            <span class="brand-name">Growth Signal</span>
+            <span class="brand-tag">Agency Cockpit</span>
+          </div>
+        </div>
+
+        <div class="workspace-switcher">
+          <select id="gs-client-select" class="select" aria-label="Active Client / Owner" title="Switch Client / Owner workspace"></select>
+          <select id="gs-campaign-select" class="select" aria-label="Campaign to Inspect" title="Browse campaign (read-only until Set Active on Sheet)"></select>
+          <button type="button" id="btn-set-sheet-active" class="btn btn-sm btn-ghost no-print" title="Sync this campaign to Master Sheet Dashboard B2 &amp; native filters">Set Active on Sheet</button>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="telemetry-strip" aria-live="polite">
+          <span id="gs-campaign-status-pill" class="pill pill-slate">Standby</span>
+          <span id="gs-workflow-mode-pill" class="pill pill-slate">Manual · Drafts-Only</span>
+          <span id="gs-scope-pill" class="pill pill-emerald hide-md">Local Scope</span>
+          <span id="gs-sheet-active-pill" class="telemetry-chip mono hide-md" title="Currently active campaign on Master Google Sheet">Sheet: —</span>
+          <span id="gs-spend-chip" class="telemetry-chip mono" title="Today's API spend vs. client daily hard cap">
+            <span>Spend</span>
+            <strong id="gs-spend-text" class="budget-num">$0.00 / $10.00</strong>
+          </span>
+          <span id="gs-lease-chip" class="telemetry-chip mono hidden" title="Active background execution lease">
+            <span class="live-dot pulse"></span>
+            <span id="gs-lease-text">Idle</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="topbar-right no-print">
+        <span id="gs-auth-email" class="telemetry-chip mono hide-md" title="Authenticated Workspace account"><?= (typeof authorizedEmail !== 'undefined' && authorizedEmail) ? authorizedEmail : 'Unverified' ?></span>
+        <a id="gs-master-sheet-link" class="btn btn-sm btn-ghost" href="#" target="_blank" rel="noopener noreferrer" title="Open Master Google Sheet">Master Sheet ↗</a>
+        <button type="button" id="btn-global-refresh" class="btn btn-sm btn-primary" title="Reload workspace bootstrap &amp; current view">↻ Refresh</button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <!-- ==================================================================
+           COLLAPSIBLE LEFT NAVIGATION RAIL
+           ================================================================== -->
+      <aside class="sidebar-rail no-print" id="gs-sidebar-rail" aria-label="Primary navigation">
+        <div>
+          <div class="nav-section-label">Cockpit</div>
+          <nav class="nav-group" aria-label="Main cockpit views">
+            <button type="button" class="nav-item active" data-screen="overview" id="nav-overview">
+              <span class="nav-icon" aria-hidden="true">◈</span>
+              <span class="nav-label">Overview + Deliverability</span>
+              <span class="nav-badge hidden" id="nav-badge-recon"></span>
+            </button>
+            <button type="button" class="nav-item" data-screen="discovery" id="nav-discovery">
+              <span class="nav-icon" aria-hidden="true">◎</span>
+              <span class="nav-label">Discovery &amp; Review</span>
+              <span class="nav-badge hidden" id="nav-badge-discovery"></span>
+            </button>
+            <button type="button" class="nav-item" data-screen="personas" id="nav-personas">
+              <span class="nav-icon" aria-hidden="true">◉</span>
+              <span class="nav-label">Personas &amp; Queue</span>
+              <span class="nav-badge hidden" id="nav-badge-personas"></span>
+            </button>
+            <button type="button" class="nav-item" data-screen="outreach" id="nav-outreach">
+              <span class="nav-icon" aria-hidden="true">✉</span>
+              <span class="nav-label">Outreach / Suppressions</span>
+              <span class="nav-badge hidden" id="nav-badge-outreach"></span>
+            </button>
+            <button type="button" class="nav-item" data-screen="config" id="nav-config">
+              <span class="nav-icon" aria-hidden="true">⚙</span>
+              <span class="nav-label">Config / Logs</span>
+            </button>
+            <button type="button" class="nav-item" data-screen="reports" id="nav-reports">
+              <span class="nav-icon" aria-hidden="true">◫</span>
+              <span class="nav-label">Report Studio</span>
+            </button>
+          </nav>
+
+          <div class="nav-divider"></div>
+
+          <div class="nav-section-label nav-section-ops">System / Ops</div>
+          <nav class="nav-group" aria-label="System and operations">
+            <button type="button" class="nav-item ops" data-screen="clients" id="nav-clients">
+              <span class="nav-icon" aria-hidden="true">⛨</span>
+              <span class="nav-label">Client &amp; Relay Setup</span>
+            </button>
+            <button type="button" class="nav-item ops" data-screen="triggers" id="nav-triggers">
+              <span class="nav-icon" aria-hidden="true">⏱</span>
+              <span class="nav-label">Triggers &amp; Leases</span>
+              <span class="nav-badge hidden" id="nav-badge-triggers"></span>
+            </button>
+            <button type="button" class="nav-item ops" data-screen="diagnostics" id="nav-diagnostics">
+              <span class="nav-icon" aria-hidden="true">🩺</span>
+              <span class="nav-label">Diagnostics</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="rail-footer">
+          <div class="rail-footer-meta">
+            <div id="rail-sheet-name">Master Sheet: Loading…</div>
+            <div>Policy: Drafts-Only · Zero Blobs</div>
+          </div>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-rail-collapse-text" title="Collapse or expand sidebar">◧ Collapse Rail</button>
+        </div>
+      </aside>
+
+      <!-- ==================================================================
+           MAIN VIEWPORT
+           ================================================================== -->
+      <main class="main-viewport" id="gs-main-viewport" tabindex="-1">
+        <!-- GLOBAL LOCK & ALERT BANNERS -->
+        <div class="global-banners" id="gs-global-banners" aria-live="assertive">
+          <div id="banner-auth-error" class="lock-banner critical hidden" role="alert">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">⛔</span>
+              <div>
+                <div class="lock-banner-title">Unauthorized or Account Mismatch</div>
+                <div id="banner-auth-error-text"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="banner-bootstrap-error" class="lock-banner critical hidden" role="alert">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">⛔</span>
+              <div>
+                <div class="lock-banner-title">Workspace Bootstrap Error</div>
+                <div id="banner-bootstrap-error-text"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="banner-inactive-client" class="lock-banner banner-inactive hidden" role="alert">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">🔒</span>
+              <div>
+                <div class="lock-banner-title">Inactive Client Scope Lock</div>
+                <div id="banner-inactive-client-text">This client is marked Inactive in Lists &amp; Settings. Discovery, Persona Mapping, Outreach, Auto Mode, and live mailbox polling are blocked.</div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" data-jump-screen="clients">Manage Clients</button>
+          </div>
+
+          <div id="banner-json-corrupt" class="lock-banner banner-corrupt hidden" role="alert">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">⚠</span>
+              <div>
+                <div class="lock-banner-title">Malformed Campaign Config JSON (_jsonCorrupt)</div>
+                <div id="banner-json-corrupt-text">Campaigns Column AA contains invalid JSON. Pipeline runs are blocked (fail-closed) until repaired and saved.</div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-danger" data-jump-screen="config">Repair in Config</button>
+          </div>
+
+          <div id="banner-campaign-lock" class="lock-banner warn hidden" role="status">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">🔒</span>
+              <div>
+                <div class="lock-banner-title" id="banner-campaign-lock-title">Campaign Operational Lock</div>
+                <div id="banner-campaign-lock-text"></div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" data-jump-screen="config">Campaign Status</button>
+          </div>
+
+          <div id="banner-d89-mismatch" class="lock-banner banner-mismatch hidden" role="alert">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">🚨</span>
+              <div>
+                <div class="lock-banner-title">Deliverability Count Reconciliation: MISMATCH</div>
+                <div id="banner-d89-mismatch-text">Email Deliverability D89 or scoped reconciliation detected a count delta. Inspect EmailEvents before signing off reports.</div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-danger" data-jump-screen="overview">Inspect Audit</button>
+          </div>
+
+          <div id="banner-do-not-auto-retry" class="lock-banner banner-hold hidden" role="alert">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">🛑</span>
+              <div>
+                <div class="lock-banner-title">DO NOT AUTO-RETRY: Ambiguous Send Hold(s) Active</div>
+                <div id="banner-do-not-auto-retry-text">One or more outreach rows encountered an uncertain dispatch outcome. Verify your mailbox Sent/Drafts folder before clearing holds.</div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-danger" data-jump-screen="outreach">Resolve Holds</button>
+          </div>
+
+          <div id="banner-fatal-ai-halt" class="lock-banner critical hidden" role="alert">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">⚡</span>
+              <div>
+                <div class="lock-banner-title">Primary AI Halt (401 / 402 / 403 / 429)</div>
+                <div id="banner-fatal-ai-halt-text"></div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" data-jump-screen="config">Audit Connections</button>
+          </div>
+        </div>
+
+        <!-- ================================================================
+             SCREEN 1: OVERVIEW + DELIVERABILITY (RECONCILED / MISMATCH)
+             ================================================================ -->
+        <section class="screen-pane active" id="screen-overview" data-screen-pane="overview">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Overview + Deliverability</h1>
+              <p class="page-subtitle">Live KPI strip, compact Auto Pipeline telemetry, Sheet D89 &amp; non-mutating reconciliation, and EmailEvents feed.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-ov-sync-sheet-filters" title="Update Master Sheet Email Deliverability B3/D3 to match current view">Sync Sheet B3/D3</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-ov-sync-deliv">⚡ Sync Deliverability</button>
+              <button type="button" class="btn btn-sm btn-violet" id="btn-ov-run-auto">⚡ Run Auto Pipeline</button>
+              <button type="button" class="btn btn-sm btn-danger hidden" id="btn-ov-stop-auto">⏹ Stop Auto</button>
+            </div>
+          </div>
+
+          <!-- KPI Strip -->
+          <div class="kpi-grid" id="ov-kpi-grid">
+            <div class="kpi-card cyan"><div class="kpi-label">Companies Discovered</div><div class="kpi-value" id="ov-kpi-discovered">—</div><div class="kpi-meta" id="ov-kpi-discovered-meta">Limit: —</div></div>
+            <div class="kpi-card emerald"><div class="kpi-label">Qualified / Accepted</div><div class="kpi-value emerald" id="ov-kpi-qualified">—</div><div class="kpi-meta">Option 2A gate</div></div>
+            <div class="kpi-card violet"><div class="kpi-label">Persona Leads</div><div class="kpi-value violet" id="ov-kpi-personas">—</div><div class="kpi-meta">Mapped contacts</div></div>
+            <div class="kpi-card cyan"><div class="kpi-label">Outreach Drafts</div><div class="kpi-value" id="ov-kpi-drafts">—</div><div class="kpi-meta">Drafts-Only policy</div></div>
+            <div class="kpi-card rose"><div class="kpi-label">Suppressed / Blocked</div><div class="kpi-value rose" id="ov-kpi-suppressed">—</div><div class="kpi-meta">Lists &amp; invalid</div></div>
+            <div class="kpi-card"><div class="kpi-label">Sent / Delivered</div><div class="kpi-value" id="ov-kpi-sent">—</div><div class="kpi-meta" id="ov-kpi-delivery-rate">Delivery: —</div></div>
+            <div class="kpi-card amber"><div class="kpi-label">Bounces (Hard / Soft)</div><div class="kpi-value amber" id="ov-kpi-bounces">—</div><div class="kpi-meta" id="ov-kpi-bounce-rate">Bounce: —</div></div>
+            <div class="kpi-card violet"><div class="kpi-label">Replies</div><div class="kpi-value violet" id="ov-kpi-replied">—</div><div class="kpi-meta" id="ov-kpi-reply-rate">Reply: —</div></div>
+          </div>
+
+          <!-- Provider Readiness Strip -->
+          <div class="card mb-md">
+            <div class="card-header">
+              <h2 class="card-title">5-Layer Provider Readiness</h2>
+              <span class="card-subtitle mono" id="ov-provider-scope-label">Scope: —</span>
+            </div>
+            <div class="key-badge-grid" id="ov-provider-chips"></div>
+          </div>
+
+          <div class="grid-2 mb-md">
+            <!-- Auto Pipeline Compact Status Card -->
+            <div class="card card-accent-violet" id="ov-auto-card">
+              <div class="card-header">
+                <h2 class="card-title">Auto Pipeline Status <span class="pill pill-slate mono">Drafts-Only</span></h2>
+                <span class="pill pill-slate mono" id="ov-auto-status-pill">Idle</span>
+              </div>
+              <div class="kpi-grid" style="margin-bottom:8px;">
+                <div class="kpi-card"><div class="kpi-label">Tick / Code</div><div class="kpi-value mono" style="font-size:17px;" id="ov-auto-tick">—</div><div class="kpi-meta mono" id="ov-auto-updated">Updated: —</div></div>
+                <div class="kpi-card"><div class="kpi-label">Disc / Mapped</div><div class="kpi-value mono" style="font-size:17px;" id="ov-auto-counts-dm">0 / 0</div><div class="kpi-meta mono" id="ov-auto-counts-drafts">Drafts: 0 · Freed: 0</div></div>
+                <div class="kpi-card"><div class="kpi-label">Co G/Y/R</div><div class="kpi-value mono" style="font-size:16px;" id="ov-auto-co-gyr">0 / 0 / 0</div><div class="kpi-meta">Company triage</div></div>
+                <div class="kpi-card"><div class="kpi-label">Lead G/Y/R</div><div class="kpi-value mono" style="font-size:16px;" id="ov-auto-p-gyr">0 / 0 / 0</div><div class="kpi-meta">Persona triage</div></div>
+              </div>
+              <div class="rationale-box" id="ov-auto-message">No compact Auto Pipeline summary recorded yet.</div>
+            </div>
+
+            <!-- RECONCILED / MISMATCH Audit Card -->
+            <div class="card" id="ov-recon-card">
+              <div class="card-header">
+                <h2 class="card-title">Count Reconciliation Audit</h2>
+                <div class="flex items-center gap-xs">
+                  <span id="ov-recon-scoped-badge" class="reconcile-badge reconciled">RECONCILED</span>
+                </div>
+              </div>
+              <div class="grid-2 mb-sm">
+                <div class="card-flat">
+                  <div class="kpi-label">Scoped Web App Check</div>
+                  <div class="flex items-center justify-between mt-xs">
+                    <span class="text-muted">Events vs KPI</span>
+                    <span class="delta-num zero" id="ov-recon-scoped-delta">Δ 0</span>
+                  </div>
+                  <div class="hint mono mt-xs" id="ov-recon-scoped-totals">Events: 0 · KPI: 0 · Table: 0</div>
+                </div>
+                <div class="card-flat">
+                  <div class="kpi-label">Master Sheet D89</div>
+                  <div class="flex items-center justify-between mt-xs">
+                    <span id="ov-recon-sheet-scope" class="text-muted mono" style="font-size:11px;">B3 / D3</span>
+                    <span id="ov-recon-sheet-badge" class="pill pill-emerald mono">RECONCILED</span>
+                  </div>
+                  <div class="hint mono mt-xs" id="ov-recon-sheet-meta">Last Row: — · Latest: —</div>
+                </div>
+              </div>
+              <div class="audit-list" id="ov-recon-diagnostics"></div>
+            </div>
+          </div>
+
+          <!-- Client-Side SVG Charts -->
+          <div class="chart-grid">
+            <div class="chart-card">
+              <div class="card-header"><h3 class="card-title">Campaign Comparison</h3><span class="card-subtitle mono">Sent / Deliv / Bounce / Reply</span></div>
+              <div id="chart-campaign-comparison" class="svg-chart"></div>
+            </div>
+            <div class="chart-card">
+              <div class="card-header"><h3 class="card-title">SMTP Bounce Distribution</h3><span class="card-subtitle mono">Top codes</span></div>
+              <div id="chart-smtp-distribution" class="svg-chart"></div>
+            </div>
+            <div class="chart-card">
+              <div class="card-header"><h3 class="card-title">Daily Volume (30 Active Days)</h3><span class="card-subtitle mono">UTC/Sheet TZ</span></div>
+              <div id="chart-daily-volume" class="svg-chart"></div>
+            </div>
+          </div>
+
+          <!-- Neutral Reply Evaluation Strip -->
+          <div class="card mb-md">
+            <div class="card-header">
+              <h2 class="card-title">Reply Evaluation Breakdown <span class="pill pill-slate">Neutral — No "Sales Qualified" Auto-Tag</span></h2>
+              <span class="card-subtitle">Outreach_Sequence_Skill.md Section 5</span>
+            </div>
+            <div class="key-badge-grid" id="ov-reply-breakdown"></div>
+          </div>
+
+          <!-- Client-Filtered Campaign Performance Rollup -->
+          <div class="card mb-md">
+            <div class="card-header">
+              <h2 class="card-title">Campaign Performance Rollup</h2>
+              <span class="card-subtitle">Click a row to inspect campaign without modifying Master Sheet filters</span>
+            </div>
+            <div class="table-wrap compact">
+              <table class="data-table" id="ov-rollup-table">
+                <thead>
+                  <tr>
+                    <th>Campaign ID</th>
+                    <th>Campaign Name</th>
+                    <th>Client / Owner</th>
+                    <th>Status</th>
+                    <th>Mode</th>
+                    <th class="text-right">Companies</th>
+                    <th class="text-right">Personas</th>
+                    <th class="text-right">Drafts</th>
+                    <th class="text-right">Sent</th>
+                    <th>Last Run</th>
+                  </tr>
+                </thead>
+                <tbody id="ov-rollup-tbody">
+                  <tr><td colspan="10" class="empty-state"><strong>Loading campaigns…</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Paginated EmailEvents Table -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">EmailEvents Audit Feed <span class="mono text-muted" style="font-size:11px;">(11 cols A:K)</span></h2>
+            </div>
+            <div class="filter-bar">
+              <div class="filter-group">
+                <select id="ov-events-scope" class="select input-inline" aria-label="Deliverability query scope">
+                  <option value="campaign">Selected Campaign</option>
+                  <option value="client">All Client Campaigns</option>
+                  <option value="all">Agency-Wide (All Clients)</option>
+                </select>
+                <select id="ov-events-type" class="select input-inline" aria-label="Filter by event type">
+                  <option value="">All Event Types</option>
+                  <option value="Sent">Sent</option>
+                  <option value="Delivered">Delivered</option>
+                  <option value="Bounced">Bounced</option>
+                  <option value="Replied">Replied</option>
+                </select>
+                <input type="text" id="ov-events-search" class="input input-inline" style="min-width:200px;" placeholder="Search recipient, SMTP, reason…">
+              </div>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-ov-events-apply">Apply Filters</button>
+            </div>
+            <div class="table-wrap compact">
+              <table class="data-table" id="ov-events-table">
+                <thead>
+                  <tr>
+                    <th>Event Date</th>
+                    <th>Campaign</th>
+                    <th>Event</th>
+                    <th>Provider</th>
+                    <th>Recipient</th>
+                    <th>SMTP</th>
+                    <th>Bounce</th>
+                    <th>Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="ov-events-tbody">
+                  <tr><td colspan="8" class="empty-state"><strong>No events loaded yet.</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination-bar" id="ov-events-pagination"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SCREEN 2: DISCOVERY & REVIEW (OPTION 2A TWO-GATE WORKFLOW)
+             ================================================================ -->
+        <section class="screen-pane" id="screen-discovery" data-screen-pane="discovery">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Discovery &amp; Review</h1>
+              <p class="page-subtitle">Agent 1 accounts (`Company Intelligence` 16 cols + `Company Database` 11 cols + `Research Evidence` 9 cols).</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-disc-refresh">↻ Reload</button>
+              <button type="button" class="btn btn-sm btn-violet" id="btn-disc-run-step2">◉ Run Step 2 on Accepted</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-disc-run-step1">◎ Step 1: Discover Companies</button>
+            </div>
+          </div>
+
+          <!-- Step 1 Runner Summary Strip -->
+          <div class="kpi-grid" id="disc-kpi-grid">
+            <div class="kpi-card cyan"><div class="kpi-label">Active / Limit</div><div class="kpi-value" id="disc-kpi-limit">0 / 0</div><div class="kpi-meta mono" id="disc-kpi-batch">Next batch: &lt;= 8</div></div>
+            <div class="kpi-card emerald"><div class="kpi-label">Option 2A Accepted</div><div class="kpi-value emerald" id="disc-kpi-accepted">0</div><div class="kpi-meta">Qualified + Accepted</div></div>
+            <div class="kpi-card amber"><div class="kpi-label">Pending Review</div><div class="kpi-value amber" id="disc-kpi-pending">0</div><div class="kpi-meta">Human gate required</div></div>
+            <div class="kpi-card rose"><div class="kpi-label">Gate Mismatch</div><div class="kpi-value rose" id="disc-kpi-mismatch">0</div><div class="kpi-meta">DB vs. Intel out of sync</div></div>
+            <div class="kpi-card"><div class="kpi-label">Weights (BN / ICP)</div><div class="kpi-value mono" style="font-size:18px;" id="disc-kpi-weights">60 / 40</div><div class="kpi-meta mono" id="disc-kpi-minscore">Min Score: 80</div></div>
+            <div class="kpi-card amber"><div class="kpi-label">Path B / No Trigger</div><div class="kpi-value amber" id="disc-kpi-pathb">0</div><div class="kpi-meta">Triggers: Not found</div></div>
+          </div>
+
+          <div id="disc-option2a-banner" class="lock-banner warn hidden mb-sm">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">⚠</span>
+              <div>
+                <div class="lock-banner-title">Option 2A Two-Gate Mismatch Detected</div>
+                <div id="disc-option2a-banner-text">Some accounts have mismatched Company Database Status and Company Intelligence Human Review Status. Agent 2 skips accounts until both gates match (Qualified + Accepted).</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="disc-pathb-banner" class="lock-banner info hidden mb-sm">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">ℹ</span>
+              <div>
+                <div class="lock-banner-title">Path B Advisory (No Public Trigger Evidence)</div>
+                <div id="disc-pathb-banner-text">Accounts with Business Triggers = "Not found" cap Business Need Fit at 0–35. For reputable mid-market Path B targets without public press, consider 35/65 weights with Min Company Score = 70.</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="disc-free-tier-warn" class="lock-banner warn hidden mb-sm">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">⚠</span>
+              <div>
+                <div class="lock-banner-title">Free-Tier Gemini Grounding Advisory</div>
+                <div>No external Search API is configured. Built-in Gemini Search Grounding requires Paid Tier and falls back to [Standard JSON] on unpaid Free-Tier keys.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Filter & Bulk Triage Bar -->
+          <div class="filter-bar">
+            <div class="filter-group">
+              <select id="disc-filter-human" class="select input-inline" aria-label="Human Review Status">
+                <option value="">All Human Status</option>
+                <option value="Pending">Pending</option>
+                <option value="Accepted">Accepted</option>
+                <option value="Rejected">Rejected</option>
+              </select>
+              <select id="disc-filter-db" class="select input-inline" aria-label="Company Database Status">
+                <option value="">All DB Status</option>
+                <option value="Qualified">Qualified</option>
+                <option value="Needs Review">Needs Review</option>
+                <option value="Disqualified">Disqualified</option>
+              </select>
+              <select id="disc-filter-mapping" class="select input-inline" aria-label="Persona Mapping Status">
+                <option value="">All Mapping States</option>
+                <option value="unmapped">Unmapped</option>
+                <option value="mapped">Mapped</option>
+                <option value="cooldown">30d Cooldown</option>
+                <option value="stopped">Stopped After Retry</option>
+                <option value="failed">Failed Run</option>
+                <option value="zero_valid_email">0 Valid Email</option>
+              </select>
+              <input type="number" id="disc-filter-minscore" class="input input-inline" style="min-width:95px;width:95px;" min="0" max="100" placeholder="Min score">
+              <input type="text" id="disc-filter-search" class="input input-inline" style="min-width:185px;" placeholder="Search company, country…">
+            </div>
+            <div class="filter-group">
+              <button type="button" class="btn btn-sm btn-success" id="btn-disc-bulk-accept" disabled>✓ Accept Selected</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btn-disc-bulk-reject" disabled>✕ Reject Selected</button>
+              <button type="button" class="btn btn-sm btn-warn" id="btn-disc-bulk-pending" disabled>↺ Reset Pending</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-disc-clear-cooldown" disabled>Clear Cooldown</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table" id="disc-table">
+              <thead>
+                <tr>
+                  <th style="width:34px;"><input type="checkbox" class="row-check" id="disc-check-all" aria-label="Select all visible companies"></th>
+                  <th>Company</th>
+                  <th>Country / Industry</th>
+                  <th>Size</th>
+                  <th class="text-right">Score</th>
+                  <th>Triggers / Opportunity</th>
+                  <th>Verification</th>
+                  <th>Option 2A Gates (DB / Human)</th>
+                  <th>Mapping Status</th>
+                  <th class="text-right">Evid.</th>
+                </tr>
+              </thead>
+              <tbody id="disc-tbody">
+                <tr><td colspan="10" class="empty-state"><strong>Select a campaign to review discovered accounts.</strong></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pagination-bar" id="disc-pagination"></div>
+        </section>
+
+        <!-- ================================================================
+             SCREEN 3: PERSONAS & QUEUE (>90d TTL & AW:AX PROVENANCE)
+             ================================================================ -->
+        <section class="screen-pane" id="screen-personas" data-screen-pane="personas">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Personas &amp; Queue</h1>
+              <p class="page-subtitle">Decision-makers, Email 1 Path A/B copy editor, &gt;90d verification TTL gates, and AW:AX provenance checks.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-pers-refresh">↻ Reload</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-pers-run-step2">◉ Step 2: Map Personas &amp; Draft Email 1</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="pers-kpi-grid">
+            <div class="kpi-card cyan"><div class="kpi-label">Total Staged</div><div class="kpi-value" id="pers-kpi-total">0</div><div class="kpi-meta" id="pers-kpi-approved-meta">Approved: 0</div></div>
+            <div class="kpi-card emerald"><div class="kpi-label">Valid Emails</div><div class="kpi-value emerald" id="pers-kpi-valid">0</div><div class="kpi-meta">Ready for review</div></div>
+            <div class="kpi-card rose"><div class="kpi-label">&gt;90d TTL Expired</div><div class="kpi-value rose" id="pers-kpi-expired">0</div><div class="kpi-meta">Re-verify before draft</div></div>
+            <div class="kpi-card amber"><div class="kpi-label">Unverified</div><div class="kpi-value amber" id="pers-kpi-unverified">0</div><div class="kpi-meta">Held from approval</div></div>
+            <div class="kpi-card amber"><div class="kpi-label">Missing AW:AX</div><div class="kpi-value amber" id="pers-kpi-awax">0</div><div class="kpi-meta">Jurisdiction / Basis</div></div>
+            <div class="kpi-card violet"><div class="kpi-label">Email 1 Path A / B</div><div class="kpi-value mono" style="font-size:18px;" id="pers-kpi-paths">0 / 0</div><div class="kpi-meta">Cited vs. Generic</div></div>
+          </div>
+
+          <div class="flex items-center justify-between wrap gap-sm mb-sm">
+            <div class="tab-strip" style="margin-bottom:0;" role="tablist">
+              <button type="button" class="tab-btn active" id="tab-queue-view" data-pers-view="queue" role="tab" aria-selected="true">Prospect Review Queue (54 cols)</button>
+              <button type="button" class="tab-btn" id="tab-personas-view" data-pers-view="personas" role="tab" aria-selected="false">Persona Leads (29 cols)</button>
+            </div>
+            <div class="filter-group">
+              <button type="button" class="btn btn-sm btn-success" id="btn-pers-bulk-approve" disabled>✓ Approve Selected</button>
+              <button type="button" class="btn btn-sm btn-warn" id="btn-pers-bulk-review" disabled>↺ Needs Review</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btn-pers-bulk-reject" disabled>✕ Reject</button>
+              <button type="button" class="btn btn-sm btn-violet" id="btn-pers-bulk-verify" disabled>🔎 Re-Verify Emails</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="filter-group">
+              <select id="pers-filter-review" class="select input-inline" aria-label="Review Status">
+                <option value="">All Review Status</option>
+                <option value="Needs Review">Needs Review</option>
+                <option value="Approved">Approved</option>
+                <option value="Rejected">Rejected</option>
+                <option value="Ready for Outreach">Ready for Outreach</option>
+              </select>
+              <select id="pers-filter-verif" class="select input-inline" aria-label="Email Verification Status">
+                <option value="">All Verification</option>
+                <option value="valid">valid</option>
+                <option value="catch-all">catch-all</option>
+                <option value="risky">risky</option>
+                <option value="unverified">unverified</option>
+                <option value="invalid">invalid</option>
+              </select>
+              <select id="pers-filter-ttl" class="select input-inline" aria-label="Verification TTL">
+                <option value="">All TTL</option>
+                <option value="fresh">Fresh (&lt;= 90d)</option>
+                <option value="expired">Expired (&gt; 90d)</option>
+              </select>
+              <select id="pers-filter-provenance" class="select input-inline" aria-label="AW:AX Provenance">
+                <option value="">All AW:AX</option>
+                <option value="complete">AW:AX Complete</option>
+                <option value="missing">Missing / Unknown AW:AX</option>
+              </select>
+              <select id="pers-filter-path" class="select input-inline" aria-label="Email 1 Path">
+                <option value="">All Paths</option>
+                <option value="path_a">Path A (Cited)</option>
+                <option value="path_b">Path B (Generic)</option>
+              </select>
+              <select id="pers-filter-seq" class="select input-inline" aria-label="Sequence Status">
+                <option value="">All Sequence Status</option>
+                <option value="Draft Only (Awaiting Email 1)">Draft Only (Awaiting Email 1)</option>
+                <option value="Active (Next Due)">Active (Next Due)</option>
+                <option value="Paused (Out of Office)">Paused (Out of Office)</option>
+                <option value="Stopped — Replied (Action Needed)">Stopped — Replied (Action Needed)</option>
+                <option value="Stopped — Deferred">Stopped — Deferred</option>
+                <option value="Stopped — Referral">Stopped — Referral</option>
+                <option value="Closed — Not Interested">Closed — Not Interested</option>
+                <option value="Suppressed - Opt-Out">Suppressed - Opt-Out</option>
+                <option value="Suppressed - Hard Bounce">Suppressed - Hard Bounce</option>
+                <option value="Completed (3/3 Sent)">Completed (3/3 Sent)</option>
+              </select>
+              <input type="text" id="pers-filter-search" class="input input-inline" style="min-width:170px;" placeholder="Search name, email, subject…">
+            </div>
+          </div>
+
+          <div class="table-wrap" id="pers-queue-table-wrap">
+            <table class="data-table" id="pers-queue-table">
+              <thead>
+                <tr>
+                  <th style="width:34px;"><input type="checkbox" class="row-check" id="pers-check-all" aria-label="Select all visible prospects"></th>
+                  <th>Contact / Company</th>
+                  <th>Email &amp; Verification</th>
+                  <th>TTL Age</th>
+                  <th>AW:AX</th>
+                  <th>Email 1 Path</th>
+                  <th class="text-right">Score</th>
+                  <th>Review / Send</th>
+                  <th>Sequence (AY:BB)</th>
+                </tr>
+              </thead>
+              <tbody id="pers-queue-tbody">
+                <tr><td colspan="9" class="empty-state"><strong>Select a campaign to inspect the Prospect Review Queue.</strong></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-wrap hidden" id="pers-leads-table-wrap">
+            <table class="data-table" id="pers-leads-table">
+              <thead>
+                <tr>
+                  <th>Name / Title</th>
+                  <th>Company</th>
+                  <th>Type</th>
+                  <th>Signal / Date</th>
+                  <th class="text-right">Fit</th>
+                  <th>Email &amp; Status</th>
+                  <th>TTL Age</th>
+                  <th>Review</th>
+                </tr>
+              </thead>
+              <tbody id="pers-leads-tbody">
+                <tr><td colspan="8" class="empty-state"><strong>Switch to Persona Leads to load raw mapped profiles.</strong></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pagination-bar" id="pers-pagination"></div>
+        </section>
+
+        <!-- ================================================================
+             SCREEN 4: OUTREACH / SUPPRESSIONS (DO NOT AUTO-RETRY:)
+             ================================================================ -->
+        <section class="screen-pane" id="screen-outreach" data-screen-pane="outreach">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Outreach / Suppressions</h1>
+              <p class="page-subtitle">Drafts-Only 3-email sequencing, DO NOT AUTO-RETRY: resolution, and client-scoped Lists &amp; Settings (6 cols A:F).</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-out-refresh">↻ Reload</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btn-open-direct-send-modal" disabled title="Enabled only for Active campaigns configured for Direct Send / Sequencer">✉ Send Approved Email 1…</button>
+              <button type="button" class="btn btn-primary" id="btn-create-safe-drafts">📝 Create Outreach Drafts (Email 1 + Due 2/3)</button>
+            </div>
+          </div>
+
+          <div class="lock-banner info mb-sm">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">🛡</span>
+              <div>
+                <div class="lock-banner-title">Drafts-Only Guarantee Across Email 1, Email 2 (+5bd) &amp; Email 3 (+7bd)</div>
+                <div>Follow-up emails are <strong>always drafted</strong> for human review and manual sending—even if a campaign uses Direct Send. Smartlead / Instantly / Webhook channels skip internal follow-up drafts.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="out-kpi-grid">
+            <div class="kpi-card cyan"><div class="kpi-label">Email 1 Ready</div><div class="kpi-value" id="out-kpi-e1">0</div><div class="kpi-meta">Approved + verified &lt;=90d</div></div>
+            <div class="kpi-card violet"><div class="kpi-label">Due Email 2 / 3</div><div class="kpi-value violet" id="out-kpi-fu">0 / 0</div><div class="kpi-meta">Drafts-Only follow-ups</div></div>
+            <div class="kpi-card amber"><div class="kpi-label">Paused (&gt;90d / Unverif)</div><div class="kpi-value amber" id="out-kpi-verif-paused">0</div><div class="kpi-meta mono" id="out-kpi-fu-expired">FU &gt;90d: 0</div></div>
+            <div class="kpi-card rose"><div class="kpi-label">DO NOT AUTO-RETRY:</div><div class="kpi-value rose" id="out-kpi-holds">0</div><div class="kpi-meta">Needs mailbox check</div></div>
+            <div class="kpi-card"><div class="kpi-label">Daily Send Cap</div><div class="kpi-value mono" style="font-size:18px;" id="out-kpi-daily-cap">0 / 25</div><div class="kpi-meta" id="out-kpi-casl">CASL Address: —</div></div>
+            <div class="kpi-card"><div class="kpi-label">Channel</div><div class="kpi-value" style="font-size:13px;" id="out-kpi-channel">—</div><div class="kpi-meta mono" id="out-kpi-sender-email">—</div></div>
+          </div>
+
+          <!-- Ambiguous Send / DO NOT AUTO-RETRY: Panel -->
+          <div class="card card-accent-crimson mb-md" id="outreach-holds-panel">
+            <div class="card-header">
+              <h2 class="card-title">🛑 DO NOT AUTO-RETRY: &amp; Ambiguous Send Holds <span class="pill pill-rose mono" id="out-holds-count-pill">0</span></h2>
+              <span class="card-subtitle">Backed by Send Error + OUTREACH_PERSISTED_DISPATCH_GUARDS (max 50 / 45d TTL)</span>
+            </div>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Contact / Company</th>
+                    <th>Email</th>
+                    <th>Send Status</th>
+                    <th>Thread / Draft ID</th>
+                    <th>Draft / Sent At</th>
+                    <th>Error / Hold Reason</th>
+                    <th>Resolution</th>
+                  </tr>
+                </thead>
+                <tbody id="outreach-holds-tbody">
+                  <tr><td colspan="7" class="empty-state"><strong>No ambiguous holds or Draft Failed rows.</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 3-Email Sequence View (AY:BB — 10 Exact Validated Statuses) -->
+          <div class="card mb-md">
+            <div class="card-header">
+              <h2 class="card-title">3-Email Sequence Console (AY:BB)</h2>
+              <span class="card-subtitle">Neutral reply policy — human replies never auto-tag "Sales Qualified"</span>
+            </div>
+            <div class="filter-bar">
+              <div class="filter-group">
+                <select id="outreach-seq-filter" class="select input-inline" aria-label="Filter by sequence status">
+                  <option value="">All 10 Sequence Statuses</option>
+                  <option value="Draft Only (Awaiting Email 1)">Draft Only (Awaiting Email 1)</option>
+                  <option value="Active (Next Due)">Active (Next Due)</option>
+                  <option value="Paused (Out of Office)">Paused (Out of Office)</option>
+                  <option value="Stopped — Replied (Action Needed)">Stopped — Replied (Action Needed)</option>
+                  <option value="Stopped — Deferred">Stopped — Deferred</option>
+                  <option value="Stopped — Referral">Stopped — Referral</option>
+                  <option value="Closed — Not Interested">Closed — Not Interested</option>
+                  <option value="Suppressed - Opt-Out">Suppressed - Opt-Out</option>
+                  <option value="Suppressed - Hard Bounce">Suppressed - Hard Bounce</option>
+                  <option value="Completed (3/3 Sent)">Completed (3/3 Sent)</option>
+                </select>
+                <label class="checkbox-row"><input type="checkbox" id="outreach-due-only"> Due today / overdue only</label>
+                <input type="text" id="outreach-seq-search" class="input input-inline" placeholder="Search contact or note…">
+              </div>
+            </div>
+            <div class="chip-group flex wrap gap-xs mb-sm" id="outreach-seq-counts"></div>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Contact / Company</th>
+                    <th>Email</th>
+                    <th class="text-center">Step</th>
+                    <th>Sequence Status</th>
+                    <th>Next Due</th>
+                    <th>Send / TTL</th>
+                    <th>Reply / Sequence Note</th>
+                  </tr>
+                </thead>
+                <tbody id="outreach-seq-tbody">
+                  <tr><td colspan="7" class="empty-state"><strong>No sequence rows loaded.</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Client-Scoped Suppressions (Lists & Settings 6 cols A:F) -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Suppressions &amp; Whitelists <span class="mono text-muted" style="font-size:11px;">(Lists &amp; Settings A:F)</span></h2>
+              <label class="checkbox-row"><input type="checkbox" id="supp-show-all-scopes"> Show all client scopes (Agency Admin)</label>
+            </div>
+            <div class="form-grid-3 mb-sm">
+              <div class="field">
+                <label for="supp-add-list">List Name (Strict Validation)</label>
+                <select id="supp-add-list" class="select">
+                  <option value="Suppression - Email">Suppression - Email</option>
+                  <option value="Suppression - Opt-Out Email">Suppression - Opt-Out Email</option>
+                  <option value="Suppression - Domain">Suppression - Domain</option>
+                  <option value="Suppression - Competitor Domain">Suppression - Competitor Domain</option>
+                  <option value="Suppression - Internal Exclusion">Suppression - Internal Exclusion</option>
+                  <option value="Whitelist - Verified Domain">Whitelist - Verified Domain</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="supp-add-scope">Client Scope (Col D)</label>
+                <select id="supp-add-scope" class="select">
+                  <option value="">Active Client</option>
+                  <option value="Global">Global</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="supp-add-reason">Reason / Source (Col E)</label>
+                <input type="text" id="supp-add-reason" class="input" placeholder="e.g. Manual opt-out request">
+              </div>
+              <div class="field form-span-2">
+                <label for="supp-add-values">Email(s) or Domain(s) (comma or newline separated)</label>
+                <textarea id="supp-add-values" class="textarea" style="min-height:52px;" placeholder="jane@example.com&#10;competitor.com"></textarea>
+              </div>
+              <div class="field" style="justify-content:flex-end;">
+                <button type="button" class="btn btn-danger" id="btn-supp-add">+ Add to Lists &amp; Settings</button>
+              </div>
+            </div>
+
+            <div class="filter-bar">
+              <div class="filter-group">
+                <select id="supp-filter-list" class="select input-inline" aria-label="Filter list name">
+                  <option value="">All List Types</option>
+                  <option value="Suppression - Domain">Suppression - Domain</option>
+                  <option value="Suppression - Email">Suppression - Email</option>
+                  <option value="Suppression - Competitor Domain">Suppression - Competitor Domain</option>
+                  <option value="Suppression - Opt-Out Email">Suppression - Opt-Out Email</option>
+                  <option value="Suppression - Internal Exclusion">Suppression - Internal Exclusion</option>
+                  <option value="Whitelist - Verified Domain">Whitelist - Verified Domain</option>
+                </select>
+                <select id="supp-filter-status" class="select input-inline" aria-label="Filter active status">
+                  <option value="">All Status</option>
+                  <option value="Active">Active</option>
+                  <option value="Inactive">Inactive</option>
+                </select>
+                <input type="text" id="supp-filter-search" class="input input-inline" placeholder="Search email, domain, reason…">
+              </div>
+            </div>
+
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>List Name</th>
+                    <th>Value</th>
+                    <th>Status</th>
+                    <th>Client Scope</th>
+                    <th>Reason / Source</th>
+                    <th>Date Added</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="supp-tbody">
+                  <tr><td colspan="7" class="empty-state"><strong>Loading suppression rules…</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination-bar" id="supp-pagination"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SCREEN 5: CONFIG / LOGS (31-PARAM CONFIG, GUARDRAILS & LEDGER)
+             ================================================================ -->
+        <section class="screen-pane" id="screen-config" data-screen-pane="config">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Config / Logs</h1>
+              <p class="page-subtitle">Campaign parameters (preserving 31-row Campaign Configuration &amp; 30-col Persona Mapper Settings), guardrails, and logs.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-cfg-new-campaign">+ New Campaign</button>
+              <button type="button" class="btn btn-sm btn-violet" id="btn-cfg-audit-dryrun">🩺 Test Connections &amp; Budget ($0.00)</button>
+              <button type="button" class="btn btn-primary" id="btn-cfg-save-campaign">💾 Save Campaign Settings</button>
+            </div>
+          </div>
+
+          <div class="tab-strip" role="tablist">
+            <button type="button" class="tab-btn active" data-cfg-tab="settings" role="tab">Campaign Settings</button>
+            <button type="button" class="tab-btn" data-cfg-tab="guardrails" role="tab">Guardrails &amp; $0 Audit</button>
+            <button type="button" class="tab-btn" data-cfg-tab="api" role="tab">API_Usage_Log (10 cols)</button>
+            <button type="button" class="tab-btn" data-cfg-tab="execution" role="tab">Execution Logs (6 cols)</button>
+          </div>
+
+          <!-- Sub-tab: Campaign Settings -->
+          <div id="cfg-pane-settings">
+            <div class="grid-2 mb-md">
+              <div class="card">
+                <div class="card-header"><h2 class="card-title">1. Identity &amp; Targeting</h2></div>
+                <div class="form-grid">
+                  <div class="field"><label for="cfg-id">Campaign ID</label><input type="text" id="cfg-id" class="input mono" placeholder="e.g. CMP-008"></div>
+                  <div class="field"><label for="cfg-name">Campaign Name</label><input type="text" id="cfg-name" class="input" placeholder="e.g. Energy US"></div>
+                  <div class="field"><label for="cfg-owner">Client / Owner (Col C)</label><input type="text" id="cfg-owner" class="input" readonly></div>
+                  <div class="field">
+                    <label for="cfg-status">Campaign Status (Col D)</label>
+                    <select id="cfg-status" class="select">
+                      <option value="Draft">Draft</option>
+                      <option value="Active">Active</option>
+                      <option value="Paused">Paused</option>
+                      <option value="Completed">Completed</option>
+                      <option value="Pilot Active">Pilot Active</option>
+                    </select>
+                  </div>
+                  <div class="field"><label for="cfg-country">Target Countries / Regions</label><input type="text" id="cfg-country" class="input" placeholder="United States &amp; Canada"></div>
+                  <div class="field"><label for="cfg-industry">Target Industries</label><input type="text" id="cfg-industry" class="input" placeholder="Energy, CleanTech &amp; Utilities"></div>
+                  <div class="field"><label for="cfg-size">Company Size (FTEs)</label><input type="text" id="cfg-size" class="input" placeholder="50 - 250 employees"></div>
+                  <div class="field"><label for="cfg-limit">Discovery Limit</label><input type="number" id="cfg-limit" class="input mono" min="1" max="50" value="5"></div>
+                  <div class="field"><label for="cfg-personas-per-co">Personas Per Company (1–5)</label><input type="number" id="cfg-personas-per-co" class="input mono" min="1" max="5" value="2"></div>
+                  <div class="field"><label for="cfg-evidence-months">Evidence Period (Months)</label><select id="cfg-evidence-months" class="select"><option value="6">6 Months</option><option value="12" selected>12 Months</option><option value="24">24 Months</option></select></div>
+                  <div class="field form-span-2">
+                    <label for="cfg-depth">Research Depth</label>
+                    <select id="cfg-depth" class="select">
+                      <option value="Standard">Standard</option>
+                      <option value="Deep Persona" selected>Deep Persona</option>
+                      <option value="Comprehensive / Forensic">Comprehensive / Forensic</option>
+                    </select>
+                  </div>
+                  <div class="field form-span-2"><label for="cfg-titles">Target Persona Titles (; delimited)</label><textarea id="cfg-titles" class="textarea" style="min-height:52px;" placeholder="VP Procurement; Head of Supply Chain; Director of Sustainability"></textarea></div>
+                  <div class="field form-span-2"><label for="cfg-focus">Campaign Focus</label><input type="text" id="cfg-focus" class="input" placeholder="Primary value proposition hook"></div>
+                  <div class="field form-span-2"><label for="cfg-keywords">Search Keywords</label><input type="text" id="cfg-keywords" class="input" placeholder="Scope 3, CSRD, GHG Protocol, compliance audits"></div>
+                  <div class="field form-span-2">
+                    <label for="cfg-preset-need">Manual Business Needs Preset</label>
+                    <select id="cfg-preset-need" class="select">
+                      <option value="">-- Optional Quick-Load Preset --</option>
+                      <option value="esg_reporting">ESG Data Management and Reporting (CSRD/GRI, Scope 3, Audit Readiness)</option>
+                      <option value="procurement">Procurement &amp; Supply Chain</option>
+                      <option value="cybersecurity">Cybersecurity &amp; IT</option>
+                      <option value="enterprise_saas">Enterprise SaaS</option>
+                      <option value="fintech">FinTech &amp; Banking</option>
+                      <option value="hr_talent">HR &amp; People Ops</option>
+                    </select>
+                  </div>
+                  <div class="field form-span-2"><label for="cfg-custom-needs">Manual Business Needs &amp; Triggers</label><textarea id="cfg-custom-needs" class="textarea" rows="4" placeholder="- Specific pain points, software migrations, or buying triggers"></textarea></div>
+                </div>
+              </div>
+
+              <div class="flex-col gap-md">
+                <div class="card">
+                  <div class="card-header"><h2 class="card-title">2. Unified Scoring &amp; Automation</h2></div>
+                  <div class="form-grid">
+                    <div class="field"><label for="cfg-weight-bn">Business Need Fit (%)</label><input type="number" id="cfg-weight-bn" class="input mono" min="0" max="100" value="60"></div>
+                    <div class="field"><label for="cfg-weight-icp">ICP Fit (%)</label><input type="number" id="cfg-weight-icp" class="input mono" min="0" max="100" value="40"></div>
+                    <div class="form-span-2 weight-meter ok" id="cfg-weight-meter">Total: 100% (Business Need 60% + ICP 40%)</div>
+                    <div class="field"><label for="cfg-min-company">Min Company Score</label><input type="number" id="cfg-min-company" class="input mono" min="0" max="100" value="80"></div>
+                    <div class="field"><label for="cfg-min-persona">Min Persona Fit</label><input type="number" id="cfg-min-persona" class="input mono" min="0" max="100" value="85"></div>
+                    <div class="field"><label for="cfg-min-email">Min Email Priority</label><input type="number" id="cfg-min-email" class="input mono" min="0" max="100" value="80"></div>
+                    <div class="field"><label for="cfg-ew-company">Email Wt: Company</label><input type="text" id="cfg-ew-company" class="input mono" value="40%"></div>
+                    <div class="field"><label for="cfg-ew-persona">Email Wt: Persona</label><input type="text" id="cfg-ew-persona" class="input mono" value="35%"></div>
+                    <div class="field"><label for="cfg-ew-signal">Email Wt: Signal</label><input type="text" id="cfg-ew-signal" class="input mono" value="25%"></div>
+                    <div class="field">
+                      <label for="cfg-workflow-mode">Workflow Mode</label>
+                      <select id="cfg-workflow-mode" class="select">
+                        <option value="Manual">Manual (Step-by-Step)</option>
+                        <option value="Auto">Auto (Drafts-Only)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="cfg-ai-critic">AI QA Critic</label>
+                      <select id="cfg-ai-critic" class="select">
+                        <option value="false">OFF ($0.00 Rules Only)</option>
+                        <option value="true">ON (1-Pass AI Check)</option>
+                      </select>
+                    </div>
+                    <div class="form-span-2 flex gap-xs wrap mt-xs">
+                      <span class="pill pill-emerald mono">🔒 HUMAN_APPROVAL_REQUIRED = TRUE</span>
+                      <span class="pill pill-emerald mono">🔒 AUTO_SEND_ENABLED = FALSE</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-header"><h2 class="card-title">3. Providers, Sender &amp; Email 1 CTA</h2></div>
+                  <div class="form-grid">
+                    <div class="field">
+                      <label for="cfg-ai-provider">AI Provider</label>
+                      <select id="cfg-ai-provider" class="select">
+                        <option value="GEMINI">GEMINI</option>
+                        <option value="OPENAI">OPENAI</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="cfg-ai-model">AI Model</label>
+                      <select id="cfg-ai-model" class="select">
+                        <option value="gemini-3.8-flash" selected>gemini-3.8-flash (Balanced Default)</option>
+                        <option value="gemini-helium">gemini-helium ($1.50/$7.50 — Fast)</option>
+                        <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                        <option value="gemini-4-neon">gemini-4-neon</option>
+                        <option value="gemini-4-argon">gemini-4-argon</option>
+                        <option value="gemini-4-carbon">gemini-4-carbon</option>
+                        <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                        <option value="gpt-4o">gpt-4o</option>
+                        <option value="gpt-4o-mini">gpt-4o-mini</option>
+                        <option value="gpt-4.1">gpt-4.1</option>
+                        <option value="o4-mini">o4-mini</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="cfg-search-provider">Search API</label>
+                      <select id="cfg-search-provider" class="select">
+                        <option value="None (AI Grounding Only)">None (AI Grounding Only)</option>
+                        <option value="Serper.dev (Google Search)">Serper.dev (Google Search)</option>
+                        <option value="SearchAPI.io (Google Search)">SearchAPI.io (Google Search)</option>
+                        <option value="SerpApi (Google Search)">SerpApi (Google Search)</option>
+                        <option value="Custom HTTPS">Custom HTTPS</option>
+                      </select>
+                    </div>
+                    <div class="field"><label for="cfg-search-endpoint">Custom Search Endpoint</label><input type="text" id="cfg-search-endpoint" class="input mono" placeholder="https://…"></div>
+                    <div class="field">
+                      <label for="cfg-b2b-provider">B2B Database</label>
+                      <select id="cfg-b2b-provider" class="select">
+                        <option value="None">None</option>
+                        <option value="Apollo.io">Apollo.io</option>
+                        <option value="Hunter.io">Hunter.io</option>
+                        <option value="People Data Labs">People Data Labs</option>
+                        <option value="Auto Waterfall (Apollo -> Hunter -> PDL)">Auto Waterfall (Apollo -&gt; Hunter -&gt; PDL)</option>
+                        <option value="Custom HTTPS">Custom HTTPS</option>
+                      </select>
+                    </div>
+                    <div class="field"><label for="cfg-b2b-endpoint">Custom B2B Endpoint</label><input type="text" id="cfg-b2b-endpoint" class="input mono" placeholder="https://…"></div>
+                    <div class="field">
+                      <label for="cfg-verifier-provider">Email Verifier</label>
+                      <select id="cfg-verifier-provider" class="select">
+                        <option value="ZeroBounce">ZeroBounce</option>
+                        <option value="MillionVerifier">MillionVerifier</option>
+                        <option value="NeverBounce">NeverBounce</option>
+                        <option value="Custom HTTPS">Custom HTTPS</option>
+                        <option value="None">None</option>
+                      </select>
+                    </div>
+                    <div class="field"><label for="cfg-verifier-endpoint">Verifier Endpoint</label><input type="text" id="cfg-verifier-endpoint" class="input mono" placeholder="Optional for standard"></div>
+                    <div class="field form-span-2">
+                      <label for="cfg-sender-provider">Email Sender Provider</label>
+                      <select id="cfg-sender-provider" class="select">
+                        <option value="Workspace Gmail (Drafts Only)">Workspace Gmail (Drafts Only)</option>
+                        <option value="Workspace Gmail (Direct Send)">Workspace Gmail (Direct Send)</option>
+                        <option value="Microsoft 365 (Drafts Only)">Microsoft 365 (Drafts Only)</option>
+                        <option value="Microsoft 365 (Direct Send)">Microsoft 365 (Direct Send)</option>
+                        <option value="Smartlead">Smartlead</option>
+                        <option value="Instantly">Instantly</option>
+                        <option value="Custom Webhook">Custom Webhook</option>
+                      </select>
+                    </div>
+                    <div class="field form-span-2"><label for="cfg-sender-endpoint">Sender Endpoint / Sequencer Campaign ID</label><input type="text" id="cfg-sender-endpoint" class="input mono" placeholder="Blank for Gmail / M365"></div>
+                    <div class="field"><label for="cfg-sender-name">Sender Display Name</label><input type="text" id="cfg-sender-name" class="input"></div>
+                    <div class="field"><label for="cfg-sender-title">Sender Title</label><input type="text" id="cfg-sender-title" class="input"></div>
+                    <div class="field form-span-2"><label for="cfg-sender-company">Sender Company</label><input type="text" id="cfg-sender-company" class="input"></div>
+                    <div class="field"><label for="cfg-sender-email">Sender Email / Mailbox</label><input type="text" id="cfg-sender-email" class="input mono"></div>
+                    <div class="field"><label for="cfg-replyto-email">Reply-To Email</label><input type="text" id="cfg-replyto-email" class="input mono"></div>
+                    <div class="field form-span-2"><label for="cfg-email-cta">Campaign Email CTA (supports {{company}} &amp; {{industry}})</label><textarea id="cfg-email-cta" class="textarea" style="min-height:52px;" placeholder="Leave blank for smart role-appropriate default CTA"></textarea></div>
+                  </div>
+                  <div class="hint mt-xs">Note: gemini-3.8-flash intro rate ($0.75 / $3.75 per 1M) transitions to $1.50 / $7.50 on Jan 1, 2027. Search Grounding requires Paid Tier Gemini; pair Free-Tier Gemini with an external Search API.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Guardrails & $0 Audit -->
+          <div id="cfg-pane-guardrails" class="hidden">
+            <div class="lock-banner info mb-sm">
+              <div class="lock-banner-main">
+                <span class="lock-banner-icon" aria-hidden="true">🔑</span>
+                <div>
+                  <div class="lock-banner-title">Secret Hygiene — Script Properties Only</div>
+                  <div>Raw API keys and <span class="mono">CLIENT_{NAME}_*</span> secrets are never rendered or edited in the browser or sheet cells. Manage secrets solely in Apps Script → Project Settings → Script Properties.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card mb-md">
+              <div class="card-header"><h2 class="card-title">$0.00 Dry-Run Connection &amp; Budget Audit</h2></div>
+              <div class="audit-list" id="cfg-audit-results">
+                <div class="empty-state"><strong>Click "Test Connections &amp; Budget ($0.00)" above to run a read-only check.</strong></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">Client Guardrails &amp; Agent Settings (JS-Filtered)</h2>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-cfg-save-guardrails">Save Guardrails</button>
+              </div>
+              <div class="table-wrap compact">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Category</th>
+                      <th>Setting Key</th>
+                      <th>Value / Status</th>
+                      <th>Description</th>
+                    </tr>
+                  </thead>
+                  <tbody id="cfg-guardrails-tbody">
+                    <tr><td colspan="4" class="empty-state"><strong>Loading Agent Settings…</strong></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: API_Usage_Log -->
+          <div id="cfg-pane-api" class="hidden">
+            <div class="filter-bar">
+              <div class="filter-group">
+                <input type="text" id="log-api-service" class="input input-inline" placeholder="Service / Model">
+                <select id="log-api-status" class="select input-inline">
+                  <option value="">All Status</option>
+                  <option value="SUCCESS">SUCCESS</option>
+                  <option value="ERROR">ERROR</option>
+                  <option value="OUT_OF_CREDITS">OUT_OF_CREDITS</option>
+                  <option value="PARSE_ERROR">PARSE_ERROR</option>
+                  <option value="MISS">MISS</option>
+                </select>
+                <input type="date" id="log-api-from" class="input input-inline">
+                <input type="date" id="log-api-to" class="input input-inline">
+                <input type="text" id="log-api-search" class="input input-inline" placeholder="Search [LogID], details…">
+                <label class="checkbox-row"><input type="checkbox" id="log-api-all-clients"> All clients</label>
+              </div>
+              <div class="filter-group">
+                <button type="button" class="btn btn-sm btn-ghost" id="btn-log-api-apply">Filter</button>
+                <button type="button" class="btn btn-sm btn-warn" id="btn-log-rebuild-ledger">Rebuild O(1) Ledger</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Campaign</th>
+                    <th>Service</th>
+                    <th>Operation</th>
+                    <th>HTTP</th>
+                    <th class="text-right">In / Out</th>
+                    <th class="text-right">Cost ($)</th>
+                    <th>Status</th>
+                    <th>Details (Redacted)</th>
+                  </tr>
+                </thead>
+                <tbody id="cfg-api-tbody">
+                  <tr><td colspan="9" class="empty-state"><strong>Loading API_Usage_Log…</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination-bar" id="cfg-api-pagination"></div>
+          </div>
+
+          <!-- Sub-tab: Execution Logs -->
+          <div id="cfg-pane-execution" class="hidden">
+            <div class="filter-bar">
+              <div class="filter-group">
+                <input type="text" id="log-exec-action" class="input input-inline" placeholder="Action (e.g. AUTO_)">
+                <select id="log-exec-status" class="select input-inline">
+                  <option value="">All Status</option>
+                  <option value="SUCCESS">SUCCESS</option>
+                  <option value="INFO">INFO</option>
+                  <option value="WARN">WARN</option>
+                  <option value="ERROR">ERROR</option>
+                </select>
+                <input type="date" id="log-exec-from" class="input input-inline">
+                <input type="date" id="log-exec-to" class="input input-inline">
+                <input type="text" id="log-exec-search" class="input input-inline" placeholder="Search target, details…">
+              </div>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-log-exec-apply">Filter</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Campaign</th>
+                    <th>Action</th>
+                    <th>Target</th>
+                    <th>Status</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody id="cfg-exec-tbody">
+                  <tr><td colspan="6" class="empty-state"><strong>Loading Execution Logs…</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination-bar" id="cfg-exec-pagination"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             SCREEN 6: REPORT STUDIO (EPHEMERAL JSON — ZERO BLOB STORAGE)
+             ================================================================ -->
+        <section class="screen-pane" id="screen-reports" data-screen-pane="reports">
+          <div class="page-header no-print">
+            <div>
+              <h1 class="page-title">Report Studio</h1>
+              <p class="page-subtitle">Single-client ephemeral briefings rendered client-side. Zero report or chart blobs written to PropertiesService.</p>
+            </div>
+            <div class="page-actions">
+              <span class="pill pill-emerald mono">0B PropertiesService Blobs</span>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-rep-generate">Generate Preview</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-rep-print" disabled>🖨 Print / PDF</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-rep-export-csv" disabled>⬇ CSV Pack</button>
+              <button type="button" class="btn btn-sm btn-violet" id="btn-rep-export-html" disabled>⬇ Standalone HTML</button>
+            </div>
+          </div>
+
+          <div class="card mb-md no-print">
+            <div class="form-grid-3">
+              <div class="field">
+                <label for="rep-scope">Report Scope (Single-Client Locked)</label>
+                <select id="rep-scope" class="select">
+                  <option value="campaign">Single Campaign</option>
+                  <option value="client_portfolio">Active Client Portfolio</option>
+                  <option value="deliverability">Deliverability &amp; Sequence Audit</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="rep-template">Template</label>
+                <select id="rep-template" class="select">
+                  <option value="executive">Executive Client Brief</option>
+                  <option value="evidence_dossier">Account &amp; Evidence Dossier</option>
+                  <option value="deliverability_audit">Deliverability &amp; Sequence Health</option>
+                  <option value="internal_cost">Internal Cost &amp; ROI Summary</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="rep-title-override">Header Label Override (Optional)</label>
+                <input type="text" id="rep-title-override" class="input" placeholder="Defaults to Growth Signal">
+              </div>
+            </div>
+            <div class="flex items-center justify-between wrap gap-sm mt-xs">
+              <div class="flex wrap gap-md">
+                <label class="checkbox-row"><input type="checkbox" id="rep-redact-costs" checked> <strong>Redact Internal API Costs &amp; Score Rationales</strong> (Recommended ON)</label>
+                <label class="checkbox-row"><input type="checkbox" id="rep-sec-funnel" checked> Funnel</label>
+                <label class="checkbox-row"><input type="checkbox" id="rep-sec-deliv" checked> Deliverability</label>
+                <label class="checkbox-row"><input type="checkbox" id="rep-sec-seq" checked> Sequence (AY:BB)</label>
+                <label class="checkbox-row"><input type="checkbox" id="rep-sec-accounts" checked> Top Accounts</label>
+                <label class="checkbox-row"><input type="checkbox" id="rep-sec-evidence" checked> Evidence</label>
+              </div>
+            </div>
+          </div>
+
+          <div id="rep-unredacted-warn" class="lock-banner warn hidden mb-sm no-print">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">⚠</span>
+              <div>
+                <div class="lock-banner-title">Internal Cost &amp; Rationale Exposure Active</div>
+                <div>Cost redaction is OFF. Do not share exported PDF/HTML/CSV files externally with clients while internal API spend and score rationales are visible.</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="rep-mismatch-stamp" class="lock-banner banner-mismatch hidden mb-sm">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">🚨</span>
+              <div>
+                <div class="lock-banner-title">INTEGRITY STAMP: RECONCILIATION MISMATCH</div>
+                <div id="rep-mismatch-stamp-text">Deliverability counts are not fully reconciled. Treat figures as provisional.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="report-preview" id="report-preview-mount">
+            <div class="empty-state">
+              <strong>Ready to build an ephemeral Growth Signal report.</strong>
+              Choose a scope and template above, then click <em>Generate Preview</em>.
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             OPS 1: CLIENT & RELAY SETUP HUB
+             ================================================================ -->
+        <section class="screen-pane" id="screen-clients" data-screen-pane="clients">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Client &amp; Relay Setup</h1>
+              <p class="page-subtitle">Manage Lists &amp; Settings Client - Account registry (Active/Inactive) and verify CLIENT_{NAME}_* isolation readiness.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-clients-refresh">↻ Refresh Workspaces</button>
+            </div>
+          </div>
+
+          <div class="card mb-md">
+            <div class="card-header"><h2 class="card-title">Add New Client Workspace</h2></div>
+            <div class="flex items-center wrap gap-sm">
+              <input type="text" id="client-add-name" class="input" style="max-width:300px;" placeholder="e.g. Acme Corp">
+              <button type="button" class="btn btn-primary" id="btn-client-add">+ Register Client</button>
+              <span class="hint">External clients strictly require <span class="mono">CLIENT_{NAME}_*</span> Script Properties (zero fallback to Growth Target).</span>
+            </div>
+          </div>
+
+          <div class="card mb-md">
+            <div class="card-header"><h2 class="card-title">Registered Client Workspaces</h2></div>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Client / Owner</th>
+                    <th>Status</th>
+                    <th>Isolation Prefix</th>
+                    <th class="text-right">Campaigns</th>
+                    <th>AI</th>
+                    <th>Search / B2B</th>
+                    <th>Verifier</th>
+                    <th>Relay / M365</th>
+                    <th>CASL Addr.</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="clients-tbody">
+                  <tr><td colspan="10" class="empty-state"><strong>Loading client workspaces…</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">ClientGmailRelay.gs (v2.4) &amp; M365 Checklist</h2>
+              <span class="pill pill-cyan mono">Zero Client Passwords</span>
+            </div>
+            <div class="audit-list">
+              <div class="audit-row"><span>1.</span><span>External client deploys standalone <strong>ClientGmailRelay.gs v2.4</strong> inside their own Google Workspace mailbox with a strong 16+ char <span class="mono">RELAY_SECRET</span>.</span></div>
+              <div class="audit-row"><span>2.</span><span>Publish as Web App: <em>Execute as: Me</em>, <em>Who has access: Anyone</em> (protected by <span class="mono">RELAY_SECRET</span>).</span></div>
+              <div class="audit-row"><span>3.</span><span>Store <span class="mono">CLIENT_{NAME}_GMAIL_RELAY_URL</span> and <span class="mono">CLIENT_{NAME}_GMAIL_RELAY_SECRET</span> strictly in Master Apps Script → Project Settings → Script Properties.</span></div>
+              <div class="audit-row"><span>4.</span><span>For Microsoft 365, set <span class="mono">CLIENT_{NAME}_MS_TENANT_ID</span>, <span class="mono">_MS_CLIENT_ID</span>, and <span class="mono">_MS_CLIENT_SECRET</span> with Exchange primary mailbox in Sender Email.</span></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             OPS 2: TRIGGERS, LEASES & QUOTA MONITOR
+             ================================================================ -->
+        <section class="screen-pane" id="screen-triggers" data-screen-pane="triggers">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Triggers &amp; Leases</h1>
+              <p class="page-subtitle">Time-driven triggers, active execution leases, PropertiesService 500KB / 9KB quota telemetry, and upcoming follow-up due dates.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-trig-refresh">↻ Refresh Status</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-trig-toggle-hourly">Enable Hourly Sync</button>
+            </div>
+          </div>
+
+          <div class="grid-3 mb-md">
+            <div class="card">
+              <div class="kpi-label">Hourly Deliverability Trigger</div>
+              <div class="mt-xs" id="trig-hourly-status"><span class="pill pill-slate">Checking…</span></div>
+              <div class="hint mt-xs">Calls <span class="mono">syncEmailDeliverabilityEvents</span> hourly</div>
+            </div>
+            <div class="card">
+              <div class="kpi-label">Auto Pipeline Continuation</div>
+              <div class="mt-xs" id="trig-auto-status"><span class="pill pill-slate">Idle</span></div>
+              <div class="hint mt-xs" id="trig-auto-meta">No scheduled continuation</div>
+            </div>
+            <div class="card">
+              <div class="kpi-label">Active Runtime Leases</div>
+              <div class="flex-col gap-xs mt-xs" id="trig-leases-list"></div>
+            </div>
+          </div>
+
+          <div class="grid-2 mb-md">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">ScriptProperties Quota (500KB / 9KB Key Cap)</h2><span class="pill pill-emerald mono" id="trig-sp-status">OK</span></div>
+              <div class="meter mb-xs"><div class="meter-fill ok" id="trig-sp-meter" style="width:0%;"></div></div>
+              <div class="hint mono" id="trig-sp-meta">0 B / 512,000 B (0.0%)</div>
+              <div class="audit-list mt-sm" id="trig-sp-largest"></div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">DocumentProperties Quota (Compact State)</h2><span class="pill pill-emerald mono" id="trig-dp-status">OK</span></div>
+              <div class="meter mb-xs"><div class="meter-fill ok" id="trig-dp-meter" style="width:0%;"></div></div>
+              <div class="hint mono" id="trig-dp-meta">0 B / 512,000 B (0.0%)</div>
+              <div class="audit-list mt-sm" id="trig-dp-largest"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">Upcoming Follow-Up Due Dates &amp; OOO Returns (Next 7 Days)</h2></div>
+            <div class="table-wrap compact">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Due Date</th>
+                    <th>Campaign</th>
+                    <th>Contact / Company</th>
+                    <th>Email</th>
+                    <th class="text-center">Step</th>
+                    <th>Sequence Status</th>
+                  </tr>
+                </thead>
+                <tbody id="trig-upcoming-tbody">
+                  <tr><td colspan="6" class="empty-state"><strong>No follow-ups due within 7 days.</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             OPS 3: DIAGNOSTICS & VERIFICATION SUITE
+             ================================================================ -->
+        <section class="screen-pane" id="screen-diagnostics" data-screen-pane="diagnostics">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">Diagnostics</h1>
+              <p class="page-subtitle">15-tab audit, PropertiesService quota check, 185 offline checks ($0.00), and &gt;1,000-row Deliverability verification.</p>
+            </div>
+            <div class="page-actions">
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-diag-run-setup">Repair Sheets &amp; Dropdowns</button>
+              <button type="button" class="btn btn-sm btn-violet" id="btn-diag-run-over1000">Test &gt;1,000 Rows</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-diag-run-suite">Run Audit + 185 Offline Checks ($0.00)</button>
+            </div>
+          </div>
+
+          <div class="lock-banner warn mb-md">
+            <div class="lock-banner-main">
+              <span class="lock-banner-icon" aria-hidden="true">ℹ</span>
+              <div>
+                <div class="lock-banner-title">PilotSandboxRunner.js Pending Schema Alignment</div>
+                <div>Update <code>PilotSandboxRunner.js</code> headers to 16-col Company Intelligence, 30-col Persona Mapper Settings, 31-param Campaign Configuration, and 54-col Queue before running <code>runPilotOnRealSheets()</code>.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2 mb-md">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">15-Tab Spreadsheet Audit</h2><span class="pill pill-slate mono" id="diag-audit-badge">Pending</span></div>
+              <pre class="code-block" id="diag-audit-out">Run diagnostics to inspect all 15 tabs, active triggers, and security warnings.</pre>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">Verification Suites &amp; Quota Health</h2><span class="pill pill-slate mono" id="diag-suite-badge">Pending</span></div>
+              <div class="audit-list mb-sm" id="diag-quota-out"></div>
+              <pre class="code-block" id="diag-offline-out">Offline unit test output (runOfflineSampleChecks) appears here.</pre>
+              <pre class="code-block mt-sm hidden" id="diag-over1000-out"></pre>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       SLIDE-OVER DRAWER 1: COMPANY INTELLIGENCE & EVIDENCE DRAWER
+       ====================================================================== -->
+  <div class="drawer-backdrop" id="drawer-company-backdrop"></div>
+  <aside class="drawer" id="drawer-company" role="dialog" aria-modal="true" aria-labelledby="drawer-company-title">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title" id="drawer-company-title">Account Intelligence</h2>
+        <div class="hint mono mt-xs" id="drawer-company-sub"></div>
+      </div>
+      <button type="button" class="rail-toggle-btn" data-close-drawer="company" aria-label="Close drawer">✕</button>
+    </div>
+    <div class="drawer-body" id="drawer-company-body">
+      <div class="drawer-section">
+        <h3 class="drawer-section-title">Option 2A Status &amp; Firmographics</h3>
+        <div id="drawer-company-meta"></div>
+      </div>
+      <div class="drawer-section">
+        <h3 class="drawer-section-title">Company Score Rationale (60/40 Weighted JS Breakdown)</h3>
+        <div class="rationale-box" id="drawer-company-rationale">—</div>
+      </div>
+      <div class="drawer-section">
+        <h3 class="drawer-section-title">Evidence URLs</h3>
+        <div id="drawer-company-urls"></div>
+      </div>
+      <div class="drawer-section">
+        <h3 class="drawer-section-title">Grounded Research Evidence Claims (9 cols)</h3>
+        <div id="drawer-company-evidence"></div>
+      </div>
+    </div>
+    <div class="drawer-footer">
+      <div class="flex gap-xs">
+        <button type="button" class="btn btn-sm btn-success" id="btn-drawer-co-accept">✓ Accept (Qualified)</button>
+        <button type="button" class="btn btn-sm btn-warn" id="btn-drawer-co-pending">↺ Pending</button>
+        <button type="button" class="btn btn-sm btn-danger" id="btn-drawer-co-reject">✕ Reject</button>
+      </div>
+      <button type="button" class="btn btn-sm btn-ghost" data-close-drawer="company">Close</button>
+    </div>
+  </aside>
+
+  <!-- ======================================================================
+       SLIDE-OVER DRAWER 2: PROSPECT COPY, VERIFICATION & AW:AX DRAWER
+       ====================================================================== -->
+  <div class="drawer-backdrop" id="drawer-prospect-backdrop"></div>
+  <aside class="drawer wide" id="drawer-prospect" role="dialog" aria-modal="true" aria-labelledby="drawer-prospect-title">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title" id="drawer-prospect-title">Prospect Inspection</h2>
+        <div class="hint mono mt-xs" id="drawer-prospect-sub"></div>
+      </div>
+      <button type="button" class="rail-toggle-btn" data-close-drawer="prospect" aria-label="Close drawer">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div id="drawer-prospect-warnings" class="flex-col gap-xs mb-sm"></div>
+
+      <div class="drawer-section">
+        <h3 class="drawer-section-title">Contact, Discovery &amp; &gt;90d Verification TTL</h3>
+        <div id="drawer-prospect-verif-meta"></div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="flex items-center justify-between mb-xs">
+          <h3 class="drawer-section-title" style="margin:0;">Email 1 Draft Editor (Outreach_Sequence_Skill.md)</h3>
+          <div class="flex items-center gap-xs">
+            <span id="drawer-prospect-path-pill" class="pill pill-slate">Path —</span>
+            <span id="drawer-prospect-wordcount" class="mono text-muted" style="font-size:11px;">0 words</span>
+          </div>
+        </div>
+        <div class="field"><label for="dp-subject">Draft Subject</label><input type="text" id="dp-subject" class="input"></div>
+        <div class="field"><label for="dp-hook">Personalized Hook (Keep blank on Path B Generic)</label><input type="text" id="dp-hook" class="input"></div>
+        <div class="field"><label for="dp-body">Draft Email Body (Target 70–130 words)</label><textarea id="dp-body" class="textarea" rows="7"></textarea></div>
+      </div>
+
+      <div class="drawer-section">
+        <h3 class="drawer-section-title">Compliance Provenance (Cols AW:AX)</h3>
+        <div class="form-grid">
+          <div class="field"><label for="dp-jurisdiction">Col AW: Jurisdiction</label><input type="text" id="dp-jurisdiction" class="input" placeholder="e.g. Canada (CASL), USA (CAN-SPAM)"></div>
+          <div class="field"><label for="dp-lawful-basis">Col AX: Lawful Basis / Provenance</label><input type="text" id="dp-lawful-basis" class="input" placeholder="e.g. Public Web Source, B2B Database"></div>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <h3 class="drawer-section-title">Sequence Tracking (Cols AY:BB) &amp; Reviewer Notes</h3>
+        <div class="form-grid">
+          <div class="field">
+            <label for="dp-seq-status">Sequence Status (Col AZ)</label>
+            <select id="dp-seq-status" class="select">
+              <option value="Draft Only (Awaiting Email 1)">Draft Only (Awaiting Email 1)</option>
+              <option value="Active (Next Due)">Active (Next Due)</option>
+              <option value="Paused (Out of Office)">Paused (Out of Office)</option>
+              <option value="Stopped — Replied (Action Needed)">Stopped — Replied (Action Needed)</option>
+              <option value="Stopped — Deferred">Stopped — Deferred</option>
+              <option value="Stopped — Referral">Stopped — Referral</option>
+              <option value="Closed — Not Interested">Closed — Not Interested</option>
+              <option value="Suppressed - Opt-Out">Suppressed - Opt-Out</option>
+              <option value="Suppressed - Hard Bounce">Suppressed - Hard Bounce</option>
+              <option value="Completed (3/3 Sent)">Completed (3/3 Sent)</option>
+            </select>
+          </div>
+          <div class="field"><label for="dp-next-due">Next Follow-Up Due (Col BA)</label><input type="date" id="dp-next-due" class="input mono"></div>
+          <div class="field form-span-2"><label for="dp-seq-note">Reply / Sequence Note (Col BB)</label><input type="text" id="dp-seq-note" class="input"></div>
+          <div class="field form-span-2"><label for="dp-reviewer-notes">Reviewer Notes</label><input type="text" id="dp-reviewer-notes" class="input"></div>
+        </div>
+      </div>
+    </div>
+    <div class="drawer-footer">
+      <div class="flex gap-xs wrap">
+        <button type="button" class="btn btn-sm btn-violet" id="btn-drawer-p-verify">🔎 Re-Verify</button>
+        <button type="button" class="btn btn-sm btn-success" id="btn-drawer-p-approve">✓ Approve</button>
+        <button type="button" class="btn btn-sm btn-danger" id="btn-drawer-p-reject">✕ Reject</button>
+      </div>
+      <div class="flex gap-xs">
+        <button type="button" class="btn btn-sm btn-primary" id="btn-drawer-p-save">Save Changes</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-close-drawer="prospect">Close</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ======================================================================
+       MODALS: TYPED-YES DIRECT SEND, CATCH-ALL CONFIRM, HOLD RESOLUTION, GENERIC
+       ====================================================================== -->
+  <div class="modal-backdrop" id="modal-direct-send" role="dialog" aria-modal="true" aria-labelledby="modal-ds-title">
+    <div class="modal danger">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modal-ds-title">Confirm LIVE Direct Send (Email 1 Only)</h3>
+        <button type="button" class="rail-toggle-btn" data-close-modal="modal-direct-send" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="lock-banner critical mb-sm">
+          <div class="lock-banner-main">
+            <span class="lock-banner-icon" aria-hidden="true">⚠</span>
+            <div>This dispatches <strong>real Email 1 messages</strong> from the configured Direct Send / Sequencer channel for Active campaign <span id="modal-ds-campaign" class="code-id">—</span>. Follow-ups (Email 2/3) remain Drafts-Only.</div>
+          </div>
+        </div>
+        <div class="hint mb-sm" id="modal-ds-summary"></div>
+        <div class="field">
+          <label for="modal-ds-confirm-input">Type YES to unlock Direct Send</label>
+          <input type="text" id="modal-ds-confirm-input" class="input mono" autocomplete="off" placeholder="Type YES exactly">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-direct-send">Cancel</button>
+        <button type="button" class="btn btn-sm btn-danger" id="btn-confirm-direct-send" disabled>Send Approved Email 1 Now</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-catchall" role="dialog" aria-modal="true" aria-labelledby="modal-ca-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modal-ca-title">Confirm Catch-All / Risky Approval</h3>
+        <button type="button" class="rail-toggle-btn" data-close-modal="modal-catchall" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-top:0;">Selected contact(s) carry higher bounce risk (<span class="mono">catch-all</span> / <span class="mono">risky</span>):</p>
+        <div class="audit-list" id="modal-ca-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-catchall">Cancel</button>
+        <button type="button" class="btn btn-sm btn-success" id="btn-ca-valid-only">Approve Valid Only</button>
+        <button type="button" class="btn btn-sm btn-warn" id="btn-ca-allow-all">Approve Including Catch-All/Risky</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-resolve-hold" role="dialog" aria-modal="true" aria-labelledby="modal-rh-title">
+    <div class="modal danger">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modal-rh-title">Resolve DO NOT AUTO-RETRY: Hold</h3>
+        <button type="button" class="rail-toggle-btn" data-close-modal="modal-resolve-hold" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="modal-rh-meta" class="rationale-box mb-sm"></div>
+        <label class="checkbox-row mb-sm">
+          <input type="checkbox" id="modal-rh-checked">
+          <span>I manually inspected the mailbox <strong>Sent</strong> and <strong>Drafts</strong> folders for this recipient.</span>
+        </label>
+        <div class="field">
+          <label for="modal-rh-note">Operator Audit Note</label>
+          <input type="text" id="modal-rh-note" class="input" placeholder="e.g. Confirmed in Sent folder at 14:22">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-resolve-hold">Cancel</button>
+        <button type="button" class="btn btn-sm btn-success" id="btn-rh-confirm-sent" disabled>CONFIRM_ALREADY_SENT</button>
+        <button type="button" class="btn btn-sm btn-warn" id="btn-rh-confirm-requeue" disabled>CONFIRM_NOT_SENT_REQUEUE</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-generic-confirm" role="dialog" aria-modal="true" aria-labelledby="modal-gc-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modal-gc-title">Confirm Action</h3>
+        <button type="button" class="rail-toggle-btn" data-close-modal="modal-generic-confirm" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body" id="modal-gc-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-sm btn-ghost" data-close-modal="modal-generic-confirm">Cancel</button>
+        <button type="button" class="btn btn-sm btn-primary" id="btn-gc-confirm">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST STACK -->
+  <div class="toast-stack no-print" id="gs-toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- ======================================================================
+       SAFE SERVER BOOTSTRAP & MINIMAL SHELL HOOKS (READY FOR App.html / ReportView.html)
+       ====================================================================== -->
+  <script>
+    window.GS = window.GS || {
+      initialPage: <?!= serializeWebAppJson_((typeof initialPage !== 'undefined' && initialPage) ? String(initialPage) : 'overview', 'overview') ?>,
+      authorizedEmail: <?!= serializeWebAppJson_((typeof authorizedEmail !== 'undefined' && authorizedEmail) ? String(authorizedEmail) : '', '') ?>,
+      bootstrapError: <?!= serializeWebAppJson_((typeof bootstrapError !== 'undefined' && bootstrapError) ? String(bootstrapError) : '', '') ?>,
+      state: {
+        bootstrap: <?!= serializeWebAppJson_((typeof initialBootstrap !== 'undefined' && initialBootstrap) ? initialBootstrap : null, null) ?>,
+        selectedClientName: '',
+        selectedCampaignId: '',
+        selectedCampaignStatus: '',
+        activeScreen: 'overview',
+        directSendAllowedByChannel: false
+      },
+      // XSS-safe helpers (never concatenate untrusted strings into innerHTML)
+      esc: function(val) {
+        return String(val === null || val === undefined ? '' : val)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      },
+      safeUrl: function(rawUrl) {
+        var s = String(rawUrl || '').trim();
+        return /^https?:\/\//i.test(s) ? s : '';
+      },
+      setText: function(id, val) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = String(val === null || val === undefined ? '' : val);
+      },
+      toast: function(msg, type) {
+        var stack = document.getElementById('gs-toast-stack');
+        if (!stack) return;
+        var t = document.createElement('div');
+        t.className = 'toast ' + (type || 'info');
+        t.textContent = String(msg || '');
+        stack.appendChild(t);
+        setTimeout(function() {
+          if (t.parentNode) t.parentNode.removeChild(t);
+        }, 5200);
+      },
+      navigate: function(screenId) {
+        var target = String(screenId || 'overview').trim();
+        if (!document.getElementById('screen-' + target)) target = 'overview';
+        window.GS.state.activeScreen = target;
+        document.querySelectorAll('.screen-pane').forEach(function(p) {
+          p.classList.toggle('active', p.getAttribute('data-screen-pane') === target);
+        });
+        document.querySelectorAll('.nav-item[data-screen]').forEach(function(btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-screen') === target);
+        });
+        var rail = document.getElementById('gs-sidebar-rail');
+        if (rail) rail.classList.remove('mobile-open');
+        if (typeof window.GS.onScreenChange === 'function') {
+          window.GS.onScreenChange(target);
+        }
+      },
+      openDrawer: function(kind) {
+        var d = document.getElementById('drawer-' + kind);
+        var b = document.getElementById('drawer-' + kind + '-backdrop');
+        if (d) d.classList.add('open');
+        if (b) b.classList.add('open');
+      },
+      closeDrawer: function(kind) {
+        var d = document.getElementById('drawer-' + kind);
+        var b = document.getElementById('drawer-' + kind + '-backdrop');
+        if (d) d.classList.remove('open');
+        if (b) b.classList.remove('open');
+      },
+      openModal: function(id) {
+        var m = document.getElementById(id);
+        if (m) m.classList.add('open');
+      },
+      closeModal: function(id) {
+        var m = document.getElementById(id);
+        if (m) m.classList.remove('open');
+      },
+      updateDirectSendGate: function() {
+        var input = document.getElementById('modal-ds-confirm-input');
+        var btn = document.getElementById('btn-confirm-direct-send');
+        if (!input || !btn) return;
+        var isActiveCampaign = String(window.GS.state.selectedCampaignStatus || '').trim().toLowerCase() === 'active';
+        var typedYes = input.value.trim().toUpperCase() === 'YES';
+        btn.disabled = !(isActiveCampaign && typedYes && window.GS.state.directSendAllowedByChannel);
+      },
+      updateHoldResolveGate: function() {
+        var chk = document.getElementById('modal-rh-checked');
+        var bSent = document.getElementById('btn-rh-confirm-sent');
+        var bReq = document.getElementById('btn-rh-confirm-requeue');
+        var enabled = Boolean(chk && chk.checked);
+        if (bSent) bSent.disabled = !enabled;
+        if (bReq) bReq.disabled = !enabled;
+      },
+      renderShellBootstrapFallback: function(boot) {
+        if (!boot || !boot.success) return;
+        window.GS.state.bootstrap = boot;
+        window.GS.state.selectedClientName = boot.selectedClientName || 'Growth Target';
+        window.GS.state.selectedCampaignId = boot.selectedCampaignId || '';
+        window.GS.state.selectedCampaignStatus = boot.selectedCampaignStatus || '';
+        if (boot.spreadsheet && boot.spreadsheet.url) {
+          var link = document.getElementById('gs-master-sheet-link');
+          var safe = window.GS.safeUrl(boot.spreadsheet.url);
+          if (link && safe) link.href = safe;
+        }
+        if (boot.spreadsheet && boot.spreadsheet.name) {
+          window.GS.setText('rail-sheet-name', 'Sheet: ' + boot.spreadsheet.name);
+        }
+        if (boot.auth && boot.auth.email) {
+          window.GS.setText('gs-auth-email', boot.auth.email);
+        }
+        var inactiveBanner = document.getElementById('banner-inactive-client');
+        if (inactiveBanner) inactiveBanner.classList.toggle('hidden', !boot.isSelectedClientInactive);
+        var corruptBanner = document.getElementById('banner-json-corrupt');
+        if (corruptBanner) corruptBanner.classList.toggle('hidden', !boot._jsonCorrupt);
+        if (typeof window.GS.onBootstrapReady === 'function') {
+          window.GS.onBootstrapReady(boot);
+        }
+      },
+      ensureBootstrap: function() {
+        if (window.GS.bootstrapError) {
+          var b = document.getElementById('banner-bootstrap-error');
+          window.GS.setText('banner-bootstrap-error-text', window.GS.bootstrapError);
+          if (b) b.classList.remove('hidden');
+          return;
+        }
+        if (window.GS.state.bootstrap && window.GS.state.bootstrap.success) {
+          window.GS.renderShellBootstrapFallback(window.GS.state.bootstrap);
+          return;
+        }
+        if (typeof google !== 'undefined' && google.script && google.script.run) {
+          google.script.run
+            .withSuccessHandler(function(res) {
+              window.GS.renderShellBootstrapFallback(res);
+            })
+            .withFailureHandler(function(err) {
+              var b = document.getElementById('banner-auth-error');
+              window.GS.setText('banner-auth-error-text', err && err.message ? err.message : String(err));
+              if (b) b.classList.remove('hidden');
+            })
+            .getGrowthSignalBootstrap('', '');
+        }
+      }
+    };
+
+    document.addEventListener('DOMContentLoaded', function() {
+      // Navigation rail clicks & quick jumps
+      document.querySelectorAll('.nav-item[data-screen], [data-jump-screen]').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          var s = btn.getAttribute('data-screen') || btn.getAttribute('data-jump-screen');
+          if (s) window.GS.navigate(s);
+        });
+      });
+
+      // Collapsible rail (desktop collapse + mobile drawer)
+      function toggleRail() {
+        var rail = document.getElementById('gs-sidebar-rail');
+        if (!rail) return;
+        if (window.innerWidth <= 768) {
+          rail.classList.toggle('mobile-open');
+        } else {
+          rail.classList.toggle('collapsed');
+        }
+      }
+      var topToggle = document.getElementById('btn-rail-toggle');
+      var footToggle = document.getElementById('btn-rail-collapse-text');
+      if (topToggle) topToggle.addEventListener('click', toggleRail);
+      if (footToggle) footToggle.addEventListener('click', toggleRail);
+
+      // Drawer & modal close hooks
+      document.querySelectorAll('[data-close-drawer]').forEach(function(el) {
+        el.addEventListener('click', function() { window.GS.closeDrawer(el.getAttribute('data-close-drawer')); });
+      });
+      ['company', 'prospect'].forEach(function(kind) {
+        var bd = document.getElementById('drawer-' + kind + '-backdrop');
+        if (bd) bd.addEventListener('click', function() { window.GS.closeDrawer(kind); });
+      });
+      document.querySelectorAll('[data-close-modal]').forEach(function(el) {
+        el.addEventListener('click', function() { window.GS.closeModal(el.getAttribute('data-close-modal')); });
+      });
+
+      // Direct-send typed-YES & hold-check gates
+      var dsInput = document.getElementById('modal-ds-confirm-input');
+      if (dsInput) dsInput.addEventListener('input', window.GS.updateDirectSendGate);
+      var rhChk = document.getElementById('modal-rh-checked');
+      if (rhChk) rhChk.addEventListener('change', window.GS.updateHoldResolveGate);
+
+      window.GS.navigate(window.GS.initialPage || 'overview');
+      window.GS.ensureBootstrap();
+    });
+  </script>
+
+ <?!= includeWebAppPartial_('App'); ?>
+ <?!= includeWebAppPartial_('ReportView'); ?>
+</body>
+</html>

@@ -1,0 +1,2513 @@
+<script>
+(function() {
+  'use strict';
+
+  var GS = window.GS;
+  if (!GS) return;
+
+  // ==========================================================================
+  // CONSTANTS & PRESETS (MATCHING ControlPanel.html & SheetSetup.js)
+  // ==========================================================================
+  var PAIN_POINT_PRESETS = {
+    esg_reporting: '- Preparing for mandatory ESG reporting obligations (CSRD, GRI, ISSB, or customer disclosures)\n- Managing Scope 3 and value-chain supplier emissions data collection\n- Replacing spreadsheet-reliant sustainability reporting with audit-ready ESG data management',
+    procurement: '- High vendor questionnaire drop-off rate during procurement audits\n- Managing Scope 3 vendor emissions and Tier-1 ESG supply chain transparency\n- Eliminating manual spreadsheet follow-ups with suppliers',
+    cybersecurity: '- Automating SOC 2 / ISO 27001 continuous compliance controls\n- Migrating legacy infrastructure to AWS/GCP with security guardrails\n- Eliminating developer bandwidth lost to manual audit evidence gathering',
+    enterprise_saas: '- Modernizing legacy ERP to cloud architecture\n- Streamlining engineering sprint velocity with banking partner API compliance\n- Reducing high technical debt in CI/CD pipeline',
+    fintech: '- Heavy regulatory scrutiny from Tier-1 banking partners\n- Automating continuous financial transaction reporting & AML compliance\n- Managing client capital under strict audit requirements',
+    hr_talent: '- Rapid engineering team expansion causing compliance onboarding bottlenecks\n- High attrition among senior developers burdened by compliance chores\n- Multi-region distributed payroll compliance'
+  };
+
+  var AI_MODELS = {
+    GEMINI: [
+      { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Balanced Default — Free JSON / Paid Search)' },
+      { value: 'gemini-helium', label: 'gemini-helium ($1.50/$7.50 — Fast Latest)' },
+      { value: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Gemini 4 Fast)' },
+      { value: 'gemini-4-neon', label: 'gemini-4-neon (Gemini 4 Frontier)' },
+      { value: 'gemini-4-argon', label: 'gemini-4-argon (Gemini 4 Reasoning)' },
+      { value: 'gemini-4-carbon', label: 'gemini-4-carbon (Gemini 4 Top Reasoning)' },
+      { value: 'gemini-3.6-flash', label: 'gemini-3.6-flash (Fast Flash)' },
+      { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Lowest Cost)' },
+      { value: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Legacy)' }
+    ],
+    OPENAI: [
+      { value: 'gpt-4o', label: 'gpt-4o (Recommended)' },
+      { value: 'gpt-4o-mini', label: 'gpt-4o-mini (Fast / Low Cost)' },
+      { value: 'gpt-4.1', label: 'gpt-4.1 (Advanced)' },
+      { value: 'gpt-4.1-mini', label: 'gpt-4.1-mini (Balanced)' },
+      { value: 'o4-mini', label: 'o4-mini (Reasoning)' },
+      { value: 'o1-mini', label: 'o1-mini (Legacy Reasoning)' }
+    ]
+  };
+
+  var SEQ_STATUS_ORDER = [
+    'Draft Only (Awaiting Email 1)',
+    'Active (Next Due)',
+    'Paused (Out of Office)',
+    'Stopped — Replied (Action Needed)',
+    'Stopped — Deferred',
+    'Stopped — Referral',
+    'Closed — Not Interested',
+    'Suppressed - Opt-Out',
+    'Suppressed - Hard Bounce',
+    'Completed (3/3 Sent)'
+  ];
+
+  // Runtime Client State (in-memory only — zero PropertiesService blobs)
+  var uiState = {
+    busy: false,
+    autoPollTimer: null,
+    lastSeenAutoTs: 0,
+    ovPage: 1,
+    discPage: 1,
+    discSelected: {},
+    discRowsById: {},
+    activeDrawerCompany: null,
+    persView: 'queue',
+    persPage: 1,
+    persSelected: {},
+    persRowsByKey: {},
+    activeDrawerProspect: null,
+    pendingCatchAll: null,
+    pendingHold: null,
+    genericConfirmCb: null,
+    suppPage: 1,
+    cfgTab: 'settings',
+    cfgApiPage: 1,
+    cfgExecPage: 1,
+    cfgNewMode: false,
+    cfgGuardrailKeys: [],
+    lastOutreachReadiness: null,
+    lastBudget: null,
+    lastOverview: null,
+    hourlySyncActive: false,
+    screenLoaded: {}
+  };
+
+  // ==========================================================================
+  // XSS-SAFE DOM, SVG, RPC & FORMATTING HELPERS (EXPOSED ON window.GS)
+  // ==========================================================================
+  function $(id) { return document.getElementById(id); }
+
+  function clearEl(node) {
+    if (!node) return node;
+    while (node.firstChild) node.removeChild(node.firstChild);
+    return node;
+  }
+
+  function h(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function(k) {
+        var v = attrs[k];
+        if (v === null || v === undefined || v === false) return;
+        if (k === 'class') node.className = String(v);
+        else if (k === 'text') node.textContent = String(v);
+        else if (k === 'href') {
+          var safe = GS.safeUrl(v);
+          if (safe) {
+            node.setAttribute('href', safe);
+            node.setAttribute('target', '_blank');
+            node.setAttribute('rel', 'noopener noreferrer');
+          }
+        } else if (k === 'dataset' && typeof v === 'object') {
+          Object.keys(v).forEach(function(dk) { node.dataset[dk] = String(v[dk]); });
+        } else if (k === 'style' && typeof v === 'string') {
+          node.setAttribute('style', v);
+        } else if (k.indexOf('on') === 0 && typeof v === 'function') {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else if (v === true) {
+          node.setAttribute(k, '');
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      });
+    }
+    var list = Array.isArray(children) ? children : (children !== undefined && children !== null ? [children] : []);
+    list.forEach(function(child) {
+      if (child === null || child === undefined || child === false) return;
+      if (typeof child === 'string' || typeof child === 'number') {
+        node.appendChild(document.createTextNode(String(child)));
+      } else if (child.nodeType) {
+        node.appendChild(child);
+      }
+    });
+    return node;
+  }
+
+  function svgEl(tag, attrs, text) {
+    var node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function(k) {
+        if (attrs[k] !== null && attrs[k] !== undefined) node.setAttribute(k, String(attrs[k]));
+      });
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function pill(label, toneClass) {
+    return h('span', { class: 'pill ' + (toneClass || 'pill-slate'), text: label || '—' });
+  }
+
+  function fmtPct(v) { return ((Number(v) || 0) * 100).toFixed(1) + '%'; }
+  function fmtUsd(v, digits) {
+    var d = digits !== undefined ? digits : 2;
+    return '$' + (Number(v) || 0).toFixed(d);
+  }
+  function fmtBytes(b) {
+    var n = Number(b) || 0;
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
+  function isFatalAiMsg(msg) {
+    var s = String(msg || '');
+    return /\b(?:401|402|403|429)\b|prepayment credits|out_of_credits|auth_failed|ai billing|api key not valid|insufficient_quota/i.test(s);
+  }
+
+  function isLocalClient(name) {
+    var norm = String(name || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return !norm || norm === 'GROWTHTARGET' || norm === 'LOCAL' || norm === 'AGENCY' || norm === 'DEFAULT';
+  }
+
+  function isClientInactive(name) {
+    var boot = GS.state.bootstrap;
+    if (!boot || !Array.isArray(boot.inactiveClients)) return false;
+    var low = String(name || '').trim().toLowerCase();
+    return boot.inactiveClients.some(function(c) { return String(c || '').trim().toLowerCase() === low; });
+  }
+
+  function getSelectedConfig() {
+    var boot = GS.state.bootstrap;
+    var cid = GS.state.selectedCampaignId;
+    return (boot && boot.configsMap && cid && boot.configsMap[cid]) ? boot.configsMap[cid] : null;
+  }
+
+  function isCampaignFullyLocked(statusStr) {
+    var s = String(statusStr || '').trim().toLowerCase();
+    return s === 'paused' || s === 'completed' || s === 'archived' || s === 'inactive';
+  }
+
+  function showBanner(id, visible, textId, text) {
+    var el = $(id);
+    if (!el) return;
+    el.classList.toggle('hidden', !visible);
+    if (visible && textId && text !== undefined) GS.setText(textId, text);
+  }
+
+  function callServer(fnName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function(resolve, reject) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Apps Script runtime (google.script.run) is unavailable.'));
+        return;
+      }
+      var runner = google.script.run
+        .withSuccessHandler(function(res) { resolve(res); })
+        .withFailureHandler(function(err) {
+          var msg = (err && err.message) ? err.message : String(err);
+          if (/unauthorized|active google account email/i.test(msg)) {
+            showBanner('banner-auth-error', true, 'banner-auth-error-text', msg);
+          }
+          reject(new Error(msg));
+        });
+      if (typeof runner[fnName] !== 'function') {
+        reject(new Error('Missing backend endpoint: ' + fnName));
+        return;
+      }
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  function openGenericConfirm(title, bodyText, confirmLabel, dangerMode, onConfirm) {
+    GS.setText('modal-gc-title', title || 'Confirm Action');
+    GS.setText('modal-gc-body', bodyText || 'Are you sure?');
+    var btn = $('btn-gc-confirm');
+    if (btn) {
+      btn.textContent = confirmLabel || 'Confirm';
+      btn.className = 'btn btn-sm ' + (dangerMode ? 'btn-danger' : 'btn-primary');
+    }
+    uiState.genericConfirmCb = onConfirm;
+    GS.openModal('modal-generic-confirm');
+  }
+
+  function renderPagination(containerId, pageObj, onPageChange) {
+    var wrap = $(containerId);
+    if (!wrap) return;
+    clearEl(wrap);
+    if (!pageObj) return;
+    var total = Number(pageObj.totalRows) || 0;
+    var cur = Number(pageObj.page) || 1;
+    var maxP = Math.max(1, Number(pageObj.totalPages) || 1);
+    wrap.appendChild(h('span', { class: 'mono', text: 'Total: ' + total + ' row(s) · Page ' + cur + ' / ' + maxP }));
+    var controls = h('div', { class: 'flex gap-xs' }, [
+      h('button', {
+        type: 'button',
+        class: 'btn btn-sm btn-ghost',
+        disabled: cur <= 1,
+        text: '← Prev',
+        onclick: function() { onPageChange(cur - 1); }
+      }),
+      h('button', {
+        type: 'button',
+        class: 'btn btn-sm btn-ghost',
+        disabled: cur >= maxP,
+        text: 'Next →',
+        onclick: function() { onPageChange(cur + 1); }
+      })
+    ]);
+    wrap.appendChild(controls);
+  }
+
+  function renderEmptyRow(tbody, colSpan, title, detail) {
+    clearEl(tbody);
+    tbody.appendChild(h('tr', null, [
+      h('td', { colspan: colSpan, class: 'empty-state' }, [
+        h('strong', { text: title }),
+        detail ? document.createTextNode(detail) : null
+      ])
+    ]));
+  }
+
+  function renderBarChart(containerId, items, seriesDefs, labelKey) {
+    var wrap = $(containerId);
+    if (!wrap) return;
+    clearEl(wrap);
+    if (!Array.isArray(items) || items.length === 0) {
+      wrap.appendChild(h('div', { class: 'empty-state', style: 'padding:24px 8px;', text: 'No data in current filter.' }));
+      return;
+    }
+    var W = 420, H = 195, padL = 32, padR = 10, padT = 14, padB = 34;
+    var plotW = W - padL - padR, plotH = H - padT - padB;
+    var maxVal = 1;
+    items.forEach(function(it) {
+      seriesDefs.forEach(function(s) {
+        var v = Number(it[s.key]) || 0;
+        if (v > maxVal) maxVal = v;
+      });
+    });
+
+    var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'svg-chart', role: 'img' });
+    for (var g = 0; g <= 4; g++) {
+      var gy = padT + (plotH * g) / 4;
+      var tickVal = Math.round(maxVal * (1 - g / 4));
+      svg.appendChild(svgEl('line', { x1: padL, x2: W - padR, y1: gy, y2: gy, stroke: 'rgba(148,163,184,0.14)', 'stroke-width': 1 }));
+      svg.appendChild(svgEl('text', { x: padL - 5, y: gy + 3, 'text-anchor': 'end', fill: '#64748b', 'font-size': 9, 'font-family': 'monospace' }, tickVal));
+    }
+
+    var groupW = plotW / items.length;
+    var barGap = 1.5;
+    var barW = Math.max(2, Math.min(18, (groupW * 0.78 - barGap * (seriesDefs.length - 1)) / seriesDefs.length));
+    var showEvery = Math.max(1, Math.ceil(items.length / 7));
+
+    items.forEach(function(it, idx) {
+      var gx = padL + idx * groupW + (groupW - (seriesDefs.length * barW + (seriesDefs.length - 1) * barGap)) / 2;
+      seriesDefs.forEach(function(s, sIdx) {
+        var val = Math.max(0, Number(it[s.key]) || 0);
+        var bh = (val / maxVal) * plotH;
+        var rect = svgEl('rect', {
+          x: (gx + sIdx * (barW + barGap)).toFixed(1),
+          y: (padT + plotH - bh).toFixed(1),
+          width: barW.toFixed(1),
+          height: bh.toFixed(1),
+          rx: 1.5,
+          fill: s.color
+        });
+        rect.appendChild(svgEl('title', null, String(it[labelKey] || '') + ' · ' + s.label + ': ' + val));
+        svg.appendChild(rect);
+      });
+      if (idx % showEvery === 0 || idx === items.length - 1) {
+        var lbl = String(it[labelKey] || '').slice(-10);
+        svg.appendChild(svgEl('text', {
+          x: (padL + idx * groupW + groupW / 2).toFixed(1),
+          y: H - 10,
+          'text-anchor': 'middle',
+          fill: '#94a3b8',
+          'font-size': 8.5,
+          'font-family': 'monospace'
+        }, lbl));
+      }
+    });
+
+    wrap.appendChild(svg);
+    var legend = h('div', { class: 'chart-legend' });
+    seriesDefs.forEach(function(s) {
+      legend.appendChild(h('span', { class: 'legend-item' }, [
+        h('span', { class: 'legend-swatch', style: 'background:' + s.color + ';' }),
+        document.createTextNode(s.label)
+      ]));
+    });
+    wrap.appendChild(legend);
+  }
+
+  function renderDonutChart(containerId, items) {
+    var wrap = $(containerId);
+    if (!wrap) return;
+    clearEl(wrap);
+    var valid = (Array.isArray(items) ? items : []).filter(function(i) { return (Number(i.count) || 0) > 0; });
+    if (valid.length === 0) {
+      wrap.appendChild(h('div', { class: 'empty-state', style: 'padding:24px 8px;', text: 'No bounces in current filter.' }));
+      return;
+    }
+    var palette = ['#f43f5e', '#fbbf24', '#8b5cf6', '#22d3ee', '#34d399', '#94a3b8'];
+    var total = valid.reduce(function(a, b) { return a + (Number(b.count) || 0); }, 0);
+    var r = 58, cx = 92, cy = 84, circ = 2 * Math.PI * r, offset = 0;
+    var svg = svgEl('svg', { viewBox: '0 0 184 168', class: 'svg-chart', style: 'max-width:210px;margin:0 auto;' });
+    valid.slice(0, 6).forEach(function(it, idx) {
+      var val = Number(it.count) || 0;
+      var frac = val / total;
+      var dash = frac * circ;
+      var c = svgEl('circle', {
+        cx: cx, cy: cy, r: r,
+        fill: 'none',
+        stroke: palette[idx % palette.length],
+        'stroke-width': 20,
+        'stroke-dasharray': dash.toFixed(2) + ' ' + circ.toFixed(2),
+        'stroke-dashoffset': (-offset).toFixed(2),
+        transform: 'rotate(-90 ' + cx + ' ' + cy + ')'
+      });
+      c.appendChild(svgEl('title', null, it.smtpCode + ': ' + val + ' (' + fmtPct(frac) + ')'));
+      svg.appendChild(c);
+      offset += dash;
+    });
+    svg.appendChild(svgEl('text', { x: cx, y: cy + 2, 'text-anchor': 'middle', fill: '#f1f5f9', 'font-size': 18, 'font-weight': 800, 'font-family': 'monospace' }, total));
+    svg.appendChild(svgEl('text', { x: cx, y: cy + 16, 'text-anchor': 'middle', fill: '#94a3b8', 'font-size': 9, 'font-family': 'monospace' }, 'BOUNCES'));
+    wrap.appendChild(svg);
+
+    var legend = h('div', { class: 'chart-legend', style: 'justify-content:center;' });
+    valid.slice(0, 6).forEach(function(it, idx) {
+      legend.appendChild(h('span', { class: 'legend-item mono' }, [
+        h('span', { class: 'legend-swatch', style: 'background:' + palette[idx % palette.length] + ';' }),
+        document.createTextNode(it.smtpCode + ' (' + it.count + ')')
+      ]));
+    });
+    wrap.appendChild(legend);
+  }
+
+  // Expose reusable helpers for ReportView.html
+  GS.h = h;
+  GS.clear = clearEl;
+  GS.pill = pill;
+  GS.call = callServer;
+  GS.fmtPct = fmtPct;
+  GS.fmtUsd = fmtUsd;
+  GS.renderBarChart = renderBarChart;
+  GS.renderDonutChart = renderDonutChart;
+  GS.openGenericConfirm = openGenericConfirm;
+  GS.renderPagination = renderPagination;
+  GS.reloadWorkspace = refreshBootstrap;
+  GS.getSelectedConfig = getSelectedConfig;
+
+  // ==========================================================================
+  // BOOTSTRAP, TOP BAR, BANNERS & 20s AUTO PIPELINE POLLER
+  // ==========================================================================
+  function renderClientAndCampaignSelectors() {
+    var boot = GS.state.bootstrap;
+    if (!boot) return;
+    var clientSel = $('gs-client-select');
+    var campSel = $('gs-campaign-select');
+    var suppScopeSel = $('supp-add-scope');
+
+    // Clients: Growth Target pinned first, then Active A-Z; Archived Inactive grouped separately
+    if (clientSel) {
+      clearEl(clientSel);
+      var activeGroup = document.createElement('optgroup');
+      activeGroup.label = 'Active Clients';
+      (boot.clients || ['Growth Target']).forEach(function(name) {
+        activeGroup.appendChild(h('option', { value: name, text: name }));
+      });
+      clientSel.appendChild(activeGroup);
+
+      if (Array.isArray(boot.inactiveClients) && boot.inactiveClients.length > 0) {
+        var archGroup = document.createElement('optgroup');
+        archGroup.label = 'Archived (Inactive — Locked)';
+        boot.inactiveClients.forEach(function(name) {
+          archGroup.appendChild(h('option', { value: name, text: name + ' [Inactive]' }));
+        });
+        clientSel.appendChild(archGroup);
+      }
+      clientSel.value = GS.state.selectedClientName || (boot.clients && boot.clients[0]) || 'Growth Target';
+    }
+
+    // Campaigns for selected client (read-only browse)
+    var clientCamps = (boot.campaigns || []).filter(function(c) {
+      return String(c.department || '').trim().toLowerCase() === String(GS.state.selectedClientName || '').trim().toLowerCase();
+    });
+
+    if (campSel) {
+      clearEl(campSel);
+      if (clientCamps.length === 0) {
+        campSel.appendChild(h('option', { value: '', text: '— No campaigns yet —' }));
+      } else {
+        clientCamps.forEach(function(c) {
+          var badge = (c.status && c.status.toLowerCase() !== 'active' && c.status.toLowerCase() !== 'pilot active')
+            ? ' [' + c.status + ']'
+            : '';
+          var corrupt = c._jsonCorrupt ? ' ⚠' : '';
+          campSel.appendChild(h('option', { value: c.id, text: c.id + ' — ' + (c.name || c.id) + badge + corrupt }));
+        });
+      }
+      campSel.value = GS.state.selectedCampaignId || '';
+    }
+
+    // Suppression add scope dropdown
+    if (suppScopeSel) {
+      clearEl(suppScopeSel);
+      suppScopeSel.appendChild(h('option', { value: GS.state.selectedClientName || 'Growth Target', text: (GS.state.selectedClientName || 'Active Client') + ' (Scoped)' }));
+      suppScopeSel.appendChild(h('option', { value: 'Global', text: 'Global (All Clients)' }));
+    }
+  }
+
+  function renderGlobalPillsAndBanners() {
+    var boot = GS.state.bootstrap;
+    if (!boot) return;
+    var cfg = getSelectedConfig();
+    var clientName = GS.state.selectedClientName || 'Growth Target';
+    var cid = GS.state.selectedCampaignId || '';
+    var status = cfg ? String(cfg.status || 'Active') : 'Standby';
+    var mode = cfg ? String(cfg.workflowMode || 'Manual') : 'Manual';
+    var inactive = isClientInactive(clientName);
+    var corrupt = Boolean(cfg && cfg._jsonCorrupt);
+    var local = isLocalClient(clientName);
+
+    GS.state.selectedCampaignStatus = status;
+
+    var stPill = $('gs-campaign-status-pill');
+    if (stPill) {
+      stPill.textContent = status;
+      stPill.className = 'pill ' + (status.toLowerCase() === 'active' || status.toLowerCase() === 'pilot active'
+        ? 'pill-emerald'
+        : (status.toLowerCase() === 'draft' ? 'pill-amber' : (cid ? 'pill-rose' : 'pill-slate')));
+    }
+
+    var modePill = $('gs-workflow-mode-pill');
+    if (modePill) {
+      modePill.textContent = mode + ' · Drafts-Only';
+      modePill.className = 'pill ' + (mode === 'Auto' ? 'pill-violet' : 'pill-slate');
+    }
+
+    var scopePill = $('gs-scope-pill');
+    if (scopePill) {
+      scopePill.textContent = local ? 'Local Scope' : 'CLIENT_* Fail-Closed';
+      scopePill.className = 'pill hide-md ' + (local ? 'pill-emerald' : 'pill-cyan');
+    }
+
+    GS.setText('gs-sheet-active-pill', 'Sheet: ' + (boot.sheetActiveCampaignId || '—'));
+
+    var btnSheetAct = $('btn-set-sheet-active');
+    if (btnSheetAct) {
+      var isAlreadySheetActive = Boolean(cid && boot.sheetActiveCampaignId && cid.toLowerCase() === boot.sheetActiveCampaignId.toLowerCase());
+      btnSheetAct.disabled = !cid || isAlreadySheetActive;
+      btnSheetAct.textContent = isAlreadySheetActive ? '✓ Sheet Active' : 'Set Active on Sheet';
+    }
+
+    // Active Lease Chip
+    var leases = boot.leases || {};
+    var autoSt = boot.autoPipelineStatus || {};
+    var leaseChip = $('gs-lease-chip');
+    var leaseText = '';
+    if (autoSt.isRunning) leaseText = 'Auto Tick #' + (autoSt.tickCount || 1) + ' (' + (autoSt.campaignId || '') + ')';
+    else if (leases.deliverabilitySync && leases.deliverabilitySync.active) leaseText = 'Deliverability Syncing…';
+    else if (leases.outreachBatch && leases.outreachBatch.active) leaseText = 'Outreach Lease (' + (leases.outreachBatch.campaignId || '') + ')';
+    else if (autoSt.autoScheduled) leaseText = 'Auto Scheduled (' + (autoSt.campaignId || '') + ')';
+
+    if (leaseChip) {
+      leaseChip.classList.toggle('hidden', !leaseText);
+      if (leaseText) GS.setText('gs-lease-text', leaseText);
+    }
+
+    // Spend chip
+    renderSpendChip(uiState.lastBudget);
+
+    // Banners
+    showBanner('banner-inactive-client', inactive, 'banner-inactive-client-text',
+      'Client "' + clientName + '" is marked Inactive in Lists & Settings. Discovery, Persona Mapping, Outreach, Auto Mode, and live mailbox polling are blocked.');
+
+    showBanner('banner-json-corrupt', corrupt, 'banner-json-corrupt-text',
+      'Campaign "' + cid + '" has malformed JSON in Campaigns Col AA (' + (cfg && cfg._jsonError ? cfg._jsonError : 'parse error') + '). Runs are blocked (fail-closed) until repaired and saved.');
+
+    var isLocked = Boolean(cid && !inactive && isCampaignFullyLocked(status));
+    var isDraft = Boolean(cid && !inactive && status.toLowerCase() === 'draft');
+    if (isLocked) {
+      var lBanner = $('banner-campaign-lock');
+      if (lBanner) lBanner.className = 'lock-banner critical';
+      showBanner('banner-campaign-lock', true, 'banner-campaign-lock-text',
+        'Campaign "' + cid + '" has Status = "' + status + '". Discovery, Persona Mapping, Outreach, and Auto Mode are locked until changed to Active.');
+      GS.setText('banner-campaign-lock-title', 'Campaign Locked (' + status + ')');
+    } else if (isDraft) {
+      var dBanner = $('banner-campaign-lock');
+      if (dBanner) dBanner.className = 'lock-banner warn';
+      showBanner('banner-campaign-lock', true, 'banner-campaign-lock-text',
+        'Campaign "' + cid + '" is in Draft status. Setup, Discovery, Persona Mapping, Verification, and Safe Drafts are allowed; Auto Mode and Live Direct Send are blocked until Status = Active.');
+      GS.setText('banner-campaign-lock-title', 'Draft Campaign Gate');
+    } else {
+      showBanner('banner-campaign-lock', false);
+    }
+
+    // Fatal AI halt banner from compact Auto Pipeline summary
+    var lr = autoSt.lastResult;
+    var showFatal = Boolean(lr && !lr.success && isFatalAiMsg(lr.message));
+    showBanner('banner-fatal-ai-halt', showFatal, 'banner-fatal-ai-halt-text', showFatal ? String(lr.message).slice(0, 320) : '');
+
+    // Direct-send enablement check
+    var senderProv = cfg ? String(cfg.emailSenderProvider || '').toLowerCase() : '';
+    var isDirectProv = Boolean(senderProv && senderProv.indexOf('draft') < 0);
+    GS.state.directSendAllowedByChannel = Boolean(!inactive && !corrupt && status.toLowerCase() === 'active' && isDirectProv);
+    var dsBtn = $('btn-open-direct-send-modal');
+    if (dsBtn) dsBtn.disabled = !GS.state.directSendAllowedByChannel;
+    GS.updateDirectSendGate();
+
+    // Auto buttons
+    var btnRunAuto = $('btn-ov-run-auto');
+    var btnStopAuto = $('btn-ov-stop-auto');
+    if (btnRunAuto) {
+      btnRunAuto.disabled = Boolean(uiState.busy || !cid || inactive || corrupt || status.toLowerCase() !== 'active' || mode !== 'Auto');
+    }
+    if (btnStopAuto) {
+      btnStopAuto.classList.toggle('hidden', !autoSt.autoScheduled);
+    }
+
+    // Discovery Step 1 / Step 2 lock
+    var stepLocked = Boolean(uiState.busy || !cid || inactive || corrupt || isLocked);
+    ['btn-disc-run-step1', 'btn-disc-run-step2', 'btn-pers-run-step2', 'btn-create-safe-drafts'].forEach(function(bid) {
+      var el = $(bid);
+      if (el) el.disabled = stepLocked;
+    });
+
+    // Free-tier Gemini + No Search API advisory
+    var isGemini = cfg && String(cfg.aiProvider || 'GEMINI').toUpperCase().indexOf('GEMINI') >= 0;
+    var noSearch = cfg && (!cfg.searchProvider || String(cfg.searchProvider).toLowerCase().indexOf('none') === 0 || String(cfg.searchProvider).toLowerCase().indexOf('ai grounding') >= 0);
+    var ftWarn = $('disc-free-tier-warn');
+    if (ftWarn) ftWarn.classList.toggle('hidden', !(isGemini && noSearch));
+
+    // Auto summary card
+    renderAutoPipelineCard(autoSt);
+    updateTriggersNavBadge(boot.triggers, autoSt);
+  }
+
+  function renderSpendChip(budget) {
+    var chip = $('gs-spend-chip');
+    var txt = $('gs-spend-text');
+    if (!chip || !txt) return;
+    if (!budget || budget.error) {
+      chip.className = 'telemetry-chip mono';
+      txt.textContent = 'Cap: —';
+      return;
+    }
+    var eff = Number(budget.effectiveSpend !== undefined ? budget.effectiveSpend : budget.todaySpend) || 0;
+    var cap = Number(budget.dailyCap) || 0;
+    txt.textContent = fmtUsd(eff, eff >= 1 ? 2 : 4) + ' / ' + fmtUsd(cap, 2);
+    chip.className = 'telemetry-chip mono ' + (budget.isOverCap || eff >= cap ? 'critical' : (cap > 0 && eff >= cap * 0.8 ? 'warn' : 'ok'));
+  }
+
+  function renderAutoPipelineCard(autoSt) {
+    var pillEl = $('ov-auto-status-pill');
+    var lr = (autoSt && autoSt.lastResult) || null;
+    if (pillEl) {
+      if (autoSt && autoSt.isRunning) { pillEl.textContent = 'RUNNING'; pillEl.className = 'pill pill-cyan mono'; }
+      else if (autoSt && autoSt.autoScheduled) { pillEl.textContent = 'SCHEDULED'; pillEl.className = 'pill pill-violet mono'; }
+      else if (lr && !lr.success) { pillEl.textContent = lr.statusCode || 'ERROR'; pillEl.className = 'pill pill-rose mono'; }
+      else if (lr && lr.hasWarnings) { pillEl.textContent = (lr.statusCode || 'WARN'); pillEl.className = 'pill pill-amber mono'; }
+      else if (lr) { pillEl.textContent = (lr.statusCode || 'COMPLETE'); pillEl.className = 'pill pill-emerald mono'; }
+      else { pillEl.textContent = 'IDLE'; pillEl.className = 'pill pill-slate mono'; }
+    }
+    GS.setText('ov-auto-tick', lr ? ('#' + (lr.tickCount || autoSt.tickCount || 0) + ' · ' + (lr.statusCode || 'OK')) : '—');
+    GS.setText('ov-auto-updated', lr && lr.updatedAt ? ('Updated: ' + new Date(lr.updatedAt).toLocaleTimeString()) : 'Updated: —');
+    var c = (lr && lr.counts) || {};
+    GS.setText('ov-auto-counts-dm', (c.discovered || 0) + ' / ' + (c.mapped || 0));
+    GS.setText('ov-auto-counts-drafts', 'Drafts: ' + (c.draftsCreated || 0) + ' · Freed: ' + (c.slotsFreed || 0));
+    GS.setText('ov-auto-co-gyr', (c.coGreen || 0) + ' / ' + (c.coYellow || 0) + ' / ' + (c.coRed || 0));
+    GS.setText('ov-auto-p-gyr', (c.pGreen || 0) + ' / ' + (c.pYellow || 0) + ' / ' + (c.pRed || 0));
+    GS.setText('ov-auto-message', (lr && lr.message) ? lr.message : 'No compact Auto Pipeline summary recorded yet.');
+  }
+
+  function updateTriggersNavBadge(triggers, autoSt) {
+    var badge = $('nav-badge-triggers');
+    if (!badge) return;
+    if (autoSt && (autoSt.isRunning || autoSt.autoScheduled)) {
+      badge.textContent = 'AUTO';
+      badge.className = 'nav-badge ok';
+    } else if (triggers && !triggers.hourlyDeliverabilitySyncActive) {
+      badge.textContent = 'OFF';
+      badge.className = 'nav-badge warn';
+    } else {
+      badge.className = 'nav-badge hidden';
+    }
+  }
+
+  function scheduleAutoPoll() {
+    if (uiState.autoPollTimer) {
+      clearTimeout(uiState.autoPollTimer);
+      uiState.autoPollTimer = null;
+    }
+    var autoSt = GS.state.bootstrap && GS.state.bootstrap.autoPipelineStatus;
+    if (autoSt && (autoSt.autoScheduled || autoSt.isRunning)) {
+      uiState.autoPollTimer = setTimeout(pollAutoStatus, 20000);
+    }
+  }
+
+  function pollAutoStatus() {
+    uiState.autoPollTimer = null;
+    if (uiState.busy) {
+      scheduleAutoPoll();
+      return;
+    }
+    callServer('getAutoPipelineStatusSnapshot').then(function(res) {
+      if (!res || !GS.state.bootstrap) return;
+      var wasActive = Boolean(GS.state.bootstrap.autoPipelineStatus && GS.state.bootstrap.autoPipelineStatus.autoScheduled);
+      GS.state.bootstrap.autoPipelineStatus = res;
+      renderGlobalPillsAndBanners();
+      var lr = res.lastResult;
+      if (lr && Number(lr.updatedAt) > uiState.lastSeenAutoTs) {
+        uiState.lastSeenAutoTs = Number(lr.updatedAt);
+        GS.toast((lr.success ? '' : 'Auto Halt: ') + String(lr.message || '').slice(0, 180), lr.success ? (lr.hasWarnings ? 'warn' : 'success') : 'error');
+        if (GS.state.activeScreen === 'overview') loadOverview();
+      }
+      if (res.autoScheduled || res.isRunning) {
+        scheduleAutoPoll();
+      } else if (wasActive) {
+        loadActiveScreen(true);
+      }
+    }).catch(function() {
+      scheduleAutoPoll();
+    });
+  }
+
+  function refreshBootstrap(clientName, campaignId) {
+    var reqClient = clientName !== undefined ? clientName : (GS.state.selectedClientName || '');
+    var reqCamp = campaignId !== undefined ? campaignId : (GS.state.selectedCampaignId || '');
+    return callServer('getGrowthSignalBootstrap', reqClient, reqCamp).then(function(boot) {
+      GS.renderShellBootstrapFallback(boot);
+      return boot;
+    }).catch(function(err) {
+      GS.toast('Bootstrap error: ' + err.message, 'error');
+    });
+  }
+
+  // ==========================================================================
+  // SCREEN 1: OVERVIEW + DELIVERABILITY
+  // ==========================================================================
+  function getOverviewScopeFilters() {
+    var scopeSel = $('ov-events-scope');
+    var mode = scopeSel ? scopeSel.value : 'campaign';
+    var clientF = 'All Clients';
+    var campF = 'All Campaigns';
+    if (mode === 'campaign') {
+      clientF = GS.state.selectedClientName || 'All Clients';
+      campF = GS.state.selectedCampaignId || 'All Campaigns';
+    } else if (mode === 'client') {
+      clientF = GS.state.selectedClientName || 'All Clients';
+      campF = 'All Campaigns';
+    }
+    return {
+      clientFilter: clientF,
+      campaignFilter: campF,
+      eventType: $('ov-events-type') ? $('ov-events-type').value : '',
+      search: $('ov-events-search') ? $('ov-events-search').value.trim() : ''
+    };
+  }
+
+  function loadOverview() {
+    var filters = getOverviewScopeFilters();
+    callServer('getOverviewAndDeliverabilityPage', filters, { page: uiState.ovPage, pageSize: 25 })
+      .then(function(res) {
+        if (!res || !res.success) return;
+        uiState.lastOverview = res;
+        if (res.budget) {
+          uiState.lastBudget = res.budget;
+          renderSpendChip(res.budget);
+        }
+        if (GS.state.bootstrap) {
+          GS.state.bootstrap.autoPipelineStatus = res.autoPipelineStatus || GS.state.bootstrap.autoPipelineStatus;
+          GS.state.bootstrap.triggers = res.triggers || GS.state.bootstrap.triggers;
+          GS.state.bootstrap.leases = res.leases || GS.state.bootstrap.leases;
+          renderGlobalPillsAndBanners();
+        }
+
+        // KPIs
+        var st = res.selectedCampaignStats || {};
+        var deliv = res.deliverability || {};
+        var dm = deliv.metrics || {};
+        GS.setText('ov-kpi-discovered', st.activeCompanies !== undefined ? st.activeCompanies : '—');
+        GS.setText('ov-kpi-discovered-meta', st.discoveryLimit ? ('Limit: ' + st.discoveryLimit + ' (Raw: ' + (st.companiesFound || 0) + ')') : 'All client campaigns');
+        GS.setText('ov-kpi-qualified', st.qualifiedCompanies !== undefined ? st.qualifiedCompanies : '—');
+        GS.setText('ov-kpi-personas', st.personaLeads !== undefined ? st.personaLeads : '—');
+        GS.setText('ov-kpi-drafts', st.outreachDraftsCreated !== undefined ? st.outreachDraftsCreated : '—');
+        GS.setText('ov-kpi-suppressed', st.suppressedBlocked !== undefined ? st.suppressedBlocked : '—');
+        GS.setText('ov-kpi-sent', (dm.sent || 0) + ' / ' + (dm.delivered || 0));
+        GS.setText('ov-kpi-delivery-rate', 'Delivery: ' + fmtPct(dm.deliveryRate));
+        GS.setText('ov-kpi-bounces', (dm.hardBounces || 0) + ' / ' + (dm.softBounces || 0));
+        GS.setText('ov-kpi-bounce-rate', 'Bounce: ' + fmtPct(dm.bounceRate));
+        GS.setText('ov-kpi-replied', dm.replied || 0);
+        GS.setText('ov-kpi-reply-rate', 'Reply: ' + fmtPct(dm.replyRate));
+
+        // Provider Readiness Chips
+        var prWrap = $('ov-provider-chips');
+        if (prWrap) {
+          clearEl(prWrap);
+          var pr = res.providerReadiness;
+          GS.setText('ov-provider-scope-label', pr ? (pr.isLocal ? 'Local (Growth Target)' : 'Prefix: ' + pr.expectedPrefix + '*') : 'All Clients');
+          if (pr) {
+            [
+              ['Gemini AI', pr.hasGemini],
+              ['OpenAI', pr.hasOpenAi],
+              ['Serper', pr.hasSerper],
+              ['SearchAPI', pr.hasSearchApiIo],
+              ['SerpApi', pr.hasSerpApi],
+              ['Apollo', pr.hasApollo],
+              ['Hunter', pr.hasHunter],
+              ['PDL', pr.hasPdl],
+              ['Verifier', pr.hasVerifier],
+              ['Gmail Relay', pr.isLocal ? true : pr.hasRelayReady, (!pr.isLocal && (pr.hasRelayUrl !== pr.hasRelaySecret))],
+              ['M365 Graph', pr.hasMsReady],
+              ['CASL Addr.', pr.hasCaslAddress]
+            ].forEach(function(item) {
+              var cls = item[1] ? 'ready' : (item[2] ? 'partial' : 'missing');
+              prWrap.appendChild(h('div', { class: 'key-badge ' + cls }, [
+                h('span', { text: item[0] }),
+                h('span', { text: item[1] ? 'SET' : (item[2] ? 'PARTIAL' : '—') })
+              ]));
+            });
+          }
+        }
+
+        // Reconciliation Audit (Sheet D89 + Non-Mutating Scoped JS)
+        var sRec = deliv.scopedReconciliation || { status: 'RECONCILED', scopedEventsTotal: 0, reportKpiTotal: 0, campaignComparisonTotal: 0, diagnostics: [] };
+        var shRec = deliv.sheetReconciliation || { status: 'NOT_INITIALIZED' };
+        var scopedMismatch = sRec.status === 'MISMATCH';
+        var sheetMismatch = shRec.status === 'MISMATCH';
+
+        var scopedBadge = $('ov-recon-scoped-badge');
+        if (scopedBadge) {
+          scopedBadge.textContent = sRec.status;
+          scopedBadge.className = 'reconcile-badge ' + (scopedMismatch ? 'mismatch' : 'reconciled');
+        }
+        var delta = (Number(sRec.scopedEventsTotal) || 0) - (Number(sRec.reportKpiTotal) || 0);
+        var deltaEl = $('ov-recon-scoped-delta');
+        if (deltaEl) {
+          deltaEl.textContent = 'Δ ' + delta;
+          deltaEl.className = 'delta-num ' + (delta === 0 && !scopedMismatch ? 'zero' : 'nonzero');
+        }
+        GS.setText('ov-recon-scoped-totals', 'Events: ' + (sRec.scopedEventsTotal || 0) + ' · KPI: ' + (sRec.reportKpiTotal || 0) + ' · Table: ' + (sRec.campaignComparisonTotal || 0));
+
+        GS.setText('ov-recon-sheet-scope', (shRec.clientFilter || 'All Clients') + ' | ' + (shRec.campaignFilter || 'All Campaigns'));
+        var shBadge = $('ov-recon-sheet-badge');
+        if (shBadge) {
+          shBadge.textContent = shRec.status;
+          shBadge.className = 'pill mono ' + (shRec.status === 'RECONCILED' ? 'pill-emerald' : (sheetMismatch ? 'pill-rose' : 'pill-amber'));
+        }
+        GS.setText('ov-recon-sheet-meta', 'Last Row: ' + (shRec.lastPopulatedRow || '—') + ' · Latest: ' + (shRec.latestEvent || 'None'));
+
+        var diagWrap = $('ov-recon-diagnostics');
+        if (diagWrap) {
+          clearEl(diagWrap);
+          if (sRec.diagnostics && sRec.diagnostics.length > 0) {
+            sRec.diagnostics.forEach(function(d) {
+              diagWrap.appendChild(h('div', { class: 'audit-row' }, [pill('WARN', 'pill-rose'), h('span', { text: d })]));
+            });
+          } else {
+            diagWrap.appendChild(h('div', { class: 'audit-row' }, [pill('OK', 'pill-emerald'), h('span', { text: 'Scoped EmailEvents match KPI & campaign breakdown counts.' })]));
+          }
+          if (shRec.note) {
+            diagWrap.appendChild(h('div', { class: 'audit-row' }, [pill('D89', sheetMismatch ? 'pill-rose' : 'pill-cyan'), h('span', { text: shRec.note })]));
+          }
+        }
+
+        // Global MISMATCH banner + Nav badge
+        var anyMismatch = scopedMismatch || sheetMismatch;
+        showBanner('banner-d89-mismatch', anyMismatch, 'banner-d89-mismatch-text',
+          (scopedMismatch ? ('Scoped Web App check: ' + sRec.diagnostics.join(' ')) : '') +
+          (sheetMismatch ? (' Master Sheet D89 (' + shRec.clientFilter + ' | ' + shRec.campaignFilter + '): ' + shRec.note) : ''));
+        var reconBadge = $('nav-badge-recon');
+        if (reconBadge) {
+          reconBadge.textContent = anyMismatch ? '!' : '';
+          reconBadge.className = anyMismatch ? 'nav-badge danger' : 'nav-badge hidden';
+        }
+
+        // SVG Charts
+        renderBarChart('chart-campaign-comparison', (deliv.campaignComparison || []).slice(0, 10), [
+          { key: 'sent', label: 'Sent', color: '#38bdf8' },
+          { key: 'delivered', label: 'Delivered', color: '#34d399' },
+          { key: 'hardBounces', label: 'Hard', color: '#f43f5e' },
+          { key: 'replied', label: 'Replied', color: '#a78bfa' }
+        ], 'campaignId');
+        renderDonutChart('chart-smtp-distribution', deliv.smtpDistribution || []);
+        renderBarChart('chart-daily-volume', deliv.dailyVolume || [], [
+          { key: 'sent', label: 'Sent', color: '#38bdf8' },
+          { key: 'delivered', label: 'Delivered', color: '#34d399' },
+          { key: 'bounced', label: 'Bounced', color: '#f43f5e' },
+          { key: 'replied', label: 'Replied', color: '#a78bfa' }
+        ], 'date');
+
+        // Reply Breakdown
+        var rb = deliv.replyBreakdown || {};
+        var rbWrap = $('ov-reply-breakdown');
+        if (rbWrap) {
+          clearEl(rbWrap);
+          [
+            ['OOO / Auto-Reply', rb.ooo || 0, 'partial'],
+            ['Action Needed', rb.actionNeeded || 0, 'ready'],
+            ['Deferred', rb.deferred || 0, 'partial'],
+            ['Referral', rb.referral || 0, 'ready'],
+            ['Not Interested', rb.notInterested || 0, 'missing'],
+            ['Opt-Out', rb.optOut || 0, 'missing']
+          ].forEach(function(item) {
+            rbWrap.appendChild(h('div', { class: 'key-badge ' + item[2] }, [
+              h('span', { text: item[0] }),
+              h('strong', { class: 'mono', text: String(item[1]) })
+            ]));
+          });
+        }
+
+        // Rollup table
+        var rBody = $('ov-rollup-tbody');
+        if (rBody) {
+          var rRows = res.rollup || [];
+          if (rRows.length === 0) {
+            renderEmptyRow(rBody, 10, 'No campaigns found for this client filter.');
+          } else {
+            clearEl(rBody);
+            rRows.forEach(function(c) {
+              var tr = h('tr', {
+                class: 'row-clickable' + (c.id === GS.state.selectedCampaignId ? ' row-selected' : ''),
+                onclick: function() {
+                  GS.state.selectedCampaignId = c.id;
+                  GS.state.selectedClientName = c.department || GS.state.selectedClientName;
+                  renderClientAndCampaignSelectors();
+                  renderGlobalPillsAndBanners();
+                  loadOverview();
+                }
+              }, [
+                h('td', null, [h('span', { class: 'code-id', text: c.id }), c._jsonCorrupt ? h('span', { class: 'pill pill-rose', style: 'margin-left:4px;', text: 'JSON!' }) : null]),
+                h('td', { class: 'cell-truncate', text: c.name }),
+                h('td', { text: c.department }),
+                h('td', null, [pill(c.status, c.status === 'Active' ? 'pill-emerald' : (c.status === 'Draft' ? 'pill-amber' : 'pill-rose'))]),
+                h('td', null, [pill(c.workflowMode, c.workflowMode === 'Auto' ? 'pill-violet' : 'pill-slate')]),
+                h('td', { class: 'text-right mono', text: String(c.companiesFound) }),
+                h('td', { class: 'text-right mono', text: String(c.personaLeads) }),
+                h('td', { class: 'text-right mono', text: String(c.outreachDraftsCreated) }),
+                h('td', { class: 'text-right mono', text: String(c.sentCount) }),
+                h('td', { class: 'mono text-muted', text: c.lastRun || '—' })
+              ]);
+              rBody.appendChild(tr);
+            });
+          }
+        }
+
+        // EmailEvents paginated table
+        var ePage = deliv.eventsPage || { totalRows: 0, page: 1, totalPages: 1, rows: [] };
+        var eBody = $('ov-events-tbody');
+        if (eBody) {
+          if (!ePage.rows || ePage.rows.length === 0) {
+            renderEmptyRow(eBody, 8, 'No EmailEvents recorded for this filter.');
+          } else {
+            clearEl(eBody);
+            ePage.rows.forEach(function(ev) {
+              var evTone = ev.eventType === 'Delivered' ? 'pill-emerald'
+                : (ev.eventType === 'Bounced' ? 'pill-rose' : (ev.eventType === 'Replied' ? 'pill-violet' : 'pill-cyan'));
+              eBody.appendChild(h('tr', null, [
+                h('td', { class: 'mono nowrap', text: ev.eventDate }),
+                h('td', null, [h('span', { class: 'code-id', text: ev.campaignId })]),
+                h('td', null, [pill(ev.eventType, evTone)]),
+                h('td', { class: 'nowrap', text: ev.provider }),
+                h('td', { class: 'mono cell-truncate', text: ev.recipient }),
+                h('td', { class: 'mono', text: ev.smtpCode || '—' }),
+                h('td', null, [ev.bounceType ? pill(ev.bounceType, ev.bounceType.toLowerCase() === 'hard' ? 'pill-rose' : 'pill-amber') : document.createTextNode('—')]),
+                h('td', { class: 'cell-truncate', title: ev.reason, text: ev.reason || '—' })
+              ]));
+            });
+          }
+        }
+        renderPagination('ov-events-pagination', ePage, function(nextP) { uiState.ovPage = nextP; loadOverview(); });
+      })
+      .catch(function(err) {
+        GS.toast('Overview load failed: ' + err.message, 'error');
+      });
+  }
+
+  // ==========================================================================
+  // SCREEN 2: DISCOVERY & REVIEW (OPTION 2A + EVIDENCE DRAWER)
+  // ==========================================================================
+  function updateDiscoveryBulkButtons() {
+    var count = Object.keys(uiState.discSelected).length;
+    ['btn-disc-bulk-accept', 'btn-disc-bulk-reject', 'btn-disc-bulk-pending', 'btn-disc-clear-cooldown'].forEach(function(id) {
+      var b = $(id);
+      if (b) b.disabled = (count === 0 || uiState.busy);
+    });
+  }
+
+  function loadDiscovery() {
+    var cid = GS.state.selectedCampaignId;
+    var tbody = $('disc-tbody');
+    if (!cid) {
+      renderEmptyRow(tbody, 10, 'No campaign selected.', 'Select or create a campaign in Config.');
+      return;
+    }
+    var filters = {
+      humanStatus: $('disc-filter-human') ? $('disc-filter-human').value : '',
+      dbStatus: $('disc-filter-db') ? $('disc-filter-db').value : '',
+      mappingState: $('disc-filter-mapping') ? $('disc-filter-mapping').value : '',
+      minScore: $('disc-filter-minscore') ? $('disc-filter-minscore').value : '',
+      search: $('disc-filter-search') ? $('disc-filter-search').value.trim() : ''
+    };
+    callServer('getDiscoveryPage', cid, filters, { page: uiState.discPage, pageSize: 25 })
+      .then(function(res) {
+        if (!res || !res.success) return;
+        var s = res.summary || {};
+        GS.setText('disc-kpi-limit', (s.activeTotal || 0) + ' / ' + (s.companyLimit || 0));
+        GS.setText('disc-kpi-batch', 'Next batch: <= ' + (s.batchTarget || 0));
+        GS.setText('disc-kpi-accepted', s.acceptedReadyCount || 0);
+        GS.setText('disc-kpi-pending', s.pendingHumanCount || 0);
+        GS.setText('disc-kpi-mismatch', s.option2aMismatchCount || 0);
+        GS.setText('disc-kpi-weights', ((s.fitWeights && s.fitWeights.bn) || 60) + ' / ' + ((s.fitWeights && s.fitWeights.icp) || 40));
+        GS.setText('disc-kpi-minscore', 'Min Score: ' + (s.minCompanyScore || 80));
+        GS.setText('disc-kpi-pathb', s.pathBCount || 0);
+
+        showBanner('disc-option2a-banner', (s.option2aMismatchCount || 0) > 0, 'disc-option2a-banner-text',
+          (s.option2aMismatchCount || 0) + ' account(s) have mismatched DB Status vs. Human Review Status. Both must be Qualified + Accepted before Step 2 Persona Mapper runs.');
+        showBanner('disc-pathb-banner', (s.pathBCount || 0) > 0);
+
+        var discBadge = $('nav-badge-discovery');
+        if (discBadge) {
+          var badgeN = (s.option2aMismatchCount || 0) > 0 ? s.option2aMismatchCount : (s.pendingHumanCount || 0);
+          discBadge.textContent = badgeN > 0 ? String(badgeN) : '';
+          discBadge.className = badgeN > 0 ? ('nav-badge ' + ((s.option2aMismatchCount || 0) > 0 ? 'danger' : 'warn')) : 'nav-badge hidden';
+        }
+
+        uiState.discSelected = {};
+        uiState.discRowsById = {};
+        var checkAll = $('disc-check-all');
+        if (checkAll) checkAll.checked = false;
+        updateDiscoveryBulkButtons();
+
+        var page = res.page || { rows: [], totalRows: 0, page: 1, totalPages: 1 };
+        if (!page.rows || page.rows.length === 0) {
+          renderEmptyRow(tbody, 10, 'No accounts match your filter.', 'Run Step 1 or broaden filters.');
+        } else {
+          clearEl(tbody);
+          page.rows.forEach(function(co) {
+            uiState.discRowsById[co.companyId] = co;
+            var rowCls = 'row-clickable' + (co.isDirectCompetitor ? ' row-flag-red' : (co.option2aGateMismatch ? ' row-flag-amber' : (co.option2aEligible ? ' row-flag-green' : '')));
+            var cb = h('input', {
+              type: 'checkbox',
+              class: 'row-check',
+              'aria-label': 'Select ' + co.companyName,
+              onclick: function(e) { e.stopPropagation(); },
+              onchange: function(e) {
+                if (e.target.checked) uiState.discSelected[co.companyId] = true;
+                else delete uiState.discSelected[co.companyId];
+                updateDiscoveryBulkButtons();
+              }
+            });
+
+            var gateNode = h('div', { class: 'flex wrap gap-xs' }, [
+              pill(co.dbStatus || '—', co.dbStatus === 'Qualified' ? 'pill-emerald' : (co.dbStatus === 'Disqualified' ? 'pill-rose' : 'pill-amber')),
+              pill(co.humanReviewStatus || 'Pending', co.humanReviewStatus === 'Accepted' ? 'pill-emerald' : (co.humanReviewStatus === 'Rejected' ? 'pill-rose' : 'pill-amber')),
+              co.option2aGateMismatch ? pill('MISMATCH', 'pill-rose') : null
+            ]);
+
+            var mapInfo = co.cooldownInfo || {};
+            var mapNode = mapInfo.state === 'cooldown'
+              ? pill('Cooldown ' + mapInfo.daysRemaining + 'd', 'pill-amber')
+              : (mapInfo.state === 'stopped' ? pill('Stopped', 'pill-rose')
+                : (mapInfo.state === 'failed' ? pill('Failed Run', 'pill-rose')
+                  : (mapInfo.state === 'zero_valid_email' ? pill('0 valid email', 'pill-amber')
+                    : (co.personaMappingStatus ? pill(co.personaMappingStatus.slice(0, 26), 'pill-cyan') : h('span', { class: 'text-dim', text: 'Unmapped' })))));
+
+            tbody.appendChild(h('tr', {
+              class: rowCls,
+              onclick: function() { openCompanyDrawer(co.companyId, co.companyName); }
+            }, [
+              h('td', null, [cb]),
+              h('td', null, [
+                h('strong', { text: co.companyName || co.companyId }),
+                h('span', { class: 'cell-sub mono', text: co.domain || co.companyId })
+              ]),
+              h('td', null, [
+                h('div', { class: 'cell-truncate', text: co.country || 'Not found' }),
+                h('span', { class: 'cell-sub cell-truncate', text: co.industry || 'Not found' })
+              ]),
+              h('td', { class: 'mono nowrap', text: co.companySize || '—' }),
+              h('td', { class: 'text-right mono' }, [
+                h('strong', { class: co.score !== null && co.score >= (s.minCompanyScore || 80) ? 'text-emerald' : (co.isDirectCompetitor ? 'text-rose' : ''), text: co.score !== null ? String(co.score) : '—' })
+              ]),
+              h('td', { class: 'cell-truncate', title: co.businessTriggers }, [
+                co.isDirectCompetitor ? pill('Competitor', 'pill-rose') : (co.isPathBLowEvidence ? pill('Path B (Not found)', 'pill-slate') : h('span', { text: co.businessTriggers }))
+              ]),
+              h('td', null, [pill(co.verificationStatus || 'Unverified', co.verificationStatus === 'Verified' ? 'pill-emerald' : 'pill-amber')]),
+              h('td', null, [gateNode]),
+              h('td', null, [mapNode]),
+              h('td', { class: 'text-right mono', text: String(co.evidenceCount || 0) })
+            ]));
+          });
+        }
+        renderPagination('disc-pagination', page, function(np) { uiState.discPage = np; loadDiscovery(); });
+      })
+      .catch(function(err) { GS.toast('Discovery load failed: ' + err.message, 'error'); });
+  }
+
+  function openCompanyDrawer(companyId, companyName) {
+    var cid = GS.state.selectedCampaignId;
+    uiState.activeDrawerCompany = { companyId: companyId, companyName: companyName };
+    GS.setText('drawer-company-title', companyName || companyId);
+    GS.setText('drawer-company-sub', cid + ' · ' + companyId);
+    GS.setText('drawer-company-rationale', 'Loading evidence…');
+    clearEl($('drawer-company-meta'));
+    clearEl($('drawer-company-urls'));
+    clearEl($('drawer-company-evidence'));
+    GS.openDrawer('company');
+
+    callServer('getCompanyEvidenceDetail', cid, companyId, companyName).then(function(res) {
+      var co = res.company || {};
+      var db = res.database || {};
+      var meta = $('drawer-company-meta');
+      clearEl(meta);
+      meta.appendChild(h('div', { class: 'flex wrap gap-xs mb-sm' }, [
+        pill('DB: ' + (db.status || '—'), db.status === 'Qualified' ? 'pill-emerald' : (db.status === 'Disqualified' ? 'pill-rose' : 'pill-amber')),
+        pill('Human: ' + (co.humanReviewStatus || 'Pending'), co.humanReviewStatus === 'Accepted' ? 'pill-emerald' : (co.humanReviewStatus === 'Rejected' ? 'pill-rose' : 'pill-amber')),
+        pill('Evidence: ' + (co.verificationStatus || '—'), co.verificationStatus === 'Verified' ? 'pill-emerald' : 'pill-amber'),
+        pill('Score: ' + (co.score !== undefined && co.score !== '' ? co.score : '—'), 'pill-cyan mono')
+      ]));
+      meta.appendChild(h('div', { class: 'hint', text: 'Country: ' + (co.country || 'Not found') + ' · Industry: ' + (co.industry || 'Not found') + ' · Size: ' + (co.companySize || 'Not found') }));
+      meta.appendChild(h('div', { class: 'hint mt-xs', text: 'Business Triggers: ' + (co.businessTriggers || 'Not found') }));
+      meta.appendChild(h('div', { class: 'hint mt-xs mono', text: 'Mapping Status: ' + (db.personaMappingStatus || 'Unmapped') + ' · Method: ' + (db.discoveryMethod || '—') }));
+
+      GS.setText('drawer-company-rationale', co.rationale || 'No rationale recorded.');
+
+      var urlsEl = $('drawer-company-urls');
+      clearEl(urlsEl);
+      if (Array.isArray(co.evidenceUrls) && co.evidenceUrls.length > 0) {
+        co.evidenceUrls.forEach(function(u) {
+          var safe = GS.safeUrl(u);
+          if (safe) urlsEl.appendChild(h('div', { class: 'mb-xs' }, [h('a', { href: safe, class: 'mono', style: 'font-size:11px;word-break:break-all;', text: safe })]));
+        });
+      } else {
+        urlsEl.appendChild(h('span', { class: 'text-dim', text: 'No evidence URLs recorded.' }));
+      }
+
+      var evWrap = $('drawer-company-evidence');
+      clearEl(evWrap);
+      if (Array.isArray(res.evidence) && res.evidence.length > 0) {
+        res.evidence.forEach(function(ev) {
+          var tone = ev.verificationScore === 'High' ? 'pill-emerald' : (ev.verificationScore === 'Medium' ? 'pill-amber' : 'pill-slate');
+          evWrap.appendChild(h('div', { class: 'evidence-item' }, [
+            h('div', { class: 'flex items-center justify-between gap-xs mb-xs' }, [
+              pill(ev.verificationScore || 'Unknown', tone),
+              h('span', { class: 'mono text-dim', style: 'font-size:10px;', text: ev.dateCaptured || '' })
+            ]),
+            h('div', { style: 'font-size:12px;margin-bottom:4px;', text: ev.snippet }),
+            ev.url && GS.safeUrl(ev.url) ? h('a', { href: ev.url, class: 'mono', style: 'font-size:10.5px;word-break:break-all;', text: ev.url }) : null
+          ]));
+        });
+      } else {
+        evWrap.appendChild(h('div', { class: 'text-dim', text: 'No Research Evidence rows linked to this account.' }));
+      }
+    }).catch(function(err) {
+      GS.setText('drawer-company-rationale', 'Error: ' + err.message);
+    });
+  }
+
+  function runCompanyTriage(companyIds, targetState) {
+    var cid = GS.state.selectedCampaignId;
+    if (!cid || !companyIds || !companyIds.length) return;
+    setBusy(true);
+    callServer('triageCompaniesByIds', cid, companyIds, targetState)
+      .then(function(res) {
+        setBusy(false);
+        GS.toast(res.message || 'Company status updated.', res.success ? 'success' : 'warn');
+        loadDiscovery();
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Company triage failed: ' + err.message, 'error');
+      });
+  }
+
+  // ==========================================================================
+  // SCREEN 3: PERSONAS & QUEUE (>90d TTL & AW:AX PROVENANCE)
+  // ==========================================================================
+  function updatePersonaBulkButtons() {
+    var count = Object.keys(uiState.persSelected).length;
+    var isQueue = uiState.persView === 'queue';
+    ['btn-pers-bulk-approve', 'btn-pers-bulk-review', 'btn-pers-bulk-reject', 'btn-pers-bulk-verify'].forEach(function(id) {
+      var b = $(id);
+      if (b) b.disabled = (!isQueue || count === 0 || uiState.busy);
+    });
+  }
+
+  function loadPersonas() {
+    var cid = GS.state.selectedCampaignId;
+    var isQueue = uiState.persView === 'queue';
+    $('pers-queue-table-wrap').classList.toggle('hidden', !isQueue);
+    $('pers-leads-table-wrap').classList.toggle('hidden', isQueue);
+
+    var targetBody = isQueue ? $('pers-queue-tbody') : $('pers-leads-tbody');
+    if (!cid) {
+      renderEmptyRow(targetBody, isQueue ? 9 : 8, 'No campaign selected.');
+      return;
+    }
+
+    var filters = {
+      reviewStatus: $('pers-filter-review') ? $('pers-filter-review').value : '',
+      verifStatus: $('pers-filter-verif') ? $('pers-filter-verif').value : '',
+      ttlFilter: $('pers-filter-ttl') ? $('pers-filter-ttl').value : '',
+      provenanceFilter: $('pers-filter-provenance') ? $('pers-filter-provenance').value : '',
+      emailPathFilter: $('pers-filter-path') ? $('pers-filter-path').value : '',
+      seqStatus: $('pers-filter-seq') ? $('pers-filter-seq').value : '',
+      search: $('pers-filter-search') ? $('pers-filter-search').value.trim() : ''
+    };
+
+    callServer('getPersonasAndQueuePage', cid, uiState.persView, filters, { page: uiState.persPage, pageSize: 25 })
+      .then(function(res) {
+        if (!res || !res.success) return;
+        uiState.persSelected = {};
+        uiState.persRowsByKey = {};
+        if ($('pers-check-all')) $('pers-check-all').checked = false;
+        updatePersonaBulkButtons();
+
+        var s = res.summary || {};
+        if (isQueue) {
+          GS.setText('pers-kpi-total', s.totalRows || 0);
+          GS.setText('pers-kpi-approved-meta', 'Approved: ' + (s.approvedCount || 0));
+          GS.setText('pers-kpi-valid', s.validEmailCount || 0);
+          GS.setText('pers-kpi-expired', s.expired90dCount || 0);
+          GS.setText('pers-kpi-unverified', s.unverifiedCount || 0);
+          GS.setText('pers-kpi-awax', s.missingAwAxCount || 0);
+          GS.setText('pers-kpi-paths', (s.pathACount || 0) + ' / ' + (s.pathBCount || 0));
+
+          var pBadge = $('nav-badge-personas');
+          if (pBadge) {
+            var warnCnt = (s.expired90dCount || 0) + (s.missingAwAxCount || 0);
+            pBadge.textContent = warnCnt > 0 ? String(warnCnt) : '';
+            pBadge.className = warnCnt > 0 ? 'nav-badge warn' : 'nav-badge hidden';
+          }
+        }
+
+        var page = res.page || { rows: [], totalRows: 0, page: 1, totalPages: 1 };
+        if (!page.rows || page.rows.length === 0) {
+          renderEmptyRow(targetBody, isQueue ? 9 : 8, 'No rows match your filters.');
+        } else if (isQueue) {
+          clearEl(targetBody);
+          page.rows.forEach(function(r) {
+            uiState.persRowsByKey[r.rowKey] = r;
+            var va = r.verifAge || {};
+            var ttlClass = va.isExpired90d ? 'expired' : (va.ageDays !== null && va.ageDays > 70 ? 'aging' : 'fresh');
+            var ttlText = va.hasDate ? (va.ageDays + 'd' + (va.isExpired90d ? ' EXPIRED' : '')) : 'MISSING';
+            var vTone = r.emailVerificationStatus === 'valid' ? 'pill-emerald'
+              : (r.emailVerificationStatus === 'invalid' ? 'pill-rose' : 'pill-amber');
+            var rowCls = 'row-clickable' + (r.isDoNotAutoRetry ? ' row-flag-red' : ((va.isExpired90d || r.missingJurisdiction || r.missingLawfulBasis) ? ' row-flag-amber' : (r.reviewStatus === 'Approved' ? ' row-flag-green' : '')));
+
+            var cb = h('input', {
+              type: 'checkbox',
+              class: 'row-check',
+              onclick: function(e) { e.stopPropagation(); },
+              onchange: function(e) {
+                if (e.target.checked) uiState.persSelected[r.rowKey] = true;
+                else delete uiState.persSelected[r.rowKey];
+                updatePersonaBulkButtons();
+              }
+            });
+
+            var awaxNode = (r.missingJurisdiction || r.missingLawfulBasis)
+              ? h('div', { class: 'flex wrap gap-xs' }, [
+                  r.missingJurisdiction ? pill('AW?', 'pill-amber') : null,
+                  r.missingLawfulBasis ? pill('AX?', 'pill-amber') : null
+                ])
+              : pill('AW:AX OK', 'pill-emerald');
+
+            targetBody.appendChild(h('tr', {
+              class: rowCls,
+              onclick: function() { openProspectDrawer(r); }
+            }, [
+              h('td', null, [cb]),
+              h('td', null, [
+                h('strong', { text: r.name || '—' }),
+                h('span', { class: 'cell-sub cell-truncate', text: (r.title || '—') + ' · ' + (r.companyName || '') })
+              ]),
+              h('td', null, [
+                h('div', { class: 'mono cell-truncate', style: 'font-size:11px;', text: r.businessEmail || '—' }),
+                h('div', { class: 'mt-xs flex gap-xs' }, [pill(r.emailVerificationStatus || 'blank', vTone), r.isDoNotAutoRetry ? pill('HOLD', 'pill-rose') : null])
+              ]),
+              h('td', null, [h('span', { class: 'ttl-age ' + ttlClass, text: ttlText }), h('span', { class: 'cell-sub mono', text: va.isoDate || 'No date' })]),
+              h('td', null, [awaxNode]),
+              h('td', null, [pill(r.emailPath, r.emailPath === 'Path A' ? 'pill-path-a' : 'pill-path-b')]),
+              h('td', { class: 'text-right mono', text: String(r.priorityScore || 0) }),
+              h('td', null, [
+                pill(r.reviewStatus || '—', r.reviewStatus === 'Approved' ? 'pill-emerald' : (r.reviewStatus === 'Rejected' ? 'pill-rose' : 'pill-amber')),
+                h('span', { class: 'cell-sub', text: r.sendStatus || 'Queued' })
+              ]),
+              h('td', null, [
+                h('span', { class: 'mono', style: 'font-size:10.5px;', text: 'S' + (r.sequenceStep || 0) + ' ' }),
+                pill(r.sequenceStatus || '—', r.sequenceStatus.indexOf('Suppressed') === 0 ? 'pill-rose' : (r.sequenceStatus.indexOf('Paused') === 0 ? 'pill-amber' : (r.sequenceStatus.indexOf('Active') === 0 ? 'pill-cyan' : 'pill-slate')))
+              ])
+            ]));
+          });
+        } else {
+          clearEl(targetBody);
+          page.rows.forEach(function(p) {
+            var va = p.verifAge || {};
+            targetBody.appendChild(h('tr', null, [
+              h('td', null, [h('strong', { text: p.name }), h('span', { class: 'cell-sub', text: p.title })]),
+              h('td', { text: p.companyName }),
+              h('td', null, [pill(p.personaType, 'pill-slate')]),
+              h('td', { class: 'cell-truncate', title: p.signal }, [h('div', { class: 'cell-truncate', text: p.signal || 'Not found' }), h('span', { class: 'cell-sub mono', text: p.signalDate || 'Unknown' })]),
+              h('td', { class: 'text-right mono', text: String(p.fitScore) }),
+              h('td', null, [h('div', { class: 'mono', style: 'font-size:11px;', text: p.businessEmail || '—' }), pill(p.emailVerificationStatus || '—', p.emailVerificationStatus === 'valid' ? 'pill-emerald' : 'pill-amber')]),
+              h('td', null, [h('span', { class: 'ttl-age ' + (va.isExpired90d ? 'expired' : 'fresh'), text: va.hasDate ? (va.ageDays + 'd') : 'MISSING' })]),
+              h('td', null, [pill(p.reviewStatus || '—', p.reviewStatus === 'Approved' ? 'pill-emerald' : 'pill-amber')])
+            ]));
+          });
+        }
+        renderPagination('pers-pagination', page, function(np) { uiState.persPage = np; loadPersonas(); });
+      })
+      .catch(function(err) { GS.toast('Queue load failed: ' + err.message, 'error'); });
+  }
+
+  function updateDrawerWordCountAndWarnings() {
+    var body = $('dp-body') ? $('dp-body').value : '';
+    var subj = $('dp-subject') ? $('dp-subject').value : '';
+    var hook = $('dp-hook') ? $('dp-hook').value : '';
+    var wc = body.trim() ? body.trim().split(/\s+/).filter(Boolean).length : 0;
+    GS.setText('drawer-prospect-wordcount', wc + ' words');
+    var pp = $('drawer-prospect-path-pill');
+    if (pp) {
+      pp.textContent = hook.trim() ? 'Path A (Cited)' : 'Path B (Generic)';
+      pp.className = 'pill ' + (hook.trim() ? 'pill-path-a' : 'pill-path-b');
+    }
+    var r = uiState.activeDrawerProspect;
+    var warnWrap = $('drawer-prospect-warnings');
+    if (!warnWrap || !r) return;
+    clearEl(warnWrap);
+    if (r.isDoNotAutoRetry) warnWrap.appendChild(h('div', { class: 'lock-banner banner-hold', text: '🛑 ' + r.sendError }));
+    if (r.verifAge && r.verifAge.isExpired90d) warnWrap.appendChild(h('div', { class: 'lock-banner warn', text: '⚠ Verification expired (>90 days) or missing date — re-verify email before drafting/sending.' }));
+    if (r.approvalBlockReason) warnWrap.appendChild(h('div', { class: 'lock-banner warn', text: '🔒 Approval Guard: ' + r.approvalBlockReason }));
+    if (r.missingJurisdiction || r.missingLawfulBasis) warnWrap.appendChild(h('div', { class: 'lock-banner info', text: 'ℹ Missing / Unknown AW:AX provenance — review Jurisdiction (AW) and Lawful Basis (AX) below.' }));
+    if (/(?:\[(?:name|company|title)[^\]]*\]|\{\{\s*(?:company|industry)\s*\}\}|\bnot found\b|\btbd\b)/i.test(subj + '\n' + hook + '\n' + body)) {
+      warnWrap.appendChild(h('div', { class: 'lock-banner warn', text: '⚠ Placeholder or "Not found" sentinel detected in Email 1 draft copy.' }));
+    }
+  }
+
+  function openProspectDrawer(r) {
+    uiState.activeDrawerProspect = r;
+    GS.setText('drawer-prospect-title', r.name || r.businessEmail || r.rowKey);
+    GS.setText('drawer-prospect-sub', (r.title || '—') + ' · ' + (r.companyName || '') + ' · ' + r.rowKey);
+
+    var vm = $('drawer-prospect-verif-meta');
+    if (vm) {
+      clearEl(vm);
+      var va = r.verifAge || {};
+      vm.appendChild(h('div', { class: 'flex wrap gap-xs mb-xs' }, [
+        pill(r.emailVerificationStatus || 'unverified', r.emailVerificationStatus === 'valid' ? 'pill-emerald' : (r.emailVerificationStatus === 'invalid' ? 'pill-rose' : 'pill-amber')),
+        pill(va.hasDate ? ('TTL: ' + va.ageDays + 'd') : 'TTL: Missing', va.isExpired90d ? 'pill-rose' : 'pill-emerald'),
+        pill('Discovery: ' + (r.emailDiscoveryMethod || '—'), 'pill-slate'),
+        pill('Review: ' + (r.reviewStatus || '—'), r.reviewStatus === 'Approved' ? 'pill-emerald' : 'pill-slate')
+      ]));
+      vm.appendChild(h('div', { class: 'mono', style: 'font-size:11.5px;', text: r.businessEmail || 'No email' }));
+      if (r.emailVerificationNotes) vm.appendChild(h('div', { class: 'hint mt-xs', text: r.emailVerificationNotes }));
+      if (r.linkedinUrl && GS.safeUrl(r.linkedinUrl)) {
+        vm.appendChild(h('div', { class: 'mt-xs' }, [h('a', { href: r.linkedinUrl, class: 'mono', style: 'font-size:11px;', text: r.linkedinUrl })]));
+      }
+    }
+
+    $('dp-subject').value = r.draftSubject || '';
+    $('dp-hook').value = r.personalizedHook || '';
+    $('dp-body').value = r.draftEmail || '';
+    $('dp-jurisdiction').value = r.jurisdiction || '';
+    $('dp-lawful-basis').value = r.lawfulBasis || '';
+    $('dp-seq-status').value = r.sequenceStatus || 'Draft Only (Awaiting Email 1)';
+    $('dp-next-due').value = r.nextFollowUpDue || '';
+    $('dp-seq-note').value = r.replySequenceNote || '';
+    $('dp-reviewer-notes').value = r.reviewerNotes || '';
+
+    updateDrawerWordCountAndWarnings();
+    GS.openDrawer('prospect');
+  }
+
+  function runProspectTriage(prospectIds, targetStatus, allowCatchAll) {
+    var cid = GS.state.selectedCampaignId;
+    if (!cid || !prospectIds || !prospectIds.length) return;
+    setBusy(true);
+    callServer('triageProspectsByIds', cid, prospectIds, targetStatus, allowCatchAll)
+      .then(function(res) {
+        setBusy(false);
+        if (res && res.requiresConfirmation) {
+          uiState.pendingCatchAll = { ids: prospectIds, status: targetStatus };
+          var list = $('modal-ca-list');
+          clearEl(list);
+          (res.catchAllPendingConfirmation || []).forEach(function(it) {
+            list.appendChild(h('div', { class: 'audit-row' }, [
+              pill(it.status, 'pill-amber'),
+              h('span', { class: 'mono', text: (it.name ? it.name + ' — ' : '') + it.email })
+            ]));
+          });
+          GS.openModal('modal-catchall');
+          return;
+        }
+        GS.toast(res.message || 'Prospect status updated.', res.success ? 'success' : 'warn');
+        loadPersonas();
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Prospect triage failed: ' + err.message, 'error');
+      });
+  }
+
+  function runProspectVerification(prospectIds) {
+    var cid = GS.state.selectedCampaignId;
+    if (!cid || !prospectIds || !prospectIds.length) return;
+    setBusy(true);
+    GS.toast('Verifying ' + prospectIds.length + ' email(s)…', 'info');
+    callServer('verifyProspectEmailsByIds', cid, prospectIds)
+      .then(function(res) {
+        setBusy(false);
+        GS.toast((res.message || 'Verification complete.').slice(0, 220), res.success ? 'success' : 'warn');
+        loadPersonas();
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Verification error: ' + err.message, 'error');
+      });
+  }
+
+  // ==========================================================================
+  // SCREEN 4: OUTREACH / SUPPRESSIONS (DO NOT AUTO-RETRY:)
+  // ==========================================================================
+  function loadOutreach() {
+    var cid = GS.state.selectedCampaignId;
+    if (cid) {
+      callServer('getOutreachAndSequenceConsole', cid, {
+        seqStatus: $('outreach-seq-filter') ? $('outreach-seq-filter').value : '',
+        dueOnly: $('outreach-due-only') ? $('outreach-due-only').checked : false,
+        search: $('outreach-seq-search') ? $('outreach-seq-search').value.trim() : ''
+      }).then(function(res) {
+        if (!res || !res.success) return;
+        var rd = res.readiness || {};
+        uiState.lastOutreachReadiness = rd;
+        var ss = rd.senderSettings || {};
+
+        GS.setText('out-kpi-e1', rd.email1ReadyCount || 0);
+        GS.setText('out-kpi-fu', (rd.dueEmail2Count || 0) + ' / ' + (rd.dueEmail3Count || 0));
+        GS.setText('out-kpi-verif-paused', rd.pausedVerificationCount || 0);
+        GS.setText('out-kpi-fu-expired', 'FU >90d: ' + (rd.dueFollowUpPausedVerificationCount || 0));
+        GS.setText('out-kpi-holds', rd.blockedUncertainCount || 0);
+        GS.setText('out-kpi-daily-cap', (rd.dailySendsUsedToday || 0) + ' / ' + (rd.dailySendLimit || 25));
+        GS.setText('out-kpi-casl', 'CASL Addr: ' + (ss.hasCaslMailingAddress ? 'Configured' : 'Missing'));
+        GS.setText('out-kpi-channel', ss.emailSenderProvider || '—');
+        GS.setText('out-kpi-sender-email', ss.senderEmail || 'Default mailbox');
+
+        var holds = rd.ambiguousHolds || [];
+        GS.setText('out-holds-count-pill', holds.length);
+        showBanner('banner-do-not-auto-retry', (rd.blockedUncertainCount || 0) > 0, 'banner-do-not-auto-retry-text',
+          (rd.blockedUncertainCount || 0) + ' DO NOT AUTO-RETRY hold(s) detected on "' + cid + '". Inspect your Sent/Drafts folder before clearing.');
+
+        var outBadge = $('nav-badge-outreach');
+        if (outBadge) {
+          var badgeCnt = (rd.blockedUncertainCount || 0) > 0 ? rd.blockedUncertainCount : (rd.dueFollowUpsCount || 0);
+          outBadge.textContent = badgeCnt > 0 ? String(badgeCnt) : '';
+          outBadge.className = badgeCnt > 0 ? ('nav-badge ' + ((rd.blockedUncertainCount || 0) > 0 ? 'danger' : 'ok')) : 'nav-badge hidden';
+        }
+
+        // Holds Table
+        var hBody = $('outreach-holds-tbody');
+        if (holds.length === 0) {
+          renderEmptyRow(hBody, 7, 'No ambiguous holds or Draft Failed rows.');
+        } else {
+          clearEl(hBody);
+          holds.forEach(function(hd) {
+            hBody.appendChild(h('tr', { class: hd.isDoNotAutoRetry ? 'row-flag-red' : 'row-flag-amber' }, [
+              h('td', null, [h('strong', { text: hd.leadName || hd.rowKey }), h('span', { class: 'cell-sub', text: hd.companyName || '' })]),
+              h('td', { class: 'mono', style: 'font-size:11px;', text: hd.email }),
+              h('td', null, [pill(hd.sendStatus, hd.isDoNotAutoRetry ? 'pill-rose' : 'pill-amber')]),
+              h('td', { class: 'mono cell-truncate', style: 'max-width:150px;', text: hd.threadMsgId || '—' }),
+              h('td', { class: 'mono nowrap', text: hd.sentAt || hd.draftCreatedAt || '—' }),
+              h('td', { class: 'cell-truncate', title: hd.sendError, text: hd.sendError || '—' }),
+              h('td', null, [
+                h('button', {
+                  type: 'button',
+                  class: 'btn btn-sm btn-danger',
+                  text: 'Resolve…',
+                  onclick: function() { openHoldResolveModal(hd); }
+                })
+              ])
+            ]));
+          });
+        }
+
+        // Sequence status counts pills
+        var scWrap = $('outreach-seq-counts');
+        clearEl(scWrap);
+        var countsMap = rd.sequenceStatusCounts || {};
+        SEQ_STATUS_ORDER.forEach(function(stName) {
+          var cnt = countsMap[stName] || 0;
+          if (cnt === 0) return;
+          scWrap.appendChild(pill(stName + ': ' + cnt, stName.indexOf('Suppressed') === 0 ? 'pill-rose' : (stName.indexOf('Paused') === 0 ? 'pill-amber' : 'pill-cyan')));
+        });
+
+        // Sequence table
+        var seqBody = $('outreach-seq-tbody');
+        var seqRows = res.sequenceRows || [];
+        if (seqRows.length === 0) {
+          renderEmptyRow(seqBody, 7, 'No sequence rows match filter.');
+        } else {
+          clearEl(seqBody);
+          seqRows.forEach(function(sr) {
+            seqBody.appendChild(h('tr', { class: sr.isDueNow && sr.isExpired90d ? 'row-flag-amber' : '' }, [
+              h('td', null, [h('strong', { text: sr.leadName || '—' }), h('span', { class: 'cell-sub', text: sr.companyName })]),
+              h('td', { class: 'mono', style: 'font-size:11px;', text: sr.email }),
+              h('td', { class: 'text-center mono', text: String(sr.sequenceStep) }),
+              h('td', null, [pill(sr.sequenceStatus || '—', sr.sequenceStatus.indexOf('Suppressed') === 0 ? 'pill-rose' : (sr.sequenceStatus.indexOf('Paused') === 0 ? 'pill-amber' : (sr.sequenceStatus.indexOf('Active') === 0 ? 'pill-cyan' : 'pill-slate')))]),
+              h('td', { class: 'mono nowrap' }, [
+                document.createTextNode(sr.nextFollowUpDue || '—'),
+                sr.isDueNow ? h('span', { class: 'pill pill-emerald', style: 'margin-left:4px;', text: 'DUE' }) : null
+              ]),
+              h('td', null, [
+                h('div', { class: 'text-muted', style: 'font-size:11px;', text: sr.sendStatus }),
+                sr.isExpired90d ? h('span', { class: 'ttl-age expired', text: '>90d TTL' }) : h('span', { class: 'ttl-age fresh', text: sr.verifStatus || 'ok' })
+              ]),
+              h('td', { class: 'cell-truncate', title: sr.replySequenceNote, text: sr.replySequenceNote || '—' })
+            ]));
+          });
+        }
+      }).catch(function(err) { GS.toast('Outreach console error: ' + err.message, 'error'); });
+    }
+    loadSuppressions();
+  }
+
+  function openHoldResolveModal(hd) {
+    uiState.pendingHold = hd;
+    GS.setText('modal-rh-meta',
+      'Campaign: ' + hd.campaignId + '\n' +
+      'Contact: ' + (hd.leadName || '—') + ' (' + (hd.companyName || '—') + ')\n' +
+      'Email: ' + hd.email + '\n' +
+      'Status: ' + hd.sendStatus + '\n' +
+      'Thread / Draft ID: ' + (hd.threadMsgId || '—') + '\n' +
+      'Error: ' + (hd.sendError || '—'));
+    $('modal-rh-checked').checked = false;
+    $('modal-rh-note').value = '';
+    GS.updateHoldResolveGate();
+    GS.openModal('modal-resolve-hold');
+  }
+
+  function submitHoldResolution(action) {
+    var hd = uiState.pendingHold;
+    if (!hd || !$('modal-rh-checked').checked) return;
+    var ident = hd.email || hd.rowKey;
+    var note = $('modal-rh-note').value.trim();
+    setBusy(true);
+    callServer('resolveAmbiguousOutreachHold', hd.campaignId, ident, action, note)
+      .then(function(res) {
+        setBusy(false);
+        GS.closeModal('modal-resolve-hold');
+        GS.toast(res.message || 'Hold resolved.', 'success');
+        loadOutreach();
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Hold resolution failed: ' + err.message, 'error');
+      });
+  }
+
+  function loadSuppressions() {
+    callServer('getSuppressionsPage', GS.state.selectedClientName || '', {
+      showAllScopes: $('supp-show-all-scopes') ? $('supp-show-all-scopes').checked : false,
+      listName: $('supp-filter-list') ? $('supp-filter-list').value : '',
+      activeStatus: $('supp-filter-status') ? $('supp-filter-status').value : '',
+      search: $('supp-filter-search') ? $('supp-filter-search').value.trim() : ''
+    }, { page: uiState.suppPage, pageSize: 25 })
+      .then(function(res) {
+        var tbody = $('supp-tbody');
+        var page = (res && res.page) || { rows: [], totalRows: 0, page: 1, totalPages: 1 };
+        if (!page.rows || page.rows.length === 0) {
+          renderEmptyRow(tbody, 7, 'No suppression / whitelist rules found.');
+        } else {
+          clearEl(tbody);
+          page.rows.forEach(function(e) {
+            var isWhite = e.listName.toLowerCase().indexOf('whitelist') >= 0;
+            tbody.appendChild(h('tr', null, [
+              h('td', null, [pill(e.listName, isWhite ? 'pill-emerald' : 'pill-rose')]),
+              h('td', { class: 'mono', text: e.value }),
+              h('td', null, [pill(e.activeStatus, e.activeStatus === 'Active' ? 'pill-emerald' : 'pill-slate')]),
+              h('td', { text: e.clientScope }),
+              h('td', { class: 'cell-truncate', title: e.reason, text: e.reason || '—' }),
+              h('td', { class: 'mono nowrap', text: e.dateAdded || '—' }),
+              h('td', { class: 'nowrap' }, [
+                h('div', { class: 'flex gap-xs' }, [
+                  h('button', {
+                    type: 'button',
+                    class: 'btn btn-sm btn-ghost',
+                    text: e.activeStatus === 'Active' ? 'Disable' : 'Enable',
+                    onclick: function() {
+                      mutateSuppression('TOGGLE_STATUS', { rowNum: e.rowNum, activeStatus: e.activeStatus === 'Active' ? 'Inactive' : 'Active' });
+                    }
+                  }),
+                  h('button', {
+                    type: 'button',
+                    class: 'btn btn-sm btn-danger',
+                    text: 'Delete',
+                    onclick: function() {
+                      openGenericConfirm('Delete Lists & Settings Rule', 'Remove "' + e.value + '" (' + e.listName + ') from Lists & Settings?', 'Delete Rule', true, function() {
+                        mutateSuppression('DELETE', { rowNum: e.rowNum });
+                      });
+                    }
+                  })
+                ])
+              ])
+            ]));
+          });
+        }
+        renderPagination('supp-pagination', page, function(np) { uiState.suppPage = np; loadSuppressions(); });
+      })
+      .catch(function(err) { GS.toast('Suppressions load failed: ' + err.message, 'error'); });
+  }
+
+  function mutateSuppression(action, payload) {
+    setBusy(true);
+    callServer('mutateSuppressionEntries', GS.state.selectedClientName || 'Growth Target', action, payload)
+      .then(function(res) {
+        setBusy(false);
+        GS.toast(res.message || 'Lists & Settings updated.', 'success');
+        if (action === 'ADD') $('supp-add-values').value = '';
+        loadSuppressions();
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Suppression update failed: ' + err.message, 'error');
+      });
+  }
+
+  // ==========================================================================
+  // SCREEN 5: CONFIG / LOGS (JS-FILTERED AGENT SETTINGS & LEDGER)
+  // ==========================================================================
+  function populateModelOptions(provider, desiredModel) {
+    var prov = String(provider || 'GEMINI').toUpperCase().indexOf('OPENAI') >= 0 ? 'OPENAI' : 'GEMINI';
+    var sel = $('cfg-ai-model');
+    if (!sel) return;
+    clearEl(sel);
+    var opts = AI_MODELS[prov] || AI_MODELS.GEMINI;
+    var found = false;
+    opts.forEach(function(m) {
+      if (desiredModel && m.value.toLowerCase() === String(desiredModel).toLowerCase()) found = true;
+      sel.appendChild(h('option', { value: m.value, text: m.label }));
+    });
+    if (desiredModel && !found) {
+      sel.appendChild(h('option', { value: desiredModel, text: desiredModel + ' (Custom)' }));
+    }
+    sel.value = desiredModel || (prov === 'OPENAI' ? 'gpt-4o' : 'gemini-3.8-flash');
+  }
+
+  function updateWeightMeter() {
+    var bn = Number($('cfg-weight-bn').value);
+    var icp = Number($('cfg-weight-icp').value);
+    var meter = $('cfg-weight-meter');
+    if (!meter) return;
+    var sum = Math.round((bn + icp) * 100) / 100;
+    if (isFinite(bn) && isFinite(icp) && bn >= 0 && bn <= 100 && icp >= 0 && icp <= 100 && Math.abs(sum - 100) < 0.001) {
+      meter.className = 'form-span-2 weight-meter ok';
+      meter.textContent = '✓ Total: 100% (Business Need ' + bn + '% + ICP ' + icp + '%)';
+    } else {
+      meter.className = 'form-span-2 weight-meter err';
+      meter.textContent = '⚠ Total is ' + sum + '% — Business Need Fit + ICP Fit must equal 100%.';
+    }
+  }
+
+  function populateConfigForm(cfg, isNew) {
+    uiState.cfgNewMode = Boolean(isNew);
+    var c = cfg || {};
+    $('cfg-id').value = isNew ? '' : (c.id || '');
+    $('cfg-id').readOnly = !isNew && Boolean(c.id);
+    $('cfg-name').value = isNew ? '' : (c.name || '');
+    $('cfg-owner').value = c.department || GS.state.selectedClientName || 'Growth Target';
+    $('cfg-status').value = c.status || 'Draft';
+    $('cfg-country').value = c.country || 'United States & Canada';
+    $('cfg-industry').value = c.industry || 'Freight & Logistics, Industrial Equipment';
+    $('cfg-size').value = c.size || '50 - 250 employees';
+    $('cfg-limit').value = Number(c.limit) || 5;
+    $('cfg-personas-per-co').value = Number(c.personasPerCompany) || 2;
+    $('cfg-evidence-months').value = String(c.evidencePeriodMonths || 12);
+    $('cfg-depth').value = c.researchDepth || 'Deep Persona';
+    $('cfg-titles').value = c.titles || '';
+    $('cfg-focus').value = c.campaignFocus || '';
+    $('cfg-keywords').value = c.searchKeywords || '';
+    $('cfg-preset-need').value = c.presetNeed || '';
+    $('cfg-custom-needs').value = c.customBusinessNeeds || '';
+    $('cfg-weight-bn').value = c.weightBusinessNeedFit !== undefined ? c.weightBusinessNeedFit : 60;
+    $('cfg-weight-icp').value = c.weightIcpFit !== undefined ? c.weightIcpFit : 40;
+    updateWeightMeter();
+    $('cfg-min-company').value = Number(c.minCompanyScore) || 80;
+    $('cfg-min-persona').value = Number(c.minPersonaScore) || 85;
+    $('cfg-min-email').value = Number(c.minEmailPriorityScore) || 80;
+    $('cfg-ew-company').value = c.weightEmailCompanyScore || '40%';
+    $('cfg-ew-persona').value = c.weightEmailPersonaFit || '35%';
+    $('cfg-ew-signal').value = c.weightEmailBuyingSignal || '25%';
+    $('cfg-workflow-mode').value = c.workflowMode === 'Auto' ? 'Auto' : 'Manual';
+    $('cfg-ai-critic').value = c.aiCriticEnabled ? 'true' : 'false';
+    $('cfg-ai-critic').disabled = $('cfg-workflow-mode').value !== 'Auto';
+
+    var aiProv = String(c.aiProvider || 'GEMINI').toUpperCase().indexOf('OPENAI') >= 0 ? 'OPENAI' : 'GEMINI';
+    $('cfg-ai-provider').value = aiProv;
+    populateModelOptions(aiProv, c.aiModel || (aiProv === 'OPENAI' ? 'gpt-4o' : 'gemini-3.8-flash'));
+
+    $('cfg-search-provider').value = c.searchProvider || 'None (AI Grounding Only)';
+    $('cfg-search-endpoint').value = c.searchEndpoint || '';
+    $('cfg-b2b-provider').value = c.b2bDbProvider || 'None';
+    $('cfg-b2b-endpoint').value = c.b2bDbEndpoint || '';
+    $('cfg-verifier-provider').value = c.emailVerifier || 'ZeroBounce';
+    $('cfg-verifier-endpoint').value = c.emailEndpoint || '';
+    $('cfg-sender-provider').value = c.emailSenderProvider || 'Workspace Gmail (Drafts Only)';
+    $('cfg-sender-endpoint').value = c.emailSenderEndpoint || '';
+    $('cfg-sender-name').value = c.senderName || '';
+    $('cfg-sender-title').value = c.senderTitle || '';
+    $('cfg-sender-company').value = c.senderCompany || '';
+    $('cfg-sender-email').value = c.senderEmail || '';
+    $('cfg-replyto-email').value = c.replyToEmail || '';
+    $('cfg-email-cta').value = c.emailCta || '';
+  }
+
+  function loadConfigScreen() {
+    populateConfigForm(getSelectedConfig(), uiState.cfgNewMode && !GS.state.selectedCampaignId);
+    if (uiState.cfgTab === 'guardrails') loadLogsAndSettings('execution', true);
+    else if (uiState.cfgTab === 'api') loadLogsAndSettings('api', false);
+    else if (uiState.cfgTab === 'execution') loadLogsAndSettings('execution', false);
+  }
+
+  function loadLogsAndSettings(logType, guardrailsOnly) {
+    var filters = logType === 'api'
+      ? {
+          allClients: $('log-api-all-clients').checked,
+          service: $('log-api-service').value.trim(),
+          status: $('log-api-status').value,
+          dateFrom: $('log-api-from').value,
+          dateTo: $('log-api-to').value,
+          search: $('log-api-search').value.trim()
+        }
+      : {
+          action: $('log-exec-action').value.trim(),
+          status: $('log-exec-status').value,
+          dateFrom: $('log-exec-from').value,
+          dateTo: $('log-exec-to').value,
+          search: $('log-exec-search').value.trim()
+        };
+    var pg = logType === 'api' ? { page: uiState.cfgApiPage, pageSize: 30 } : { page: uiState.cfgExecPage, pageSize: 30 };
+
+    callServer('getLogsAndSettingsPage', GS.state.selectedClientName || 'Growth Target', logType, filters, pg)
+      .then(function(res) {
+        if (!res || !res.success) return;
+        if (res.budget) {
+          uiState.lastBudget = res.budget;
+          renderSpendChip(res.budget);
+        }
+
+        // Agent Settings Guardrails
+        var gBody = $('cfg-guardrails-tbody');
+        clearEl(gBody);
+        uiState.cfgGuardrailKeys = [];
+        (res.agentSettings || []).forEach(function(row) {
+          var valNode;
+          if (row.editable && !row.isSecret) {
+            var kUp = row.settingKey.toUpperCase();
+            var baseKey = kUp.indexOf('DAILY_SPEND_CAP_USD') >= 0 ? 'DAILY_SPEND_CAP_USD'
+              : (kUp.indexOf('MIN_VERIFIER_CREDITS') >= 0 ? 'MIN_VERIFIER_CREDITS'
+                : (kUp.indexOf('DAILY_SEND_LIMIT') >= 0 ? 'DAILY_SEND_LIMIT' : 'GOOGLE_SEARCH_GROUNDING'));
+            uiState.cfgGuardrailKeys.push(baseKey);
+            if (baseKey === 'GOOGLE_SEARCH_GROUNDING') {
+              valNode = h('select', { class: 'select input-inline', id: 'guard-' + baseKey }, [
+                h('option', { value: 'TRUE', text: 'TRUE' }),
+                h('option', { value: 'FALSE', text: 'FALSE' })
+              ]);
+              valNode.value = String(row.displayValue).toUpperCase() === 'FALSE' ? 'FALSE' : 'TRUE';
+            } else {
+              valNode = h('input', { type: 'number', step: baseKey === 'DAILY_SPEND_CAP_USD' ? '0.5' : '1', min: '0', class: 'input input-inline mono', id: 'guard-' + baseKey, value: row.displayValue });
+            }
+          } else {
+            valNode = row.isSecret
+              ? pill(row.displayValue, row.displayValue.indexOf('Protected') >= 0 ? 'pill-emerald' : 'pill-slate')
+              : h('span', { class: 'mono', text: row.displayValue || '—' });
+          }
+          gBody.appendChild(h('tr', null, [
+            h('td', { text: row.category }),
+            h('td', { class: 'mono', style: 'font-size:11px;', text: row.settingKey }),
+            h('td', null, [valNode]),
+            h('td', { class: 'hint', text: row.description })
+          ]));
+        });
+
+        if (guardrailsOnly) return;
+
+        if (logType === 'api') {
+          var aBody = $('cfg-api-tbody');
+          var ap = res.logPage || { rows: [] };
+          if (!ap.rows.length) {
+            renderEmptyRow(aBody, 9, 'No API_Usage_Log rows match filter.');
+          } else {
+            clearEl(aBody);
+            ap.rows.forEach(function(r) {
+              var tone = r.status === 'SUCCESS' ? 'pill-emerald' : (r.status === 'OUT_OF_CREDITS' || r.status === 'ERROR' ? 'pill-rose' : 'pill-amber');
+              aBody.appendChild(h('tr', null, [
+                h('td', { class: 'mono nowrap', text: r.timestamp }),
+                h('td', null, [h('span', { class: 'code-id', text: r.campaignId })]),
+                h('td', { text: r.serviceName }),
+                h('td', { class: 'mono', style: 'font-size:11px;', text: r.operation }),
+                h('td', { class: 'mono', text: String(r.httpStatus || '') }),
+                h('td', { class: 'text-right mono', text: r.inputUnits + ' / ' + r.outputUnits }),
+                h('td', { class: 'text-right mono', text: fmtUsd(r.costUsd, 4) }),
+                h('td', null, [pill(r.status, tone)]),
+                h('td', { class: 'cell-truncate', title: r.details, text: r.details })
+              ]));
+            });
+          }
+          renderPagination('cfg-api-pagination', ap, function(np) { uiState.cfgApiPage = np; loadLogsAndSettings('api', false); });
+        } else {
+          var xBody = $('cfg-exec-tbody');
+          var xp = res.logPage || { rows: [] };
+          if (!xp.rows.length) {
+            renderEmptyRow(xBody, 6, 'No Execution Logs rows match filter.');
+          } else {
+            clearEl(xBody);
+            xp.rows.forEach(function(r) {
+              var tone = r.status === 'SUCCESS' ? 'pill-emerald' : (r.status === 'ERROR' ? 'pill-rose' : (r.status === 'WARN' ? 'pill-amber' : 'pill-cyan'));
+              xBody.appendChild(h('tr', null, [
+                h('td', { class: 'mono nowrap', text: r.timestamp }),
+                h('td', null, [h('span', { class: 'code-id', text: r.campaignId })]),
+                h('td', { class: 'mono', style: 'font-size:11px;', text: r.action }),
+                h('td', { class: 'cell-truncate', text: r.target }),
+                h('td', null, [pill(r.status, tone)]),
+                h('td', { class: 'cell-truncate', title: r.details, text: r.details })
+              ]));
+            });
+          }
+          renderPagination('cfg-exec-pagination', xp, function(np) { uiState.cfgExecPage = np; loadLogsAndSettings('execution', false); });
+        }
+      })
+      .catch(function(err) { GS.toast('Config/Logs load failed: ' + err.message, 'error'); });
+  }
+
+  function saveCampaignFromConfig() {
+    var bn = Number($('cfg-weight-bn').value);
+    var icp = Number($('cfg-weight-icp').value);
+    if (!isFinite(bn) || !isFinite(icp) || bn < 0 || bn > 100 || icp < 0 || icp > 100 || Math.abs((bn + icp) - 100) > 0.001) {
+      GS.toast('Business Need Fit (%) + ICP Fit (%) must equal 100%.', 'error');
+      return;
+    }
+    var cid = $('cfg-id').value.trim();
+    if (!cid) {
+      GS.toast('Campaign ID is required.', 'error');
+      return;
+    }
+    var payload = {
+      id: cid,
+      name: $('cfg-name').value.trim() || cid,
+      department: $('cfg-owner').value.trim() || GS.state.selectedClientName || 'Growth Target',
+      status: $('cfg-status').value,
+      country: $('cfg-country').value.trim(),
+      industry: $('cfg-industry').value.trim(),
+      size: $('cfg-size').value.trim(),
+      limit: Number($('cfg-limit').value) || 5,
+      personasPerCompany: Math.max(1, Math.min(5, Number($('cfg-personas-per-co').value) || 2)),
+      evidencePeriodMonths: Number($('cfg-evidence-months').value) || 12,
+      researchDepth: $('cfg-depth').value,
+      titles: $('cfg-titles').value.trim(),
+      campaignFocus: $('cfg-focus').value.trim(),
+      searchKeywords: $('cfg-keywords').value.trim(),
+      presetNeed: $('cfg-preset-need').value,
+      customBusinessNeeds: $('cfg-custom-needs').value.trim(),
+      weightBusinessNeedFit: bn,
+      weightIcpFit: icp,
+      minCompanyScore: Number($('cfg-min-company').value) || 80,
+      minPersonaScore: Number($('cfg-min-persona').value) || 85,
+      minEmailPriorityScore: Number($('cfg-min-email').value) || 80,
+      weightEmailCompanyScore: $('cfg-ew-company').value.trim() || '40%',
+      weightEmailPersonaFit: $('cfg-ew-persona').value.trim() || '35%',
+      weightEmailBuyingSignal: $('cfg-ew-signal').value.trim() || '25%',
+      workflowMode: $('cfg-workflow-mode').value,
+      aiCriticEnabled: $('cfg-ai-critic').value === 'true',
+      humanApprovalRequired: true,
+      autoSendEnabled: false,
+      aiProvider: $('cfg-ai-provider').value,
+      aiModel: $('cfg-ai-model').value,
+      searchProvider: $('cfg-search-provider').value,
+      searchEndpoint: $('cfg-search-endpoint').value.trim(),
+      b2bDbProvider: $('cfg-b2b-provider').value,
+      b2bDbEndpoint: $('cfg-b2b-endpoint').value.trim(),
+      emailVerifier: $('cfg-verifier-provider').value,
+      emailEndpoint: $('cfg-verifier-endpoint').value.trim(),
+      emailSenderProvider: $('cfg-sender-provider').value,
+      emailSenderEndpoint: $('cfg-sender-endpoint').value.trim(),
+      senderName: $('cfg-sender-name').value.trim(),
+      senderTitle: $('cfg-sender-title').value.trim(),
+      senderCompany: $('cfg-sender-company').value.trim(),
+      senderEmail: $('cfg-sender-email').value.trim(),
+      replyToEmail: $('cfg-replyto-email').value.trim(),
+      emailCta: $('cfg-email-cta').value.trim()
+    };
+
+    setBusy(true);
+    callServer('saveAndActivateCampaignFromWebApp', payload)
+      .then(function(res) {
+        setBusy(false);
+        uiState.cfgNewMode = false;
+        if (res.bootstrap) GS.renderShellBootstrapFallback(res.bootstrap);
+        GS.toast(res.message || 'Campaign saved!', 'success');
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Save failed: ' + err.message, 'error');
+      });
+  }
+
+  function runDryRunAudit() {
+    var input = {
+      clientName: GS.state.selectedClientName || 'Growth Target',
+      campaignId: GS.state.selectedCampaignId || '',
+      aiProvider: $('cfg-ai-provider').value,
+      aiModel: $('cfg-ai-model').value,
+      searchProvider: $('cfg-search-provider').value,
+      searchEndpoint: $('cfg-search-endpoint').value.trim(),
+      b2bDbProvider: $('cfg-b2b-provider').value,
+      b2bDbEndpoint: $('cfg-b2b-endpoint').value.trim(),
+      emailVerifier: $('cfg-verifier-provider').value,
+      emailEndpoint: $('cfg-verifier-endpoint').value.trim(),
+      emailSenderProvider: $('cfg-sender-provider').value,
+      emailSenderEndpoint: $('cfg-sender-endpoint').value.trim(),
+      senderEmail: $('cfg-sender-email').value.trim()
+    };
+    setBusy(true);
+    GS.toast('Running $0.00 read-only connection audit…', 'info');
+    callServer('runClientConnectionAndBudgetAudit', input)
+      .then(function(res) {
+        setBusy(false);
+        switchCfgTab('guardrails');
+        var wrap = $('cfg-audit-results');
+        clearEl(wrap);
+        if (res.budget) {
+          uiState.lastBudget = res.budget;
+          renderSpendChip(res.budget);
+        }
+        [
+          ['Budget', res.budget],
+          ['AI (' + ((res.ai && res.ai.provider) || '') + ')', res.ai],
+          ['Search', res.search],
+          ['B2B DB', res.b2bDb],
+          ['Verifier', res.verifier],
+          ['Sender', res.sender]
+        ].forEach(function(pair) {
+          var item = pair[1];
+          if (!item) return;
+          var tone = item.status === 'PASS' ? 'pill-emerald' : (item.status === 'WARN' ? 'pill-amber' : (item.status === 'INFO' ? 'pill-cyan' : 'pill-rose'));
+          wrap.appendChild(h('div', { class: 'audit-row' }, [
+            pill(item.status || 'INFO', tone),
+            h('strong', { text: pair[0] + ':' }),
+            h('span', { text: item.message || '' })
+          ]));
+        });
+        GS.toast('Audit complete: ' + (res.overallStatus || 'DONE'), res.overallStatus === 'PASS' ? 'success' : (res.overallStatus === 'WARN' ? 'warn' : 'error'));
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Audit error: ' + err.message, 'error');
+      });
+  }
+
+  function switchCfgTab(tab) {
+    uiState.cfgTab = tab;
+    document.querySelectorAll('[data-cfg-tab]').forEach(function(btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-cfg-tab') === tab);
+    });
+    ['settings', 'guardrails', 'api', 'execution'].forEach(function(name) {
+      var pane = $('cfg-pane-' + name);
+      if (pane) pane.classList.toggle('hidden', name !== tab);
+    });
+    if (tab === 'guardrails') loadLogsAndSettings('execution', true);
+    else if (tab === 'api') loadLogsAndSettings('api', false);
+    else if (tab === 'execution') loadLogsAndSettings('execution', false);
+  }
+
+  // ==========================================================================
+  // OPS 1: CLIENT & RELAY SETUP HUB
+  // ==========================================================================
+  function loadClientsHub() {
+    callServer('manageClientWorkspace', 'LIST', {}).then(function(res) {
+      var tbody = $('clients-tbody');
+      var rows = (res && res.workspaces) || [];
+      if (!rows.length) {
+        renderEmptyRow(tbody, 10, 'No client workspaces registered.');
+        return;
+      }
+      clearEl(tbody);
+      rows.forEach(function(w) {
+        var r = w.readiness || {};
+        var isAct = w.status === 'Active';
+        var b2bReady = Boolean(r.hasApollo || r.hasHunter || r.hasPdl || r.hasCustomB2b);
+        var searchReady = Boolean(r.hasSerper || r.hasSearchApiIo || r.hasSerpApi || r.hasCustomSearch);
+        var relayPill = r.isLocal
+          ? pill('Local Gmail', 'pill-emerald')
+          : (r.hasRelayReady ? pill('Relay OK', 'pill-emerald')
+            : (r.hasMsReady ? pill('M365 OK', 'pill-emerald')
+              : ((r.hasRelayUrl || r.hasRelaySecret) ? pill('Relay Partial', 'pill-amber') : pill('—', 'pill-slate'))));
+        tbody.appendChild(h('tr', { class: isAct ? '' : 'row-flag-red' }, [
+          h('td', null, [h('strong', { text: w.clientName })]),
+          h('td', null, [pill(w.status, isAct ? 'pill-emerald' : 'pill-rose')]),
+          h('td', { class: 'mono', text: r.isLocal ? '(Local Defaults)' : (r.expectedPrefix + '*') }),
+          h('td', { class: 'text-right mono', text: String(w.campaignCount || 0) }),
+          h('td', null, [pill(r.hasGemini || r.hasOpenAi ? 'SET' : 'MISS', r.hasGemini || r.hasOpenAi ? 'pill-emerald' : 'pill-rose')]),
+          h('td', null, [pill((searchReady ? 'S' : '–') + ' / ' + (b2bReady ? 'B' : '–'), searchReady || b2bReady ? 'pill-cyan' : 'pill-slate')]),
+          h('td', null, [pill(r.hasVerifier ? 'SET' : '—', r.hasVerifier ? 'pill-emerald' : 'pill-slate')]),
+          h('td', null, [relayPill]),
+          h('td', null, [pill(r.hasCaslAddress ? 'SET' : '—', r.hasCaslAddress ? 'pill-emerald' : 'pill-amber')]),
+          h('td', null, [
+            h('button', {
+              type: 'button',
+              class: 'btn btn-sm ' + (isAct ? 'btn-danger' : 'btn-success'),
+              text: isAct ? 'Deactivate' : 'Reactivate',
+              onclick: function() {
+                var nextSt = isAct ? 'Inactive' : 'Active';
+                openGenericConfirm(
+                  (isAct ? 'Deactivate ' : 'Reactivate ') + w.clientName,
+                  isAct ? 'Deactivating hides this client, cancels any Auto Pipeline triggers, and blocks all runners & live polling.' : 'Reactivating restores active workspace access for ' + w.clientName + '.',
+                  nextSt === 'Inactive' ? 'Deactivate' : 'Reactivate',
+                  nextSt === 'Inactive',
+                  function() {
+                    setBusy(true);
+                    callServer('manageClientWorkspace', 'SET_STATUS', { clientName: w.clientName, status: nextSt })
+                      .then(function(sr) {
+                        setBusy(false);
+                        GS.toast(sr.message || 'Client status updated.', 'success');
+                        refreshBootstrap().then(function() { loadClientsHub(); });
+                      })
+                      .catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+                  }
+                );
+              }
+            })
+          ])
+        ]));
+      });
+    }).catch(function(err) { GS.toast('Client Hub error: ' + err.message, 'error'); });
+  }
+
+  // ==========================================================================
+  // OPS 2: TRIGGERS, LEASES & PROPERTIES QUOTA MONITOR
+  // ==========================================================================
+  function renderQuotaBox(prefix, stats) {
+    if (!stats || stats.error) {
+      GS.setText(prefix + '-status', 'WARN');
+      GS.setText(prefix + '-meta', (stats && stats.error) || 'Unavailable');
+      return;
+    }
+    var stEl = $(prefix + '-status');
+    if (stEl) {
+      stEl.textContent = stats.status;
+      stEl.className = 'pill mono ' + (stats.status === 'OK' ? 'pill-emerald' : (stats.status === 'WARN' ? 'pill-amber' : 'pill-rose'));
+    }
+    var meter = $(prefix + '-meter');
+    if (meter) {
+      meter.style.width = Math.min(100, Number(stats.usagePct) || 0) + '%';
+      meter.className = 'meter-fill ' + (stats.status === 'OK' ? 'ok' : (stats.status === 'WARN' ? 'warn' : 'danger'));
+    }
+    GS.setText(prefix + '-meta', fmtBytes(stats.totalBytes) + ' / 500 KB (' + stats.usagePct + '%) · ' + stats.keyCount + ' keys · Queue: ' + (stats.queueCount || 0));
+    var list = $(prefix + '-largest');
+    if (list) {
+      clearEl(list);
+      (stats.largestKeys || []).slice(0, 5).forEach(function(k) {
+        var warn = k.valueBytes > 7500;
+        list.appendChild(h('div', { class: 'audit-row justify-between' }, [
+          h('span', { class: 'mono cell-truncate', text: k.key }),
+          pill(fmtBytes(k.valueBytes), warn ? 'pill-rose' : 'pill-slate')
+        ]));
+      });
+    }
+  }
+
+  function loadTriggersMonitor() {
+    callServer('getTriggersLeasesAndQuotaStatus', GS.state.selectedClientName || '').then(function(res) {
+      if (!res || !res.success) return;
+      var rt = res.runtime || {};
+      var tr = rt.triggers || {};
+      var ls = rt.leases || {};
+      var ap = rt.autoPipelineStatus || {};
+      uiState.hourlySyncActive = Boolean(tr.hourlyDeliverabilitySyncActive);
+
+      var hWrap = $('trig-hourly-status');
+      clearEl(hWrap);
+      hWrap.appendChild(pill(uiState.hourlySyncActive ? 'ACTIVE (Hourly)' : 'DISABLED', uiState.hourlySyncActive ? 'pill-emerald' : 'pill-amber'));
+      var tBtn = $('btn-trig-toggle-hourly');
+      if (tBtn) {
+        tBtn.textContent = uiState.hourlySyncActive ? 'Disable Hourly Sync' : 'Enable Hourly Sync';
+        tBtn.className = 'btn btn-sm ' + (uiState.hourlySyncActive ? 'btn-danger' : 'btn-primary');
+      }
+
+      var aWrap = $('trig-auto-status');
+      clearEl(aWrap);
+      aWrap.appendChild(pill(ap.isRunning ? 'RUNNING' : (ap.autoScheduled ? 'SCHEDULED' : 'IDLE'), ap.isRunning ? 'pill-cyan' : (ap.autoScheduled ? 'pill-violet' : 'pill-slate')));
+      GS.setText('trig-auto-meta', ap.campaignId ? ('Campaign: ' + ap.campaignId + ' · Tick #' + (ap.tickCount || 0)) : 'No active Auto continuation');
+
+      var lWrap = $('trig-leases-list');
+      clearEl(lWrap);
+      lWrap.appendChild(pill('Deliverability Lease: ' + (ls.deliverabilitySync && ls.deliverabilitySync.active ? 'ACTIVE' : 'Clear'), ls.deliverabilitySync && ls.deliverabilitySync.active ? 'pill-cyan' : 'pill-slate'));
+      lWrap.appendChild(pill('Outreach Lease: ' + (ls.outreachBatch && ls.outreachBatch.active ? ('ACTIVE (' + ls.outreachBatch.campaignId + ')') : 'Clear'), ls.outreachBatch && ls.outreachBatch.active ? 'pill-cyan' : 'pill-slate'));
+
+      var q = res.quota || {};
+      renderQuotaBox('trig-sp', q.scriptProperties);
+      renderQuotaBox('trig-dp', q.documentProperties);
+
+      var uBody = $('trig-upcoming-tbody');
+      var list = res.upcomingFollowUps || [];
+      if (!list.length) {
+        renderEmptyRow(uBody, 6, 'No follow-ups due within 7 days.');
+      } else {
+        clearEl(uBody);
+        list.forEach(function(it) {
+          uBody.appendChild(h('tr', { class: it.isOverdueOrToday ? 'row-flag-amber' : '' }, [
+            h('td', { class: 'mono nowrap' }, [document.createTextNode(it.nextFollowUpDue), it.isOverdueOrToday ? h('span', { class: 'pill pill-emerald', style: 'margin-left:4px;', text: 'DUE' }) : null]),
+            h('td', null, [h('span', { class: 'code-id', text: it.campaignId })]),
+            h('td', { text: (it.leadName || '—') + (it.companyName ? ' · ' + it.companyName : '') }),
+            h('td', { class: 'mono', style: 'font-size:11px;', text: it.email }),
+            h('td', { class: 'text-center mono', text: String(it.sequenceStep) }),
+            h('td', null, [pill(it.sequenceStatus, it.sequenceStatus.indexOf('Paused') === 0 ? 'pill-amber' : 'pill-cyan')])
+          ]));
+        });
+      }
+    }).catch(function(err) { GS.toast('Triggers load failed: ' + err.message, 'error'); });
+  }
+
+  // ==========================================================================
+  // OPS 3: DIAGNOSTICS & TEST SUITE
+  // ==========================================================================
+  function runDiagnostics(includeOffline, includeOver1000) {
+    setBusy(true);
+    GS.toast('Running diagnostics suite…', 'info');
+    callServer('runHeadlessDiagnosticsSuite', Boolean(includeOffline), Boolean(includeOver1000))
+      .then(function(res) {
+        setBusy(false);
+        var audit = res.audit || {};
+        var aBadge = $('diag-audit-badge');
+        if (aBadge) {
+          aBadge.textContent = audit.success ? 'PASS (' + audit.totalPresentTabs + '/' + audit.totalExpectedTabs + ')' : 'WARN';
+          aBadge.className = 'pill mono ' + (audit.success ? 'pill-emerald' : 'pill-amber');
+        }
+        GS.setText('diag-audit-out', audit.reportText || 'No audit text returned.');
+
+        var sBadge = $('diag-suite-badge');
+        if (sBadge) {
+          sBadge.textContent = res.success ? 'PASS' : 'CHECK';
+          sBadge.className = 'pill mono ' + (res.success ? 'pill-emerald' : 'pill-rose');
+        }
+
+        var qWrap = $('diag-quota-out');
+        clearEl(qWrap);
+        if (res.quota) {
+          qWrap.appendChild(h('div', { class: 'audit-row' }, [
+            pill(res.quota.overallStatus || 'OK', res.quota.overallStatus === 'OK' ? 'pill-emerald' : 'pill-amber'),
+            h('span', { class: 'mono', text: 'ScriptProps: ' + (res.quota.scriptProperties ? res.quota.scriptProperties.usagePct + '%' : '—') + ' · DocProps: ' + (res.quota.documentProperties ? res.quota.documentProperties.usagePct + '%' : '—') })
+          ]));
+          (res.quota.warnings || []).forEach(function(w) {
+            qWrap.appendChild(h('div', { class: 'audit-row' }, [pill('WARN', 'pill-amber'), h('span', { text: w })]));
+          });
+        }
+
+        if (res.offlineChecks) {
+          GS.setText('diag-offline-out', (res.offlineChecks.success ? 'PASS: ' : 'FAIL: ') + res.offlineChecks.message);
+        }
+        if (res.over1000Test) {
+          var oEl = $('diag-over1000-out');
+          oEl.classList.remove('hidden');
+          oEl.textContent = (res.over1000Test.success ? 'PASS (>1000): ' : 'FAIL (>1000): ') + res.over1000Test.message;
+        }
+        GS.toast('Diagnostics finished.', res.success ? 'success' : 'warn');
+      })
+      .catch(function(err) {
+        setBusy(false);
+        GS.toast('Diagnostics error: ' + err.message, 'error');
+      });
+  }
+
+  // ==========================================================================
+  // BUSY STATE & SCREEN ROUTER
+  // ==========================================================================
+  function setBusy(busy) {
+    uiState.busy = Boolean(busy);
+    renderGlobalPillsAndBanners();
+    updateDiscoveryBulkButtons();
+    updatePersonaBulkButtons();
+  }
+
+  function loadActiveScreen(force) {
+    var sc = GS.state.activeScreen || 'overview';
+    if (!GS.state.bootstrap) return;
+    if (sc === 'overview') loadOverview();
+    else if (sc === 'discovery') loadDiscovery();
+    else if (sc === 'personas') loadPersonas();
+    else if (sc === 'outreach') loadOutreach();
+    else if (sc === 'config') loadConfigScreen();
+    else if (sc === 'clients') loadClientsHub();
+    else if (sc === 'triggers') loadTriggersMonitor();
+    else if (sc === 'diagnostics' && force) runDiagnostics(false, false);
+    else if (sc === 'reports' && window.GrowthSignalReportView && typeof window.GrowthSignalReportView.onActivate === 'function') {
+      window.GrowthSignalReportView.onActivate(GS.state);
+    }
+    uiState.screenLoaded[sc] = true;
+  }
+
+  // Hook into Index.html bootstrap & navigation lifecycle
+  GS.onBootstrapReady = function(boot) {
+    if (boot && boot.autoPipelineStatus && boot.autoPipelineStatus.lastResult) {
+      uiState.lastSeenAutoTs = Number(boot.autoPipelineStatus.lastResult.updatedAt) || 0;
+    }
+    renderClientAndCampaignSelectors();
+    renderGlobalPillsAndBanners();
+    scheduleAutoPoll();
+    loadActiveScreen(false);
+  };
+
+  GS.onScreenChange = function(screenId) {
+    if (!GS.state.bootstrap) return;
+    loadActiveScreen(false);
+  };
+
+  // ==========================================================================
+  // DOM EVENT BINDINGS
+  // ==========================================================================
+  function bind(id, evt, fn) {
+    var el = $(id);
+    if (el) el.addEventListener(evt, fn);
+  }
+
+  document.addEventListener('DOMContentLoaded', function() {
+    // Topbar selectors (read-only browse — never mutates Master Sheet filters!)
+    bind('gs-client-select', 'change', function(e) {
+      var nextClient = e.target.value;
+      GS.state.selectedClientName = nextClient;
+      var camps = (GS.state.bootstrap && GS.state.bootstrap.campaigns || []).filter(function(c) {
+        return String(c.department || '').trim().toLowerCase() === String(nextClient).toLowerCase();
+      });
+      GS.state.selectedCampaignId = camps.length ? camps[0].id : '';
+      uiState.ovPage = 1; uiState.discPage = 1; uiState.persPage = 1; uiState.suppPage = 1; uiState.lastBudget = null;
+      renderClientAndCampaignSelectors();
+      renderGlobalPillsAndBanners();
+      if (window.GrowthSignalReportView && typeof window.GrowthSignalReportView.onContextChange === 'function') {
+        window.GrowthSignalReportView.onContextChange(GS.state);
+      }
+      loadActiveScreen(false);
+    });
+
+    bind('gs-campaign-select', 'change', function(e) {
+      GS.state.selectedCampaignId = e.target.value;
+      uiState.ovPage = 1; uiState.discPage = 1; uiState.persPage = 1;
+      uiState.cfgNewMode = false;
+      renderGlobalPillsAndBanners();
+      if (window.GrowthSignalReportView && typeof window.GrowthSignalReportView.onContextChange === 'function') {
+        window.GrowthSignalReportView.onContextChange(GS.state);
+      }
+      loadActiveScreen(false);
+    });
+
+    bind('btn-set-sheet-active', 'click', function() {
+      var cid = GS.state.selectedCampaignId;
+      if (!cid) return;
+      setBusy(true);
+      callServer('setMasterSheetActiveCampaign', cid).then(function(res) {
+        setBusy(false);
+        GS.toast(res.message || ('Set ' + cid + ' active on Master Sheet.'), res.hasWarnings ? 'warn' : 'success');
+        refreshBootstrap(GS.state.selectedClientName, cid);
+      }).catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+    });
+
+    bind('btn-global-refresh', 'click', function() {
+      refreshBootstrap().then(function() { loadActiveScreen(false); });
+    });
+
+    // Overview + Deliverability
+    bind('btn-ov-events-apply', 'click', function() { uiState.ovPage = 1; loadOverview(); });
+    bind('ov-events-scope', 'change', function() { uiState.ovPage = 1; loadOverview(); });
+    bind('ov-events-type', 'change', function() { uiState.ovPage = 1; loadOverview(); });
+    bind('btn-ov-sync-sheet-filters', 'click', function() {
+      var f = getOverviewScopeFilters();
+      callServer('syncDeliverabilitySheetFilters', f.clientFilter, f.campaignFilter)
+        .then(function(res) { GS.toast(res.message, 'success'); loadOverview(); })
+        .catch(function(err) { GS.toast(err.message, 'error'); });
+    });
+    bind('btn-ov-sync-deliv', 'click', function() {
+      var f = getOverviewScopeFilters();
+      setBusy(true);
+      GS.toast('Syncing mailbox deliverability events…', 'info');
+      callServer('syncEmailDeliverabilityFromSidebar', f.clientFilter, f.campaignFilter)
+        .then(function(res) {
+          setBusy(false);
+          GS.toast((res.message || 'Sync complete.').slice(0, 220), res.success ? (res.hasWarnings ? 'warn' : 'success') : 'error');
+          loadOverview();
+        })
+        .catch(function(err) { setBusy(false); GS.toast('Sync error: ' + err.message, 'error'); });
+    });
+    bind('btn-ov-run-auto', 'click', function() {
+      var cid = GS.state.selectedCampaignId;
+      if (!cid) return;
+      setBusy(true);
+      GS.toast('Running Auto Pipeline (Drafts-Only)…', 'info');
+      callServer('runAutoPipelineFromSidebar', cid)
+        .then(function(res) {
+          setBusy(false);
+          GS.toast((res.message || 'Auto tick complete.').slice(0, 240), res.success ? (res.hasWarnings ? 'warn' : 'success') : 'error');
+          refreshBootstrap().then(loadOverview);
+        })
+        .catch(function(err) { setBusy(false); GS.toast('Auto Pipeline error: ' + err.message, 'error'); });
+    });
+    bind('btn-ov-stop-auto', 'click', function() {
+      var cid = GS.state.selectedCampaignId;
+      setBusy(true);
+      callServer('stopAutoPipelineFromSidebar', cid).then(function(res) {
+        setBusy(false);
+        GS.toast(res.message || 'Auto Pipeline stopped.', 'success');
+        refreshBootstrap().then(loadOverview);
+      }).catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+    });
+
+    // Discovery & Review
+    bind('btn-disc-refresh', 'click', loadDiscovery);
+    ['disc-filter-human', 'disc-filter-db', 'disc-filter-mapping', 'disc-filter-minscore'].forEach(function(id) {
+      bind(id, 'change', function() { uiState.discPage = 1; loadDiscovery(); });
+    });
+    bind('disc-filter-search', 'keydown', function(e) { if (e.key === 'Enter') { uiState.discPage = 1; loadDiscovery(); } });
+    bind('disc-check-all', 'change', function(e) {
+      var checked = e.target.checked;
+      uiState.discSelected = {};
+      document.querySelectorAll('#disc-tbody .row-check').forEach(function(cb) { cb.checked = checked; });
+      if (checked) Object.keys(uiState.discRowsById).forEach(function(id) { uiState.discSelected[id] = true; });
+      updateDiscoveryBulkButtons();
+    });
+    bind('btn-disc-bulk-accept', 'click', function() { runCompanyTriage(Object.keys(uiState.discSelected), 'Accepted'); });
+    bind('btn-disc-bulk-reject', 'click', function() { runCompanyTriage(Object.keys(uiState.discSelected), 'Rejected'); });
+    bind('btn-disc-bulk-pending', 'click', function() { runCompanyTriage(Object.keys(uiState.discSelected), 'Pending'); });
+    bind('btn-disc-clear-cooldown', 'click', function() {
+      var ids = Object.keys(uiState.discSelected);
+      if (!ids.length) return;
+      setBusy(true);
+      callServer('clearCompanyPersonaMappingStatus', GS.state.selectedCampaignId, ids)
+        .then(function(res) { setBusy(false); GS.toast(res.message, 'success'); loadDiscovery(); })
+        .catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+    });
+    bind('btn-disc-run-step1', 'click', function() {
+      var cid = GS.state.selectedCampaignId;
+      if (!cid) return;
+      setBusy(true);
+      GS.toast('Step 1 Discovery running (batchTarget <= 8)…', 'info');
+      callServer('runCompanyDiscoveryFromSidebar', cid)
+        .then(function(res) {
+          setBusy(false);
+          GS.toast((res.message || 'Discovery done.').slice(0, 240), res.success ? (res.hasWarnings ? 'warn' : 'success') : 'error');
+          loadDiscovery();
+        })
+        .catch(function(err) { setBusy(false); GS.toast('Discovery error: ' + err.message, 'error'); });
+    });
+    bind('btn-disc-run-step2', 'click', function() { GS.navigate('personas'); $('btn-pers-run-step2').click(); });
+    bind('btn-drawer-co-accept', 'click', function() { if (uiState.activeDrawerCompany) { runCompanyTriage([uiState.activeDrawerCompany.companyId], 'Accepted'); GS.closeDrawer('company'); } });
+    bind('btn-drawer-co-pending', 'click', function() { if (uiState.activeDrawerCompany) { runCompanyTriage([uiState.activeDrawerCompany.companyId], 'Pending'); GS.closeDrawer('company'); } });
+    bind('btn-drawer-co-reject', 'click', function() { if (uiState.activeDrawerCompany) { runCompanyTriage([uiState.activeDrawerCompany.companyId], 'Rejected'); GS.closeDrawer('company'); } });
+
+    // Personas & Queue
+    bind('btn-pers-refresh', 'click', loadPersonas);
+    document.querySelectorAll('[data-pers-view]').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        uiState.persView = btn.getAttribute('data-pers-view');
+        uiState.persPage = 1;
+        document.querySelectorAll('[data-pers-view]').forEach(function(b) {
+          var act = b === btn;
+          b.classList.toggle('active', act);
+          b.setAttribute('aria-selected', act ? 'true' : 'false');
+        });
+        loadPersonas();
+      });
+    });
+    ['pers-filter-review', 'pers-filter-verif', 'pers-filter-ttl', 'pers-filter-provenance', 'pers-filter-path', 'pers-filter-seq'].forEach(function(id) {
+      bind(id, 'change', function() { uiState.persPage = 1; loadPersonas(); });
+    });
+    bind('pers-filter-search', 'keydown', function(e) { if (e.key === 'Enter') { uiState.persPage = 1; loadPersonas(); } });
+    bind('pers-check-all', 'change', function(e) {
+      var checked = e.target.checked;
+      uiState.persSelected = {};
+      document.querySelectorAll('#pers-queue-tbody .row-check').forEach(function(cb) { cb.checked = checked; });
+      if (checked) Object.keys(uiState.persRowsByKey).forEach(function(k) { uiState.persSelected[k] = true; });
+      updatePersonaBulkButtons();
+    });
+    bind('btn-pers-bulk-approve', 'click', function() { runProspectTriage(Object.keys(uiState.persSelected), 'Approved', undefined); });
+    bind('btn-pers-bulk-review', 'click', function() { runProspectTriage(Object.keys(uiState.persSelected), 'Needs Review', undefined); });
+    bind('btn-pers-bulk-reject', 'click', function() { runProspectTriage(Object.keys(uiState.persSelected), 'Rejected', undefined); });
+    bind('btn-pers-bulk-verify', 'click', function() { runProspectVerification(Object.keys(uiState.persSelected)); });
+    bind('btn-pers-run-step2', 'click', function() {
+      var cid = GS.state.selectedCampaignId;
+      if (!cid) return;
+      setBusy(true);
+      GS.toast('Step 2 Persona Mapper running…', 'info');
+      callServer('runPersonaMapperFromSidebar', cid)
+        .then(function(res) {
+          setBusy(false);
+          GS.toast((res.message || 'Persona Mapper done.').slice(0, 240), res.success ? (res.hasWarnings ? 'warn' : 'success') : 'error');
+          loadPersonas();
+        })
+        .catch(function(err) { setBusy(false); GS.toast('Persona Mapper error: ' + err.message, 'error'); });
+    });
+    ['dp-subject', 'dp-hook', 'dp-body'].forEach(function(id) { bind(id, 'input', updateDrawerWordCountAndWarnings); });
+    bind('btn-drawer-p-save', 'click', function() {
+      var r = uiState.activeDrawerProspect;
+      if (!r) return;
+      setBusy(true);
+      callServer('updateProspectQueueRow', GS.state.selectedCampaignId, r.rowKey, {
+        draftSubject: $('dp-subject').value,
+        personalizedHook: $('dp-hook').value,
+        draftEmail: $('dp-body').value,
+        jurisdiction: $('dp-jurisdiction').value.trim(),
+        lawfulBasis: $('dp-lawful-basis').value.trim(),
+        sequenceStatus: $('dp-seq-status').value,
+        nextFollowUpDue: $('dp-next-due').value,
+        replySequenceNote: $('dp-seq-note').value,
+        reviewerNotes: $('dp-reviewer-notes').value
+      }).then(function(res) {
+        setBusy(false);
+        GS.toast(res.message || 'Row saved.', 'success');
+        loadPersonas();
+      }).catch(function(err) { setBusy(false); GS.toast('Save failed: ' + err.message, 'error'); });
+    });
+    bind('btn-drawer-p-verify', 'click', function() { if (uiState.activeDrawerProspect) { runProspectVerification([uiState.activeDrawerProspect.rowKey]); } });
+    bind('btn-drawer-p-approve', 'click', function() { if (uiState.activeDrawerProspect) { runProspectTriage([uiState.activeDrawerProspect.rowKey], 'Approved', undefined); GS.closeDrawer('prospect'); } });
+    bind('btn-drawer-p-reject', 'click', function() { if (uiState.activeDrawerProspect) { runProspectTriage([uiState.activeDrawerProspect.rowKey], 'Rejected', undefined); GS.closeDrawer('prospect'); } });
+
+    // Catch-All modal
+    bind('btn-ca-valid-only', 'click', function() {
+      var p = uiState.pendingCatchAll; GS.closeModal('modal-catchall');
+      if (p) runProspectTriage(p.ids, p.status, false);
+    });
+    bind('btn-ca-allow-all', 'click', function() {
+      var p = uiState.pendingCatchAll; GS.closeModal('modal-catchall');
+      if (p) runProspectTriage(p.ids, p.status, true);
+    });
+
+    // Outreach / Suppressions
+    bind('btn-out-refresh', 'click', loadOutreach);
+    bind('outreach-seq-filter', 'change', loadOutreach);
+    bind('outreach-due-only', 'change', loadOutreach);
+    bind('outreach-seq-search', 'keydown', function(e) { if (e.key === 'Enter') loadOutreach(); });
+    bind('btn-create-safe-drafts', 'click', function() {
+      var cid = GS.state.selectedCampaignId;
+      if (!cid) return;
+      setBusy(true);
+      GS.toast('Creating safe Email 1 & due Email 2/3 drafts…', 'info');
+      callServer('runSafeDraftsForCampaign', cid).then(function(res) {
+        setBusy(false);
+        GS.toast((res.message || 'Drafts complete.').slice(0, 240), res.success ? 'success' : 'error');
+        loadOutreach();
+      }).catch(function(err) { setBusy(false); GS.toast('Drafting error: ' + err.message, 'error'); });
+    });
+    bind('btn-open-direct-send-modal', 'click', function() {
+      if (!GS.state.directSendAllowedByChannel) return;
+      var rd = uiState.lastOutreachReadiness || {};
+      GS.setText('modal-ds-campaign', GS.state.selectedCampaignId);
+      GS.setText('modal-ds-summary', 'Ready Email 1: ' + (rd.email1ReadyCount || 0) + ' · Daily Cap: ' + (rd.dailySendsUsedToday || 0) + '/' + (rd.dailySendLimit || 25) + ' · Channel: ' + ((rd.senderSettings && rd.senderSettings.emailSenderProvider) || 'Direct Send'));
+      $('modal-ds-confirm-input').value = '';
+      GS.updateDirectSendGate();
+      GS.openModal('modal-direct-send');
+    });
+    bind('btn-confirm-direct-send', 'click', function() {
+      var cid = GS.state.selectedCampaignId;
+      var phrase = $('modal-ds-confirm-input').value.trim();
+      if (phrase.toUpperCase() !== 'YES' || String(GS.state.selectedCampaignStatus || '').toLowerCase() !== 'active') return;
+      GS.closeModal('modal-direct-send');
+      setBusy(true);
+      callServer('runManualDirectSendForCampaign', cid, 'YES').then(function(res) {
+        setBusy(false);
+        GS.toast((res.message || 'Direct send finished.').slice(0, 240), res.success ? 'success' : 'error');
+        loadOutreach();
+      }).catch(function(err) { setBusy(false); GS.toast('Direct Send failed: ' + err.message, 'error'); });
+    });
+    bind('btn-rh-confirm-sent', 'click', function() { submitHoldResolution('CONFIRM_ALREADY_SENT'); });
+    bind('btn-rh-confirm-requeue', 'click', function() { submitHoldResolution('CONFIRM_NOT_SENT_REQUEUE'); });
+    bind('supp-show-all-scopes', 'change', function() { uiState.suppPage = 1; loadSuppressions(); });
+    bind('supp-filter-list', 'change', function() { uiState.suppPage = 1; loadSuppressions(); });
+    bind('supp-filter-status', 'change', function() { uiState.suppPage = 1; loadSuppressions(); });
+    bind('supp-filter-search', 'keydown', function(e) { if (e.key === 'Enter') { uiState.suppPage = 1; loadSuppressions(); } });
+    bind('btn-supp-add', 'click', function() {
+      var raw = $('supp-add-values').value.trim();
+      if (!raw) { GS.toast('Enter at least one email or domain.', 'warn'); return; }
+      mutateSuppression('ADD', {
+        listName: $('supp-add-list').value,
+        clientScope: $('supp-add-scope').value || GS.state.selectedClientName || 'Global',
+        reason: $('supp-add-reason').value.trim(),
+        values: raw
+      });
+    });
+
+    // Config / Logs
+    document.querySelectorAll('[data-cfg-tab]').forEach(function(btn) {
+      btn.addEventListener('click', function() { switchCfgTab(btn.getAttribute('data-cfg-tab')); });
+    });
+    bind('btn-cfg-new-campaign', 'click', function() { switchCfgTab('settings'); populateConfigForm({ department: GS.state.selectedClientName, status: 'Draft' }, true); $('cfg-id').focus(); });
+    bind('btn-cfg-save-campaign', 'click', saveCampaignFromConfig);
+    bind('btn-cfg-audit-dryrun', 'click', runDryRunAudit);
+    bind('cfg-weight-bn', 'input', updateWeightMeter);
+    bind('cfg-weight-icp', 'input', updateWeightMeter);
+    bind('cfg-preset-need', 'change', function(e) { if (PAIN_POINT_PRESETS[e.target.value]) $('cfg-custom-needs').value = PAIN_POINT_PRESETS[e.target.value]; });
+    bind('cfg-workflow-mode', 'change', function(e) { $('cfg-ai-critic').disabled = e.target.value !== 'Auto'; });
+    bind('cfg-ai-provider', 'change', function(e) { populateModelOptions(e.target.value, ''); });
+    bind('btn-cfg-save-guardrails', 'click', function() {
+      var updates = {};
+      uiState.cfgGuardrailKeys.forEach(function(k) {
+        var el = $('guard-' + k);
+        if (el) updates[k] = el.value;
+      });
+      setBusy(true);
+      callServer('updateClientGuardrailSettings', GS.state.selectedClientName || 'Growth Target', updates)
+        .then(function(res) { setBusy(false); GS.toast(res.message || 'Guardrails saved.', 'success'); loadLogsAndSettings('execution', true); })
+        .catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+    });
+    bind('btn-log-api-apply', 'click', function() { uiState.cfgApiPage = 1; loadLogsAndSettings('api', false); });
+    bind('btn-log-rebuild-ledger', 'click', function() {
+      callServer('rebuildApiDailyLedgerFromWebApp')
+        .then(function(res) { GS.toast('O(1) Ledger rebuilt (' + (res.clientsReconciled || 0) + ' clients).', 'success'); loadLogsAndSettings('api', false); })
+        .catch(function(err) { GS.toast(err.message, 'error'); });
+    });
+    bind('btn-log-exec-apply', 'click', function() { uiState.cfgExecPage = 1; loadLogsAndSettings('execution', false); });
+
+    // Ops 1: Clients
+    bind('btn-clients-refresh', 'click', loadClientsHub);
+    bind('btn-client-add', 'click', function() {
+      var nm = $('client-add-name').value.trim();
+      if (!nm) { GS.toast('Enter a Client / Brand name.', 'warn'); return; }
+      setBusy(true);
+      callServer('manageClientWorkspace', 'ADD', { clientName: nm })
+        .then(function(res) {
+          setBusy(false);
+          $('client-add-name').value = '';
+          GS.toast(res.message || 'Client registered.', 'success');
+          refreshBootstrap(nm, '').then(loadClientsHub);
+        })
+        .catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+    });
+
+    // Ops 2: Triggers
+    bind('btn-trig-refresh', 'click', loadTriggersMonitor);
+    bind('btn-trig-toggle-hourly', 'click', function() {
+      setBusy(true);
+      callServer('toggleDeliverabilityHourlyTrigger', !uiState.hourlySyncActive)
+        .then(function(res) { setBusy(false); GS.toast(res.message, 'success'); loadTriggersMonitor(); })
+        .catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+    });
+
+    // Ops 3: Diagnostics
+    bind('btn-diag-run-suite', 'click', function() { runDiagnostics(true, false); });
+    bind('btn-diag-run-over1000', 'click', function() { runDiagnostics(false, true); });
+    bind('btn-diag-run-setup', 'click', function() {
+      openGenericConfirm('Repair Sheets & Dropdowns', 'Re-apply formatting and validations across all 15 tabs? Existing data and column schemas stay intact.', 'Run Setup', false, function() {
+        setBusy(true);
+        callServer('runHeadlessSheetsSetup')
+          .then(function(res) { setBusy(false); GS.toast(res.message, 'success'); runDiagnostics(false, false); })
+          .catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
+      });
+    });
+
+    // Generic Confirm Modal
+    bind('btn-gc-confirm', 'click', function() {
+      var cb = uiState.genericConfirmCb;
+      uiState.genericConfirmCb = null;
+      GS.closeModal('modal-generic-confirm');
+      if (typeof cb === 'function') cb();
+    });
+  });
+})();
+</script>

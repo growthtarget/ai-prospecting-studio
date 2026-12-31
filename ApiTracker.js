@@ -40,6 +40,16 @@ const API_RESERVATION_TTL_MS_ = 3 * 60 * 1000; // 3-minute stale reservation exp
 const API_TAIL_SCAN_CHUNK_ROWS_ = 250;
 const ACTIVE_API_EXEC_RESERVATIONS_ = {};
 
+function getTrackerSpreadsheet_() {
+  if (typeof getMasterSpreadsheet_ === 'function') {
+    return getMasterSpreadsheet_();
+  }
+  if (typeof getStudioSpreadsheet_ === 'function') {
+    return getStudioSpreadsheet_();
+  }
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+}
+
 /**
  * Resolves the authoritative Client / Owner name for a Campaign ID without falling back to Growth Target.
  */
@@ -547,7 +557,7 @@ function scanAllClientsTodayApiUsage_(ss, logSheet, tz, todayIso) {
  * and prunes stale previous-day client ledger entries (must be called under ScriptLock).
  */
 function rebuildDailyUsageLedger_(ss, existingLogSheet, allProps, tz, todayIso) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getTrackerSpreadsheet_();
   const timeZone = tz || ((spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone());
   const dateIso = todayIso || Utilities.formatDate(new Date(), timeZone, 'yyyy-MM-dd');
   const logSheet = existingLogSheet || (spreadsheet ? spreadsheet.getSheetByName('API_Usage_Log') : null);
@@ -654,7 +664,7 @@ function applyUsageRecordsToLedger_(ss, tz, todayIso, records, newSheetLastRow) 
  * or optional scheduled reconciliation triggers.
  */
 function rebuildApiDailyLedger() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getTrackerSpreadsheet_();
   if (!ss) {
     return { success: false, error: 'Spreadsheet not accessible.' };
   }
@@ -809,7 +819,7 @@ function releaseApiBudgetReservation_(campaignId, explicitClientName, reservatio
   const resId = String(reservationId || '').trim();
   if (!resId) return;
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getTrackerSpreadsheet_();
   let clientName = '';
   try {
     clientName = resolveTrackerClientName_(ss, campaignId, explicitClientName, {
@@ -853,7 +863,7 @@ function drainPendingApiUsageQueue_(ss, existingSheet, allProps, tz) {
     return { drained: 0, deduped: 0, seenLogIds: {} };
   }
 
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getTrackerSpreadsheet_();
   if (!spreadsheet) {
     return { drained: 0, deduped: 0, seenLogIds: {} };
   }
@@ -1024,7 +1034,7 @@ function tailScanTodayApiUsage_(ss, logSheet, tz, todayIso, targetClientKey) {
  */
 function logApiUsage_(data) {
   const payload = data || {};
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getTrackerSpreadsheet_();
   const timestamp = new Date();
   const tz = (ss && ss.getSpreadsheetTimeZone) ? ss.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
   const todayIso = Utilities.formatDate(timestamp, tz, 'yyyy-MM-dd');
@@ -1377,7 +1387,7 @@ function estimateApiReserveUsd_(options, defaultReserve) {
  * strictly scoped to one verified Client / Owner. Fails closed on unresolved ownership.
  */
 function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, options) {
-  const ss = spreadsheet || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = spreadsheet || getTrackerSpreadsheet_();
   const opts = options || {};
   const targetClientName = resolveTrackerClientName_(ss, campaignId, explicitClientName, {
     throwOnUnresolved: true,
@@ -1562,7 +1572,7 @@ function getClientBudgetSummary_(campaignId, explicitClientName, spreadsheet, op
  * ScriptLock before making the paid request, and returns the reservation ID.
  */
 function checkApiBudgetGuardrails_(campaignId, explicitClientName, options) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getTrackerSpreadsheet_();
   const opts = options || {};
 
   // Verify ownership fail-closed first
@@ -1793,7 +1803,7 @@ function getClientAlertEmail_(clientName) {
  * or Email Verifier runs out of credits so the pipeline can bypass safely without halting.
  */
 function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, reasonDetail, options) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getTrackerSpreadsheet_();
   const isHalted = Boolean(options && options.halted);
   let cleanClient = '';
   try {
@@ -1854,7 +1864,7 @@ function notifyServiceCreditsExhausted_(serviceLabel, clientName, campaignId, re
  * Email Verifier, or Primary AI fails authentication/permission (HTTP 401/403).
  */
 function notifyServiceAuthFailed_(serviceLabel, clientName, campaignId, reasonDetail, options) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const ss = getTrackerSpreadsheet_();
   const isHalted = Boolean(options && options.halted);
   let cleanClient = '';
   try {
@@ -2182,7 +2192,7 @@ function fetchB2bCreditBalance_(provider, apiKey) {
  */
 function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
   try {
-    const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+    const ss = getTrackerSpreadsheet_();
     if (!ss) return;
 
     const activeCampId = campaignId || (typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '');
@@ -2282,7 +2292,10 @@ function checkVerifierBalanceAndAlert_(campaignId, explicitClientName) {
  * campaign ID previews only when clientName is explicitly selected in ControlPanel.
  */
 function getClientBudgetSnapshot(clientName, campaignId) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const ss = getTrackerSpreadsheet_();
   const cleanCid = (String(campaignId || '').trim() === '__NEW_CAMPAIGN__') ? '' : String(campaignId || '').trim();
   const cleanClient = String(clientName || '').trim();
   const summary = getClientBudgetSummary_(cleanCid, cleanClient, ss, {
@@ -2311,7 +2324,10 @@ function getClientBudgetSnapshot(clientName, campaignId) {
  * Fails closed on ownership mismatch or missing Department on saved campaigns.
  */
 function runClientConnectionAndBudgetAudit(auditInput) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const ss = getTrackerSpreadsheet_();
   if (!ss) {
     return { success: false, overallStatus: 'FAIL', error: 'Spreadsheet not accessible.' };
   }
@@ -3216,4 +3232,190 @@ function auditSenderConnection_(ss, clientName, campaignId, isLocal, prefix, sen
   }
 
   return { status: 'WARN', provider: senderProvider, mailbox: senderEmail, message: 'Provider "' + senderProvider + '" has no automatic dry-run test.' };
+}
+
+/**
+ * Pure-JS UTF-8 byte counter (handles ASCII, accented Latin, BMP symbols & emojis)
+ * without allocating temporary Blob objects.
+ */
+function estimateUtf8ByteLength_(str) {
+  const s = String(str || '');
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function classifyTrackerPropertyCategory_(propKey) {
+  const k = String(propKey || '').toUpperCase();
+  if (k.indexOf(API_LOG_QUEUE_PREFIX_) === 0) return 'queue';
+  if (k.indexOf(API_LEDGER_CLIENT_PREFIX_) === 0 || k === API_LEDGER_META_KEY_) return 'ledger';
+  if (k.indexOf(API_BUDGET_RES_PREFIX_) === 0) return 'reservations';
+  if (k.indexOf('OUTREACH_') === 0) return 'outreachGuards';
+  if (k.indexOf('DELIVERABILITY_') === 0) return 'deliverability';
+  if (k.indexOf('AUTO_PIPELINE_') === 0 || k.indexOf('PERSONA_MAPPER_CURSOR_') === 0) return 'pipelineState';
+  if (/(?:API_KEY|SECRET|RELAY_URL|WEBHOOK_URL|MS_TENANT_ID|MS_CLIENT_ID|MAILING_ADDRESS)/.test(k)) return 'credentials';
+  if (k === 'MASTER_SPREADSHEET_ID' || k === 'WEBAPP_ALLOWED_EMAILS' ||
+      k.indexOf('DAILY_') >= 0 || k.indexOf('MIN_') >= 0 || k.indexOf('GOOGLE_SEARCH_GROUNDING') >= 0) {
+    return 'appConfig';
+  }
+  return 'other';
+}
+
+function summarizePropertiesStoreQuota_(propsMap, storeLabel) {
+  const storeLimitBytes = 512000; // 500 KB per PropertiesService store
+  const keyLimitBytes = 9216;     // 9 KB per individual property value
+  const warnValueBytes = 7500;
+  const critValueBytes = 8800;
+
+  const map = (propsMap && typeof propsMap === 'object') ? propsMap : {};
+  const keys = Object.keys(map);
+  const byCategory = {};
+  const entries = [];
+  const suspiciousBlobKeys = [];
+  let totalBytes = 0;
+  let totalKeyBytes = 0;
+  let totalValueBytes = 0;
+  let queueCount = 0;
+  let overWarnCount = 0;
+  let overCritCount = 0;
+
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const kBytes = estimateUtf8ByteLength_(key);
+    const vBytes = estimateUtf8ByteLength_(map[key]);
+    const pairBytes = kBytes + vBytes;
+    const cat = classifyTrackerPropertyCategory_(key);
+
+    totalKeyBytes += kBytes;
+    totalValueBytes += vBytes;
+    totalBytes += pairBytes;
+    byCategory[cat] = (byCategory[cat] || 0) + pairBytes;
+
+    if (cat === 'queue') queueCount++;
+    if (vBytes >= critValueBytes) overCritCount++;
+    else if (vBytes > warnValueBytes) overWarnCount++;
+
+    if (/^(?:REPORT|CHART|HTML|PDF|CSV|BLOB)_/i.test(key) || vBytes > warnValueBytes) {
+      suspiciousBlobKeys.push({ key: key, category: cat, valueBytes: vBytes });
+    }
+
+    entries.push({
+      key: key,
+      category: cat,
+      valueBytes: vBytes,
+      totalBytes: pairBytes
+    });
+  }
+
+  entries.sort(function(a, b) { return b.valueBytes - a.valueBytes; });
+  const usagePct = Number(((totalBytes / storeLimitBytes) * 100).toFixed(1));
+
+  let status = 'OK';
+  if (usagePct >= 85 || overCritCount > 0 || queueCount >= 20) {
+    status = 'CRITICAL';
+  } else if (usagePct >= 65 || overWarnCount > 0 || queueCount > 0 || suspiciousBlobKeys.length > 0) {
+    status = 'WARN';
+  }
+
+  return {
+    store: storeLabel,
+    status: status,
+    keyCount: keys.length,
+    totalBytes: totalBytes,
+    totalKeyBytes: totalKeyBytes,
+    totalValueBytes: totalValueBytes,
+    storeLimitBytes: storeLimitBytes,
+    keyLimitBytes: keyLimitBytes,
+    remainingBytes: Math.max(0, storeLimitBytes - totalBytes),
+    usagePct: usagePct,
+    queueCount: queueCount,
+    keysOverWarnBytes: overWarnCount,
+    keysOverCritBytes: overCritCount,
+    suspiciousBlobKeys: suspiciousBlobKeys,
+    byCategoryBytes: byCategory,
+    largestKeys: entries.slice(0, 8) // Metadata only — NEVER returns property values
+  };
+}
+
+/**
+ * Read-only PropertiesService quota audit for Growth Signal Diagnostics.
+ * Monitors ScriptProperties & DocumentProperties against the 500KB store and 9KB key limits.
+ * Never returns raw property values or secrets.
+ */
+function getScriptPropertiesQuotaStats_() {
+  let scriptStats = null;
+  let docStats = null;
+  const warnings = [];
+
+  try {
+    scriptStats = summarizePropertiesStoreQuota_(
+      PropertiesService.getScriptProperties().getProperties(),
+      'ScriptProperties'
+    );
+    if (scriptStats.queueCount > 0) {
+      warnings.push(scriptStats.queueCount + ' un-drained API_LOG_Q_* fallback queue record(s) in ScriptProperties.');
+    }
+    if (scriptStats.suspiciousBlobKeys.length > 0) {
+      warnings.push(
+        'ScriptProperties has ' + scriptStats.suspiciousBlobKeys.length +
+        ' oversized/blob-like key(s): ' +
+        scriptStats.suspiciousBlobKeys.map(function(k) { return k.key + ' (' + k.valueBytes + 'B)'; }).join(', ')
+      );
+    }
+    if (scriptStats.status !== 'OK') {
+      warnings.push('ScriptProperties quota status is ' + scriptStats.status + ' (' + scriptStats.usagePct + '% of 500KB).');
+    }
+  } catch (eScript) {
+    scriptStats = { store: 'ScriptProperties', status: 'WARN', error: String(eScript && eScript.message ? eScript.message : eScript) };
+    warnings.push('Could not read ScriptProperties quota stats: ' + scriptStats.error);
+  }
+
+  try {
+    docStats = summarizePropertiesStoreQuota_(
+      PropertiesService.getDocumentProperties().getProperties(),
+      'DocumentProperties'
+    );
+    if (docStats.suspiciousBlobKeys.length > 0) {
+      warnings.push(
+        'DocumentProperties has ' + docStats.suspiciousBlobKeys.length +
+        ' oversized/blob-like key(s): ' +
+        docStats.suspiciousBlobKeys.map(function(k) { return k.key + ' (' + k.valueBytes + 'B)'; }).join(', ')
+      );
+    }
+    if (docStats.status !== 'OK') {
+      warnings.push('DocumentProperties quota status is ' + docStats.status + ' (' + docStats.usagePct + '% of 500KB).');
+    }
+  } catch (eDoc) {
+    docStats = { store: 'DocumentProperties', status: 'WARN', error: String(eDoc && eDoc.message ? eDoc.message : eDoc) };
+  }
+
+  const overallStatus = (
+    (scriptStats && scriptStats.status === 'CRITICAL') || (docStats && docStats.status === 'CRITICAL')
+  ) ? 'CRITICAL' : (
+    (scriptStats && scriptStats.status === 'WARN') || (docStats && docStats.status === 'WARN')
+  ) ? 'WARN' : 'OK';
+
+  return {
+    success: true,
+    overallStatus: overallStatus,
+    scriptProperties: scriptStats,
+    documentProperties: docStats,
+    warnings: warnings,
+    checkedAt: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss')
+  };
 }

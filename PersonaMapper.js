@@ -33,8 +33,21 @@ const PERSONA_MAPPER_SHEETS_ = {
 // 1. PUBLIC ENTRY POINTS & BATCH ENGINE
 // ============================================================================
 
+function getPersonaSpreadsheet_() {
+  if (typeof getMasterSpreadsheet_ === 'function') {
+    return getMasterSpreadsheet_();
+  }
+  if (typeof getStudioSpreadsheet_ === 'function') {
+    return getStudioSpreadsheet_();
+  }
+  return SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+}
+
 function runPersonaMapperFromSidebar(campaignId) {
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+  const spreadsheet = getPersonaSpreadsheet_();
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(5000)) {
     return { success: false, message: 'Persona Mapper is already running. Try again after it finishes.' };
@@ -55,7 +68,7 @@ function runPersonaMapperForSelectedCampaign() {
   let ui = null;
   try { ui = SpreadsheetApp.getUi(); } catch (e) {}
 
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = getPersonaSpreadsheet_();
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(5000)) {
     if (ui) ui.alert('Persona Mapper is already running. Please wait.'); else Logger.log('Persona Mapper is already running.');
@@ -944,14 +957,14 @@ function resolvePersonaAiModel_(provider, modelSetting) {
 
 function formatPersonaIsoTimestamp_(dateVal, ss) {
   const d = (dateVal instanceof Date) ? dateVal : new Date();
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getPersonaSpreadsheet_();
   const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
   return Utilities.formatDate(d, tz, 'yyyy-MM-dd HH:mm:ss');
 }
 
 function formatPersonaIsoDate_(dateVal, ss) {
   const d = (dateVal instanceof Date) ? dateVal : new Date();
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
+  const spreadsheet = ss || getPersonaSpreadsheet_();
   const tz = (spreadsheet && spreadsheet.getSpreadsheetTimeZone) ? spreadsheet.getSpreadsheetTimeZone() : Session.getScriptTimeZone();
   return Utilities.formatDate(d, tz, 'yyyy-MM-dd');
 }
@@ -3004,67 +3017,11 @@ function tryDeleteInvalidatedLocalGmailDraft_(clientName, dispatchMode, threadOr
   return { deleted: false, note: '' };
 }
 
-function verifySelectedProspectEmails() {
-  let ui = null;
-  try { ui = SpreadsheetApp.getUi(); } catch (e) {}
-
-  const ss = SpreadsheetApp.getActiveSpreadsheet() || SpreadsheetApp.getActive();
-  if (!ss) return;
-
-  const qSheet = ss.getActiveSheet ? ss.getActiveSheet() : null;
-  if (!qSheet || qSheet.getName() !== PERSONA_MAPPER_SHEETS_.queue) {
-    const msg = 'Please switch to the "Prospect Review Queue" tab and select one or more visible prospect rows before running email verification.';
-    if (ui) ui.alert(msg); else Logger.log(msg);
-    return;
-  }
-
-  const lastRow = qSheet.getLastRow();
-  const lastCol = qSheet.getLastColumn();
-  if (lastRow <= 1 || lastCol < 1) {
-    const emptyMsg = 'No prospect rows found in Prospect Review Queue.';
-    if (ui) ui.alert(emptyMsg); else Logger.log(emptyMsg);
-    return;
-  }
-
-  let ranges = [];
-  try {
-    const rl = qSheet.getActiveRangeList ? qSheet.getActiveRangeList() : null;
-    if (rl) ranges = rl.getRanges() || [];
-  } catch (e) {}
-  if (!ranges || !ranges.length) {
-    try { const sr = qSheet.getActiveRange(); if (sr) ranges = [sr]; } catch (e) {}
-  }
-  if (!ranges || !ranges.length) {
-    try { const ac = qSheet.getActiveCell(); if (ac) ranges = [ac]; } catch (e) {}
-  }
-
-  const allRows = qSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
-  const rowSet = {};
-  for (let i = 0; i < ranges.length; i++) {
-    const rng = ranges[i];
-    if (!rng) continue;
-    const startR = Math.max(2, rng.getRow());
-    const endR = Math.min(lastRow, rng.getRow() + rng.getNumRows() - 1);
-    for (let r = startR; r <= endR; r++) {
-      if (rowSet[r]) continue;
-      let isHidden = false;
-      try {
-        if ((qSheet.isRowHiddenByFilter && qSheet.isRowHiddenByFilter(r)) || (qSheet.isRowHiddenByUser && qSheet.isRowHiddenByUser(r))) isHidden = true;
-      } catch (e) {}
-      if (isHidden) continue;
-      const preview = (allRows[r - 2] || []).slice(0, Math.min(lastCol, 18));
-      if (preview.some(function(c) { return c !== '' && c !== null && c !== undefined; })) rowSet[r] = true;
-    }
-  }
-
-  const targetRows = Object.keys(rowSet).map(Number).sort(function(a, b) { return a - b; });
-  if (!targetRows.length) {
-    const selMsg = 'Please select one or more visible prospect rows (row 2 or below) in Prospect Review Queue.';
-    if (ui) ui.alert(selMsg); else Logger.log(selMsg);
-    return;
-  }
-
-  const headers = qSheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+/**
+ * Shared email verification worker used by both verifySelectedProspectEmails() (Sheets UI)
+ * and verifyProspectEmailsByIds() (Growth Signal Web App).
+ */
+function executeProspectEmailVerification_(ss, qSheet, targetRows, headers, allRows, settingsCache, uniqueCampaignIds, fallbackActiveCid) {
   const normHeaders = headers.map(function(h) { return String(h || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); });
   function colIdx(candidates) {
     for (let i = 0; i < candidates.length; i++) {
@@ -3085,55 +3042,8 @@ function verifySelectedProspectEmails() {
   const queueStatusCol = colIdx(['Queue Status']), complianceCol = colIdx(['Compliance Status']), suppressionCol = colIdx(['Suppression Check']);
   const dispatchModeCol = colIdx(['Dispatch Mode']), threadIdCol = colIdx(['Thread / Message ID']);
 
-  if (emailCol < 0 || verifStatusCol < 0) {
-    const schemaMsg = 'Required columns ("Business Email" / "Email Verification Status") not found in Prospect Review Queue.';
-    if (ui) ui.alert(schemaMsg); else Logger.log(schemaMsg);
-    return;
-  }
-
-  const fallbackActiveCid = typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '';
-  const settingsCache = {}, uniqueCampaignIds = [];
-  for (let i = 0; i < targetRows.length; i++) {
-    const rNum = targetRows[i];
-    const row = allRows[rNum - 2] || [];
-    const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid;
-    if (!cid) {
-      if (ui) ui.alert('Verification Blocked', 'Row ' + rNum + ' has no Campaign ID.', ui.ButtonSet.OK);
-      return;
-    }
-    if (!settingsCache[cid]) {
-      settingsCache[cid] = getPersonaMapperSettings_(ss, cid);
-      uniqueCampaignIds.push(cid);
-    }
-  }
-
-  try {
-    uniqueCampaignIds.forEach(function(cid) {
-      if (typeof assertCampaignRunnable_ === 'function') {
-        assertCampaignRunnable_(ss, cid, {
-          allowDraft: true,
-          actionLabel: 'Email Verification'
-        });
-      }
-      const st = settingsCache[cid];
-      if (String(st['Email Verification Provider'] || 'ZeroBounce').trim().toLowerCase() === 'none') {
-        throw new Error('Campaign "' + cid + '" Email Verification Provider is set to "None". Choose a verifier in Control Panel and Save.');
-      }
-      validatePersonaPreRunGuardrails_(ss, cid, st, { requireAi: false, strictVerifier: true });
-    });
-  } catch (preErr) {
-    if (ui) ui.alert('Verification Pre-Check Blocked', preErr.message, ui.ButtonSet.OK);
-    return;
-  }
-
   const primarySettings = settingsCache[uniqueCampaignIds[0]] || {};
   const primaryProvider = String(primarySettings['Email Verification Provider'] || 'ZeroBounce').trim();
-  const primaryClient = String(primarySettings['Department'] || '').trim();
-
-  if (ui) {
-    const confirm = ui.alert('Verify Selected Prospect Emails', 'Verify ' + targetRows.length + ' selected visible row(s) using ' + primaryProvider + '?\n• Client: ' + primaryClient + '\n• Campaign(s): ' + uniqueCampaignIds.join(', '), ui.ButtonSet.YES_NO);
-    if (confirm !== ui.Button.YES) return;
-  }
 
   const suppressionRulesByClient = {};
   const rolePrefixes = ['info@', 'support@', 'sales@', 'admin@', 'billing@', 'contact@', 'help@', 'office@', 'jobs@', 'careers@'];
@@ -3355,8 +3265,22 @@ function verifySelectedProspectEmails() {
 
   if (budgetAbortMsg) {
     const partialMsg = budgetAbortMsg + '\n\nCompleted before cap stop: Valid: ' + validCount + ', Soft Warning: ' + softWarnCount + ', Invalid: ' + invalidCount + '.';
-    if (ui) ui.alert('Verification Stopped at Daily Spend Cap', partialMsg, ui.ButtonSet.OK); else Logger.log(partialMsg);
-    return;
+    return {
+      success: false,
+      stoppedByBudgetCap: true,
+      verifiedCount: verifiedCount,
+      totalSelected: targetRows.length,
+      validCount: validCount,
+      softWarnCount: softWarnCount,
+      invalidCount: invalidCount,
+      rescuedCount: rescuedCount,
+      errorCount: errorCount,
+      draftsAutoDeletedCount: draftsAutoDeletedCount,
+      staleDraftWarnings: staleDraftWarnings,
+      pausedForTimeBudget: pausedForTimeBudget,
+      warnings: runtimeState.warnings,
+      message: partialMsg
+    };
   }
 
   let summary = 'Verified ' + verifiedCount + ' of ' + targetRows.length + ' selected prospect email(s) via ' + primaryProvider + ':\n\n' +
@@ -3367,7 +3291,254 @@ function verifySelectedProspectEmails() {
   if (errorCount > 0) summary += '• Errors / Unverified: ' + errorCount + '\n';
   if (runtimeState.warnings.length > 0) summary += '\n' + runtimeState.warnings.join('\n') + '\n';
   if (staleDraftWarnings.length > 0) summary += '\n⚠️ ACTION REQUIRED — Delete staged drafts for:\n' + staleDraftWarnings.join('\n');
-  if (ui) ui.alert('Manual Email Verification Complete', summary, ui.ButtonSet.OK); else Logger.log(summary);
+
+  const hadUsefulVerification = (validCount > 0 || softWarnCount > 0 || invalidCount > 0 || errorCount === 0);
+  return {
+    success: Boolean(verifiedCount > 0 && hadUsefulVerification),
+    stoppedByBudgetCap: false,
+    verifiedCount: verifiedCount,
+    totalSelected: targetRows.length,
+    validCount: validCount,
+    softWarnCount: softWarnCount,
+    invalidCount: invalidCount,
+    rescuedCount: rescuedCount,
+    errorCount: errorCount,
+    draftsAutoDeletedCount: draftsAutoDeletedCount,
+    staleDraftWarnings: staleDraftWarnings,
+    pausedForTimeBudget: pausedForTimeBudget,
+    warnings: runtimeState.warnings,
+    message: summary
+  };
+}
+
+/**
+ * Headless ID-based Email Verification endpoint for Growth Signal Web App
+ * (re-verifies stale >90d TTL or unverified prospects without Sheet selection).
+ */
+function verifyProspectEmailsByIds(campaignId, prospectIds) {
+  if (typeof assertWebAppAuthorizedUser_ === 'function') {
+    assertWebAppAuthorizedUser_();
+  }
+
+  const ss = getPersonaSpreadsheet_();
+  if (!ss) throw new Error('Master spreadsheet not accessible.');
+
+  const cid = String(campaignId || '').trim();
+  if (!cid) throw new Error('Campaign ID is required for email verification.');
+
+  const rawIds = Array.isArray(prospectIds) ? prospectIds : [prospectIds];
+  const wantedSet = {};
+  rawIds.forEach(function(item) {
+    const clean = String(item || '').trim().toLowerCase();
+    if (clean) wantedSet[clean] = true;
+  });
+  if (Object.keys(wantedSet).length === 0) {
+    return { success: false, verifiedCount: 0, message: 'No prospect IDs provided.' };
+  }
+
+  const qSheet = ss.getSheetByName(PERSONA_MAPPER_SHEETS_.queue);
+  if (!qSheet || qSheet.getLastRow() <= 1 || qSheet.getLastColumn() < 1) {
+    return { success: false, verifiedCount: 0, message: 'No prospect rows found in Prospect Review Queue.' };
+  }
+
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('Another pipeline operation is currently running. Please retry email verification shortly.');
+  }
+
+  try {
+    const lastRow = qSheet.getLastRow();
+    const lastCol = qSheet.getLastColumn();
+    const allRows = qSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const headers = qSheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+    const normHeaders = headers.map(function(h) { return String(h || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); });
+    function findCol(candidates) {
+      for (let i = 0; i < candidates.length; i++) {
+        const idx = headers.indexOf(candidates[i]);
+        if (idx >= 0) return idx;
+        const nIdx = normHeaders.indexOf(String(candidates[i]).toUpperCase().replace(/[^A-Z0-9]/g, ''));
+        if (nIdx >= 0) return nIdx;
+      }
+      return -1;
+    }
+
+    const campCol = findCol(['Campaign ID']);
+    const personaIdCol = findCol(['Persona ID']);
+    const emailCol = findCol(['Business Email', 'Email']);
+    const verifStatusCol = findCol(['Email Verification Status']);
+
+    if (campCol < 0 || emailCol < 0 || verifStatusCol < 0) {
+      throw new Error('Required columns ("Campaign ID" / "Business Email" / "Email Verification Status") not found in Prospect Review Queue.');
+    }
+
+    const cidLow = cid.toLowerCase();
+    const targetRows = [];
+    for (let r = 0; r < allRows.length; r++) {
+      const row = allRows[r];
+      if (String(row[campCol] || '').trim().toLowerCase() !== cidLow) continue;
+      const rowNum = r + 2;
+      const pIdRaw = personaIdCol >= 0 ? String(row[personaIdCol] || '').trim().toLowerCase() : '';
+      const pIdLi = pIdRaw ? normalizeLinkedInUrl_(pIdRaw) : '';
+      const emailLow = String(row[emailCol] || '').trim().toLowerCase();
+      const rowKey = 'row-' + rowNum;
+      if (wantedSet[rowKey] || (pIdRaw && wantedSet[pIdRaw]) || (pIdLi && wantedSet[pIdLi]) || (emailLow && wantedSet[emailLow])) {
+        targetRows.push(rowNum);
+      }
+    }
+
+    if (targetRows.length === 0) {
+      return { success: false, verifiedCount: 0, message: 'No matching prospect rows found in campaign "' + cid + '".' };
+    }
+
+    if (typeof assertCampaignRunnable_ === 'function') {
+      assertCampaignRunnable_(ss, cid, { allowDraft: true, actionLabel: 'Email Verification' });
+    }
+    const settings = getPersonaMapperSettings_(ss, cid);
+    if (String(settings['Email Verification Provider'] || 'ZeroBounce').trim().toLowerCase() === 'none') {
+      throw new Error('Campaign "' + cid + '" Email Verification Provider is set to "None". Choose a verifier in Config and Save.');
+    }
+    validatePersonaPreRunGuardrails_(ss, cid, settings, { requireAi: false, strictVerifier: true });
+
+    const settingsCache = {};
+    settingsCache[cid] = settings;
+    return executeProspectEmailVerification_(ss, qSheet, targetRows, headers, allRows, settingsCache, [cid], cid);
+  } finally {
+    try { lock.releaseLock(); } catch (eRel) {}
+  }
+}
+
+function verifySelectedProspectEmails() {
+  let ui = null;
+  try { ui = SpreadsheetApp.getUi(); } catch (e) {}
+
+  const ss = getPersonaSpreadsheet_();
+  if (!ss) return;
+
+  const qSheet = ss.getActiveSheet ? ss.getActiveSheet() : null;
+  if (!qSheet || qSheet.getName() !== PERSONA_MAPPER_SHEETS_.queue) {
+    const msg = 'Please switch to the "Prospect Review Queue" tab and select one or more visible prospect rows before running email verification.';
+    if (ui) ui.alert(msg); else Logger.log(msg);
+    return;
+  }
+
+  const lastRow = qSheet.getLastRow();
+  const lastCol = qSheet.getLastColumn();
+  if (lastRow <= 1 || lastCol < 1) {
+    const emptyMsg = 'No prospect rows found in Prospect Review Queue.';
+    if (ui) ui.alert(emptyMsg); else Logger.log(emptyMsg);
+    return;
+  }
+
+  let ranges = [];
+  try {
+    const rl = qSheet.getActiveRangeList ? qSheet.getActiveRangeList() : null;
+    if (rl) ranges = rl.getRanges() || [];
+  } catch (e) {}
+  if (!ranges || !ranges.length) {
+    try { const sr = qSheet.getActiveRange(); if (sr) ranges = [sr]; } catch (e) {}
+  }
+  if (!ranges || !ranges.length) {
+    try { const ac = qSheet.getActiveCell(); if (ac) ranges = [ac]; } catch (e) {}
+  }
+
+  const allRows = qSheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  const rowSet = {};
+  for (let i = 0; i < ranges.length; i++) {
+    const rng = ranges[i];
+    if (!rng) continue;
+    const startR = Math.max(2, rng.getRow());
+    const endR = Math.min(lastRow, rng.getRow() + rng.getNumRows() - 1);
+    for (let r = startR; r <= endR; r++) {
+      if (rowSet[r]) continue;
+      let isHidden = false;
+      try {
+        if ((qSheet.isRowHiddenByFilter && qSheet.isRowHiddenByFilter(r)) || (qSheet.isRowHiddenByUser && qSheet.isRowHiddenByUser(r))) isHidden = true;
+      } catch (e) {}
+      if (isHidden) continue;
+      const preview = (allRows[r - 2] || []).slice(0, Math.min(lastCol, 18));
+      if (preview.some(function(c) { return c !== '' && c !== null && c !== undefined; })) rowSet[r] = true;
+    }
+  }
+
+  const targetRows = Object.keys(rowSet).map(Number).sort(function(a, b) { return a - b; });
+  if (!targetRows.length) {
+    const selMsg = 'Please select one or more visible prospect rows (row 2 or below) in Prospect Review Queue.';
+    if (ui) ui.alert(selMsg); else Logger.log(selMsg);
+    return;
+  }
+
+  const headers = qSheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map(function(h) { return String(h || '').trim(); });
+  const normHeaders = headers.map(function(h) { return String(h || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); });
+  function colIdx(candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+      const idx = headers.indexOf(candidates[i]);
+      if (idx >= 0) return idx;
+      const nIdx = normHeaders.indexOf(String(candidates[i]).toUpperCase().replace(/[^A-Z0-9]/g, ''));
+      if (nIdx >= 0) return nIdx;
+    }
+    return -1;
+  }
+
+  const campCol = colIdx(['Campaign ID']);
+  const emailCol = colIdx(['Business Email', 'Email']);
+  const verifStatusCol = colIdx(['Email Verification Status']);
+
+  if (emailCol < 0 || verifStatusCol < 0) {
+    const schemaMsg = 'Required columns ("Business Email" / "Email Verification Status") not found in Prospect Review Queue.';
+    if (ui) ui.alert(schemaMsg); else Logger.log(schemaMsg);
+    return;
+  }
+
+  const fallbackActiveCid = typeof getStudioActiveCampaignId_ === 'function' ? getStudioActiveCampaignId_() : '';
+  const settingsCache = {}, uniqueCampaignIds = [];
+  for (let i = 0; i < targetRows.length; i++) {
+    const rNum = targetRows[i];
+    const row = allRows[rNum - 2] || [];
+    const cid = (campCol >= 0 ? String(row[campCol] || '').trim() : '') || fallbackActiveCid;
+    if (!cid) {
+      if (ui) ui.alert('Verification Blocked', 'Row ' + rNum + ' has no Campaign ID.', ui.ButtonSet.OK);
+      return;
+    }
+    if (!settingsCache[cid]) {
+      settingsCache[cid] = getPersonaMapperSettings_(ss, cid);
+      uniqueCampaignIds.push(cid);
+    }
+  }
+
+  try {
+    uniqueCampaignIds.forEach(function(cid) {
+      if (typeof assertCampaignRunnable_ === 'function') {
+        assertCampaignRunnable_(ss, cid, {
+          allowDraft: true,
+          actionLabel: 'Email Verification'
+        });
+      }
+      const st = settingsCache[cid];
+      if (String(st['Email Verification Provider'] || 'ZeroBounce').trim().toLowerCase() === 'none') {
+        throw new Error('Campaign "' + cid + '" Email Verification Provider is set to "None". Choose a verifier in Control Panel and Save.');
+      }
+      validatePersonaPreRunGuardrails_(ss, cid, st, { requireAi: false, strictVerifier: true });
+    });
+  } catch (preErr) {
+    if (ui) ui.alert('Verification Pre-Check Blocked', preErr.message, ui.ButtonSet.OK);
+    return;
+  }
+
+  const primarySettings = settingsCache[uniqueCampaignIds[0]] || {};
+  const primaryProvider = String(primarySettings['Email Verification Provider'] || 'ZeroBounce').trim();
+  const primaryClient = String(primarySettings['Department'] || '').trim();
+
+  if (ui) {
+    const confirm = ui.alert('Verify Selected Prospect Emails', 'Verify ' + targetRows.length + ' selected visible row(s) using ' + primaryProvider + '?\n• Client: ' + primaryClient + '\n• Campaign(s): ' + uniqueCampaignIds.join(', '), ui.ButtonSet.YES_NO);
+    if (confirm !== ui.Button.YES) return;
+  }
+
+  const res = executeProspectEmailVerification_(ss, qSheet, targetRows, headers, allRows, settingsCache, uniqueCampaignIds, fallbackActiveCid);
+  if (res.stoppedByBudgetCap) {
+    if (ui) ui.alert('Verification Stopped at Daily Spend Cap', res.message, ui.ButtonSet.OK); else Logger.log(res.message);
+    return;
+  }
+  if (ui) ui.alert('Manual Email Verification Complete', res.message, ui.ButtonSet.OK); else Logger.log(res.message);
 }
 
 function suppressInvalidVerifiedEmails_(ss, entriesOrEmails, defaultScope, defaultReason) {
