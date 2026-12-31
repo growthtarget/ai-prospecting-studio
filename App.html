@@ -1653,7 +1653,11 @@
     $('cfg-b2b-endpoint').value = c.b2bDbEndpoint || '';
     $('cfg-verifier-provider').value = c.emailVerifier || 'ZeroBounce';
     $('cfg-verifier-endpoint').value = c.emailEndpoint || '';
-    $('cfg-sender-provider').value = c.emailSenderProvider || 'Workspace Gmail (Drafts Only)';
+    var rawSenderProv = String(c.emailSenderProvider || '').trim();
+    if (rawSenderProv === 'Google Workspace (Drafts Only)') rawSenderProv = 'Workspace Gmail (Drafts Only)';
+    else if (rawSenderProv === 'Google Workspace (Direct Send)') rawSenderProv = 'Workspace Gmail (Direct Send)';
+    $('cfg-sender-provider').value = rawSenderProv || 'Workspace Gmail (Drafts Only)';
+    if (!$('cfg-sender-provider').value) $('cfg-sender-provider').value = 'Workspace Gmail (Drafts Only)';
     $('cfg-sender-endpoint').value = c.emailSenderEndpoint || '';
     $('cfg-sender-name').value = c.senderName || '';
     $('cfg-sender-title').value = c.senderTitle || '';
@@ -2147,6 +2151,21 @@
     uiState.screenLoaded[sc] = true;
   }
 
+  function fetchSpendChipIfNeeded() {
+    var sc = GS.state.activeScreen || 'overview';
+    if (sc === 'overview' || (sc === 'config' && uiState.cfgTab !== 'settings')) return;
+    var clientName = GS.state.selectedClientName || '';
+    if (!clientName) return;
+    callServer('getClientBudgetSnapshot', clientName, GS.state.selectedCampaignId || '')
+      .then(function(res) {
+        if (res && res.success) {
+          uiState.lastBudget = res;
+          renderSpendChip(res);
+        }
+      })
+      .catch(function() {});
+  }
+
   // Hook into Index.html bootstrap & navigation lifecycle
   GS.onBootstrapReady = function(boot) {
     if (boot && boot.autoPipelineStatus && boot.autoPipelineStatus.lastResult) {
@@ -2156,6 +2175,7 @@
     renderGlobalPillsAndBanners();
     scheduleAutoPoll();
     loadActiveScreen(false);
+    fetchSpendChipIfNeeded();
   };
 
   GS.onScreenChange = function(screenId) {
@@ -2187,6 +2207,7 @@
         window.GrowthSignalReportView.onContextChange(GS.state);
       }
       loadActiveScreen(false);
+      fetchSpendChipIfNeeded();
     });
 
     bind('gs-campaign-select', 'change', function(e) {
@@ -2361,6 +2382,22 @@
         reviewerNotes: $('dp-reviewer-notes').value
       }).then(function(res) {
         setBusy(false);
+        r.draftSubject = $('dp-subject').value;
+        r.personalizedHook = $('dp-hook').value;
+        r.draftEmail = $('dp-body').value;
+        r.jurisdiction = $('dp-jurisdiction').value.trim();
+        r.lawfulBasis = $('dp-lawful-basis').value.trim();
+        r.sequenceStatus = $('dp-seq-status').value;
+        r.nextFollowUpDue = $('dp-next-due').value;
+        r.replySequenceNote = $('dp-seq-note').value;
+        r.reviewerNotes = $('dp-reviewer-notes').value;
+        if (res) {
+          r.missingJurisdiction = Boolean(res.missingJurisdiction);
+          r.missingLawfulBasis = Boolean(res.missingLawfulBasis);
+          r.hasPlaceholderOrSentinel = Boolean(res.hasPlaceholderOrSentinel);
+          r.wordCount = Number(res.wordCount) || 0;
+        }
+        updateDrawerWordCountAndWarnings();
         GS.toast(res.message || 'Row saved.', 'success');
         loadPersonas();
       }).catch(function(err) { setBusy(false); GS.toast('Save failed: ' + err.message, 'error'); });

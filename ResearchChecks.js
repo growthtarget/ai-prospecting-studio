@@ -1207,7 +1207,135 @@ function runOfflineSampleChecks() {
     assert(mapSizeRangeToHunterHeadcounts_('500 - 1000').join(',') === '201-500,501-1000', 'Headcount mapper overlaps 500 - 1000 cleanly');
   }
 
-  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier, Follow-Up Drafts, Gemini Cascade/402/Helium & Pattern Prediction.';
+  // 14. Test Growth Signal Web App Helpers, Quota Monitor, XSS Guard & Constant Parity
+  if (typeof serializeWebAppJson_ === 'function') {
+    const escaped = serializeWebAppJson_({ s: '</script>&\u2028\u2029' }, {});
+    assert(
+      escaped.indexOf('</script>') < 0 &&
+      escaped.indexOf('\\u003c') >= 0 &&
+      escaped.indexOf('\\u003e') >= 0 &&
+      escaped.indexOf('\\u0026') >= 0 &&
+      escaped.indexOf('\\u2028') >= 0 &&
+      escaped.indexOf('\\u2029') >= 0,
+      'serializeWebAppJson_ escapes HTML angle brackets, ampersands, and JS line separators'
+    );
+    assert(serializeWebAppJson_(undefined, []) === '[]', 'serializeWebAppJson_ applies fallback on undefined');
+  }
+
+  if (typeof sortGrowthSignalClients_ === 'function') {
+    const sortedClients = sortGrowthSignalClients_(['Zebra Inc', 'acme corp', 'Growth Target', 'Acme Corp']);
+    assert(
+      sortedClients.join(',') === 'Growth Target,acme corp,Zebra Inc',
+      'sortGrowthSignalClients_ pins Growth Target first, deduplicates case-insensitively, and sorts A-Z'
+    );
+    assert(sortGrowthSignalClients_([]).join(',') === 'Growth Target', 'sortGrowthSignalClients_ defaults empty list to Growth Target');
+  }
+
+  if (typeof estimateUtf8ByteLength_ === 'function' && typeof summarizePropertiesStoreQuota_ === 'function') {
+    assert(estimateUtf8ByteLength_('abc') === 3, 'estimateUtf8ByteLength_ measures ASCII bytes accurately');
+    assert(estimateUtf8ByteLength_('—') === 3, 'estimateUtf8ByteLength_ measures BMP em-dash as 3 bytes');
+    assert(estimateUtf8ByteLength_('🚨') === 4, 'estimateUtf8ByteLength_ measures surrogate-pair emoji as 4 bytes');
+
+    const okQuota = summarizePropertiesStoreQuota_({
+      GEMINI_API_KEY: 'secret-value-never-returned',
+      API_LEDGER_META: '{"dateIso":"2026-12-31","sheetLastRow":10}'
+    }, 'ScriptProperties');
+    assert(
+      okQuota.status === 'OK' &&
+      okQuota.suspiciousBlobKeys.length === 0 &&
+      okQuota.largestKeys.length === 2 &&
+      okQuota.largestKeys.every(function(k) { return k.value === undefined; }),
+      'summarizePropertiesStoreQuota_ reports OK and never returns raw property values'
+    );
+
+    const warnBlobQuota = summarizePropertiesStoreQuota_({
+      REPORT_HTML_BLOB_1: 'x'.repeat(120)
+    }, 'ScriptProperties');
+    assert(warnBlobQuota.status === 'WARN' && warnBlobQuota.suspiciousBlobKeys.length === 1, 'summarizePropertiesStoreQuota_ flags blob-named keys');
+
+    const critKeyQuota = summarizePropertiesStoreQuota_({
+      HUGE_PROP: 'a'.repeat(8900)
+    }, 'DocumentProperties');
+    assert(critKeyQuota.status === 'CRITICAL' && critKeyQuota.keysOverCritBytes === 1, 'summarizePropertiesStoreQuota_ flags near-9KB value as CRITICAL');
+
+    const queueWarnQuota = summarizePropertiesStoreQuota_({
+      API_LOG_Q_TEST1: '{"usageId":"TEST1"}'
+    }, 'ScriptProperties');
+    assert(queueWarnQuota.queueCount === 1 && queueWarnQuota.status === 'WARN', 'summarizePropertiesStoreQuota_ surfaces un-drained API_LOG_Q_* queue items');
+  }
+
+  if (typeof wbCalcVerificationAge_ === 'function') {
+    const missingAge = wbCalcVerificationAge_('', null);
+    assert(missingAge.hasDate === false && missingAge.isExpired90d === true, 'wbCalcVerificationAge_ flags missing date as expired (>90d)');
+
+    const freshAge = wbCalcVerificationAge_(new Date(Date.now() - 10 * 86400000), null);
+    assert(freshAge.hasDate === true && freshAge.isExpired90d === false && freshAge.ageDays >= 9 && freshAge.ageDays <= 11, 'wbCalcVerificationAge_ marks 10-day-old verification fresh');
+
+    const expiredAge = wbCalcVerificationAge_(new Date(Date.now() - 95 * 86400000), null);
+    assert(expiredAge.hasDate === true && expiredAge.isExpired90d === true && expiredAge.ageDays >= 94, 'wbCalcVerificationAge_ flags 95-day-old verification expired');
+  }
+
+  if (typeof wbIsUnknownProvenance_ === 'function') {
+    assert(
+      wbIsUnknownProvenance_('') === true &&
+      wbIsUnknownProvenance_('Unknown') === true &&
+      wbIsUnknownProvenance_('Not found') === true &&
+      wbIsUnknownProvenance_('Unknown / Not Found') === true &&
+      wbIsUnknownProvenance_('Canada (CASL)') === false &&
+      wbIsUnknownProvenance_('Public Web Source (Published)') === false,
+      'wbIsUnknownProvenance_ detects blank/Unknown AW:AX values cleanly'
+    );
+  }
+
+  if (typeof wbHasPlaceholderOrSentinel_ === 'function') {
+    assert(wbHasPlaceholderOrSentinel_('Intro for [Company]', '', 'Hi there') === true, 'wbHasPlaceholderOrSentinel_ catches [Company] placeholder');
+    assert(wbHasPlaceholderOrSentinel_('Quick question', '', 'Hi, tailored for {{company}}') === true, 'wbHasPlaceholderOrSentinel_ catches unresolved {{company}} token');
+    assert(wbHasPlaceholderOrSentinel_('Hi', 'Not found', 'Clean body') === true, 'wbHasPlaceholderOrSentinel_ catches Not found sentinel');
+    assert(wbHasPlaceholderOrSentinel_('ESG workflow note', 'Saw your 2026 sustainability report.', 'Hi Elena, happy to share a brief example.') === false, 'wbHasPlaceholderOrSentinel_ allows clean Path A copy');
+  }
+
+  if (typeof wbParseCooldownInfo_ === 'function') {
+    const recentCdDate = Utilities.formatDate(new Date(Date.now() - 5 * 86400000), 'UTC', 'yyyy-MM-dd');
+    assert(wbParseCooldownInfo_('').state === 'unmapped', 'wbParseCooldownInfo_ classifies blank as unmapped');
+    assert(wbParseCooldownInfo_(recentCdDate + ' | 0 Personas (30d cooldown)').state === 'cooldown', 'wbParseCooldownInfo_ classifies recent 0 Personas as cooldown');
+    assert(wbParseCooldownInfo_('2026-12-20 | 0 Personas (Stopped after retry)').state === 'stopped', 'wbParseCooldownInfo_ classifies stopped after retry');
+    assert(wbParseCooldownInfo_('2026-12-20 | Failed Run (AI Billing / Credits Exhausted (402))').state === 'failed', 'wbParseCooldownInfo_ classifies Failed Run');
+    assert(wbParseCooldownInfo_('2026-12-20 | 1 Persona (0 valid email)').state === 'zero_valid_email', 'wbParseCooldownInfo_ classifies 0 valid email');
+    assert(wbParseCooldownInfo_('2026-12-20 | 2 Personas').state === 'mapped', 'wbParseCooldownInfo_ classifies mapped count');
+  }
+
+  if (typeof WB_ALLOWED_SEQUENCE_STATUSES_ !== 'undefined' && Array.isArray(WB_ALLOWED_SEQUENCE_STATUSES_)) {
+    assert(
+      WB_ALLOWED_SEQUENCE_STATUSES_.length === 10 &&
+      WB_ALLOWED_SEQUENCE_STATUSES_.indexOf('Stopped — Replied (Action Needed)') >= 0 &&
+      WB_ALLOWED_SEQUENCE_STATUSES_.indexOf('Closed — Not Interested') >= 0 &&
+      WB_ALLOWED_SEQUENCE_STATUSES_.indexOf('Suppressed - Opt-Out') >= 0 &&
+      WB_ALLOWED_SEQUENCE_STATUSES_.indexOf('Suppressed - Hard Bounce') >= 0 &&
+      WB_ALLOWED_SEQUENCE_STATUSES_.every(function(s) { return s.indexOf('Sales Qualified') < 0; }),
+      'WB_ALLOWED_SEQUENCE_STATUSES_ matches 10 exact SheetSetup strings with no Sales Qualified tag'
+    );
+  }
+
+  if (typeof WB_ALLOWED_SUPPRESSION_LIST_NAMES_ !== 'undefined' && Array.isArray(WB_ALLOWED_SUPPRESSION_LIST_NAMES_)) {
+    assert(
+      WB_ALLOWED_SUPPRESSION_LIST_NAMES_.length === 6 &&
+      WB_ALLOWED_SUPPRESSION_LIST_NAMES_.indexOf('Client - Account') < 0,
+      'WB_ALLOWED_SUPPRESSION_LIST_NAMES_ lists all 6 non-client Lists & Settings types'
+    );
+  }
+
+  if (typeof wbIsUncertainSendError_ === 'function') {
+    assert(wbIsUncertainSendError_('DO NOT AUTO-RETRY: Ambiguous dispatch error') === true, 'wbIsUncertainSendError_ catches DO NOT AUTO-RETRY:');
+    assert(wbIsUncertainSendError_('IN_FLIGHT_RESERVED: Dispatching...') === true, 'wbIsUncertainSendError_ catches IN_FLIGHT_RESERVED:');
+    assert(wbIsUncertainSendError_('DISPATCHED_STATUS_WRITE_FAILED (Sent): timeout') === true, 'wbIsUncertainSendError_ catches DISPATCHED_STATUS_WRITE_FAILED');
+    assert(wbIsUncertainSendError_('Invalid email syntax') === false, 'wbIsUncertainSendError_ ignores non-ambiguous pre-send errors');
+  }
+
+  if (typeof addSenderBusinessDaysIso_ === 'function') {
+    assert(addSenderBusinessDaysIso_(new Date('2026-12-28T12:00:00Z'), 5, null) === '2027-01-04', 'addSenderBusinessDaysIso_ skips weekends (Mon + 5bd = next Mon)');
+  }
+
+  const result = 'Passed ' + checks + ' offline checks across Gemini Grounding, OpenAI Citations, Tab 8/9 Schemas, Deduplication, Batch Upsert Caching, Auto-Triage Policy, Evidence Binding, Geo/Industry Gates, Signal Dates, Validation, Provider Bypasses, 60/40 Scoring, Cleaned Schemas, Email 1 Grounding/Fallback, Sequence Schema, Reply Classifier, Follow-Up Drafts, Gemini Cascade/402/Helium, Pattern Prediction & Growth Signal Web App Helpers.';
   console.log(result);
   return result;
 }
