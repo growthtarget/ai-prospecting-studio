@@ -511,15 +511,22 @@ function scanAllClientsTodayApiUsage_(ss, logSheet, tz, todayIso) {
       const rowCampId = String(chunk[r][1] || '').trim().toLowerCase();
       let rowClientKey = '';
 
-      const tagMatch = rowDetails.match(/\[Client:\s*([^\]]+)\]/i);
-      if (tagMatch && tagMatch[1]) {
-        rowClientKey = normalizeTrackerClientKey_(tagMatch[1]);
-      } else if (rowCampId) {
+      // Prefer authoritative campaign ownership mapping before inline log tag fallback
+      if (rowCampId) {
         if (campaignMap === null) {
-          campaignMap = getCachedCampaignToClientKeyMap_(ss);
+          campaignMap = buildCampaignToClientKeyMap_(ss);
         }
         if (campaignMap[rowCampId]) {
           rowClientKey = campaignMap[rowCampId];
+        }
+      }
+      if (!rowClientKey) {
+        const tagMatch = rowDetails.match(/\[Client:\s*([^\]]+)\]/i);
+        if (tagMatch && tagMatch[1]) {
+          const fallbackKey = normalizeTrackerClientKey_(tagMatch[1]);
+          if (fallbackKey && fallbackKey !== 'UNRESOLVED') {
+            rowClientKey = fallbackKey;
+          }
         }
       }
 
@@ -1066,9 +1073,11 @@ function logApiUsage_(data) {
     ? String(payload.usageId).trim()
     : ('LOG-' + Utilities.getUuid().slice(0, 12).toUpperCase());
   const rawDetails = sanitizeTrackerDetails_(payload.details || '');
-  let details = rawDetails.indexOf('[Client:') >= 0
+  const expectedClientPrefix = '[Client: ' + clientName + ']';
+  const startsWithExpectedClient = rawDetails.toLowerCase().indexOf(expectedClientPrefix.toLowerCase()) === 0;
+  let details = startsWithExpectedClient
     ? rawDetails
-    : ('[Client: ' + clientName + '] ' + rawDetails).trim();
+    : (expectedClientPrefix + ' ' + rawDetails).trim();
   if (modelName && String(modelName) !== String(serviceName) &&
       details.toLowerCase().indexOf(String(modelName).toLowerCase()) < 0) {
     details = (details + ' [Model: ' + modelName + ']').trim();

@@ -1070,8 +1070,11 @@
           <div id="cfg-pane-api" class="hidden">
             <div class="filter-bar">
               <div class="filter-group">
+                <select id="log-api-campaign" class="select input-inline" aria-label="Filter API logs by campaign">
+                  <option value="">All Client Campaigns</option>
+                </select>
                 <input type="text" id="log-api-service" class="input input-inline" placeholder="Service / Model">
-                <select id="log-api-status" class="select input-inline">
+                <select id="log-api-status" class="select input-inline" aria-label="Filter API logs by status">
                   <option value="">All Status</option>
                   <option value="SUCCESS">SUCCESS</option>
                   <option value="ERROR">ERROR</option>
@@ -1079,10 +1082,10 @@
                   <option value="PARSE_ERROR">PARSE_ERROR</option>
                   <option value="MISS">MISS</option>
                 </select>
-                <input type="date" id="log-api-from" class="input input-inline">
-                <input type="date" id="log-api-to" class="input input-inline">
+                <input type="date" id="log-api-from" class="input input-inline" aria-label="API log date from">
+                <input type="date" id="log-api-to" class="input input-inline" aria-label="API log date to">
                 <input type="text" id="log-api-search" class="input input-inline" placeholder="Search [LogID], details…">
-                <label class="checkbox-row"><input type="checkbox" id="log-api-all-clients"> All clients</label>
+                <label class="checkbox-row" id="log-api-all-clients-wrap" title="Agency admin: include all clients and unresolved rows (e.g. CMP-DEFAULT)"><input type="checkbox" id="log-api-all-clients"> All clients</label>
               </div>
               <div class="filter-group">
                 <button type="button" class="btn btn-sm btn-ghost" id="btn-log-api-apply">Filter</button>
@@ -1116,17 +1119,21 @@
           <div id="cfg-pane-execution" class="hidden">
             <div class="filter-bar">
               <div class="filter-group">
+                <select id="log-exec-campaign" class="select input-inline" aria-label="Filter execution logs by campaign">
+                  <option value="">All Client Campaigns</option>
+                </select>
                 <input type="text" id="log-exec-action" class="input input-inline" placeholder="Action (e.g. AUTO_)">
-                <select id="log-exec-status" class="select input-inline">
+                <select id="log-exec-status" class="select input-inline" aria-label="Filter execution logs by status">
                   <option value="">All Status</option>
                   <option value="SUCCESS">SUCCESS</option>
                   <option value="INFO">INFO</option>
                   <option value="WARN">WARN</option>
                   <option value="ERROR">ERROR</option>
                 </select>
-                <input type="date" id="log-exec-from" class="input input-inline">
-                <input type="date" id="log-exec-to" class="input input-inline">
+                <input type="date" id="log-exec-from" class="input input-inline" aria-label="Execution log date from">
+                <input type="date" id="log-exec-to" class="input input-inline" aria-label="Execution log date to">
                 <input type="text" id="log-exec-search" class="input input-inline" placeholder="Search target, details…">
+                <label class="checkbox-row" id="log-exec-all-clients-wrap" title="Agency admin: include all clients and system/non-campaign logs"><input type="checkbox" id="log-exec-all-clients"> All clients</label>
               </div>
               <button type="button" class="btn btn-sm btn-ghost" id="btn-log-exec-apply">Filter</button>
             </div>
@@ -1371,22 +1378,12 @@
           <div class="page-header">
             <div>
               <h1 class="page-title">Diagnostics</h1>
-              <p class="page-subtitle">15-tab audit, PropertiesService quota check, 185 offline checks ($0.00), and &gt;1,000-row Deliverability verification.</p>
+              <p class="page-subtitle">15-tab audit, PropertiesService quota check, 217 offline checks ($0.00), and &gt;1,000-row Deliverability verification.</p>
             </div>
             <div class="page-actions">
               <button type="button" class="btn btn-sm btn-ghost" id="btn-diag-run-setup">Repair Sheets &amp; Dropdowns</button>
               <button type="button" class="btn btn-sm btn-violet" id="btn-diag-run-over1000">Test &gt;1,000 Rows</button>
-              <button type="button" class="btn btn-sm btn-primary" id="btn-diag-run-suite">Run Audit + 185 Offline Checks ($0.00)</button>
-            </div>
-          </div>
-
-          <div class="lock-banner warn mb-md">
-            <div class="lock-banner-main">
-              <span class="lock-banner-icon" aria-hidden="true">ℹ</span>
-              <div>
-                <div class="lock-banner-title">PilotSandboxRunner.js Pending Schema Alignment</div>
-                <div>Update <code>PilotSandboxRunner.js</code> headers to 16-col Company Intelligence, 30-col Persona Mapper Settings, 31-param Campaign Configuration, and 54-col Queue before running <code>runPilotOnRealSheets()</code>.</div>
-              </div>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-diag-run-suite">Run Audit + 217 Offline Checks ($0.00)</button>
             </div>
           </div>
 

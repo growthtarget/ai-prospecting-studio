@@ -4755,14 +4755,38 @@ function buildEmailEventsOver1000TestFixture_(clientName, campaignId, totalEvent
 }
 
 /**
- * Seeds a 1,020-row fixture into "EmailEvents" and sets "Email Deliverability"
- * filters to the test client/campaign so values beyond row 1000 can be inspected.
+ * Coordinates live >1000-row fixture operations with the same sync lease and
+ * ScriptLock ordering used by runEmailDeliverabilitySync_().
  */
-function seedDeliverabilityOver1000Fixture(totalEventCount) {
-  const ss = getDeliverabilitySpreadsheet_();
-  if (!ss) throw new Error('No active spreadsheet found.');
+function withDeliverabilityTestLock_(fn) {
+  const lease = acquireDeliverabilitySyncLease_();
+  if (!lease.acquired) {
+    throw new Error(
+      lease.reason === 'lock_busy'
+        ? 'Another spreadsheet write is currently running. Retry the >1,000-row deliverability test in a moment.'
+        : 'A deliverability sync is currently running. Wait for it to finish before running the >1,000-row test.'
+    );
+  }
 
-  cleanupDeliverabilityOver1000Fixture();
+  const lock = LockService.getScriptLock();
+  const alreadyHeld = lock.hasLock();
+  if (!alreadyHeld && !lock.tryLock(15000)) {
+    releaseDeliverabilitySyncLease_(lease.ownerId);
+    throw new Error('Could not acquire ScriptLock for the >1,000-row deliverability test. Please retry.');
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (!alreadyHeld) {
+      try { lock.releaseLock(); } catch (eUnlock) {}
+    }
+    releaseDeliverabilitySyncLease_(lease.ownerId);
+  }
+}
+
+function seedDeliverabilityOver1000FixtureUnsafe_(ss, totalEventCount) {
+  cleanupDeliverabilityOver1000FixtureUnsafe_(ss);
   const eventsSheet = setupEmailEventsTab_(ss);
   const dash = ensureDeliverabilityDashboardCurrent_(ss);
 
@@ -4788,36 +4812,48 @@ function seedDeliverabilityOver1000Fixture(totalEventCount) {
   };
 }
 
-/**
- * Removes all rows added by seedDeliverabilityOver1000Fixture() and restores filters.
- */
-function cleanupDeliverabilityOver1000Fixture(restoreClient, restoreCampaign) {
-  const ss = getDeliverabilitySpreadsheet_();
-  if (!ss) return 0;
-
+function cleanupDeliverabilityOver1000FixtureUnsafe_(ss, restoreClient, restoreCampaign) {
   const eventsSheet = ss.getSheetByName(EMAIL_EVENTS_SHEET_NAME);
   let removed = 0;
 
   if (eventsSheet && eventsSheet.getLastRow() > 1) {
     const lastR = eventsSheet.getLastRow();
-    const rows = eventsSheet.getRange(2, 1, lastR - 1, EMAIL_EVENTS_HEADERS.length).getValues();
-    const kept = rows.filter(function(r) {
-      const eId = String(r[0] || '').trim().toUpperCase();
-      const cid = String(r[2] || '').trim().toUpperCase();
-      return eId.indexOf(DELIVERABILITY_TEST_ID_PREFIX_) !== 0 && cid !== DELIVERABILITY_TEST_CAMPAIGN_;
-    });
+    // Read only Cols A:C (event_id, client_id, campaign_id) and delete matching rows bottom-up by span
+    const keyCols = eventsSheet.getRange(2, 1, lastR - 1, 3).getValues();
+    const spans = [];
+    let spanStart = -1;
+    let spanEnd = -1;
 
-    removed = rows.length - kept.length;
-    if (removed > 0) {
-      eventsSheet.getRange(2, 1, lastR - 1, EMAIL_EVENTS_HEADERS.length).clearContent();
-      if (kept.length > 0) {
-        eventsSheet.getRange(2, 1, kept.length, EMAIL_EVENTS_HEADERS.length).setValues(kept);
+    for (let i = 0; i < keyCols.length; i++) {
+      const eId = String(keyCols[i][0] || '').trim().toUpperCase();
+      const cid = String(keyCols[i][2] || '').trim().toUpperCase();
+      const isFixture = (eId.indexOf(DELIVERABILITY_TEST_ID_PREFIX_) === 0 || cid === DELIVERABILITY_TEST_CAMPAIGN_);
+      if (!isFixture) continue;
+
+      const rowNum = i + 2;
+      if (spanStart < 0) {
+        spanStart = rowNum;
+        spanEnd = rowNum;
+      } else if (rowNum === spanEnd + 1) {
+        spanEnd = rowNum;
+      } else {
+        spans.push({ startRow: spanStart, numRows: spanEnd - spanStart + 1 });
+        spanStart = rowNum;
+        spanEnd = rowNum;
       }
-      const trimStart = Math.max(1001, kept.length + 101);
-      const maxRows = eventsSheet.getMaxRows();
-      if (maxRows >= trimStart) {
-        eventsSheet.deleteRows(trimStart, maxRows - trimStart + 1);
+    }
+    if (spanStart > 0) {
+      spans.push({ startRow: spanStart, numRows: spanEnd - spanStart + 1 });
+    }
+
+    for (let s = spans.length - 1; s >= 0; s--) {
+      const span = spans[s];
+      const totalMaxRows = eventsSheet.getMaxRows();
+      if (totalMaxRows - span.numRows < 2) {
+        eventsSheet.insertRowAfter(totalMaxRows);
       }
+      eventsSheet.deleteRows(span.startRow, span.numRows);
+      removed += span.numRows;
     }
   }
 
@@ -4834,17 +4870,38 @@ function cleanupDeliverabilityOver1000Fixture(restoreClient, restoreCampaign) {
 }
 
 /**
+ * Seeds a 1,020-row fixture into "EmailEvents" and sets "Email Deliverability"
+ * filters to the test client/campaign so values beyond row 1000 can be inspected.
+ */
+function seedDeliverabilityOver1000Fixture(totalEventCount) {
+  const ss = getDeliverabilitySpreadsheet_();
+  if (!ss) throw new Error('No active spreadsheet found.');
+  return withDeliverabilityTestLock_(function() {
+    return seedDeliverabilityOver1000FixtureUnsafe_(ss, totalEventCount);
+  });
+}
+
+/**
+ * Removes only fixture rows added by seedDeliverabilityOver1000Fixture() and restores filters.
+ */
+function cleanupDeliverabilityOver1000Fixture(restoreClient, restoreCampaign) {
+  const ss = getDeliverabilitySpreadsheet_();
+  if (!ss) return 0;
+  return withDeliverabilityTestLock_(function() {
+    return cleanupDeliverabilityOver1000FixtureUnsafe_(ss, restoreClient, restoreCampaign);
+  });
+}
+
+/**
  * Self-verifying test for >1000-row EmailEvents processing, dynamic KPI/chart
  * ranges, latest-event timestamp, and Count Reconciliation.
+ * Runs the entire seed/check/cleanup cycle under the sync lease + ScriptLock
+ * and deletes only fixture rows by ID span (never clearing/rewriting live rows).
  * Pass keepFixture = true only if you want to leave the 1,020 test rows in the sheet.
  */
 function testDeliverabilityBeyondRow1000(keepFixture) {
   const ss = getDeliverabilitySpreadsheet_();
   if (!ss) throw new Error('No active spreadsheet found.');
-
-  const existingDash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
-  const prevClient = existingDash ? String(existingDash.getRange('B3').getValue() || 'All Clients').trim() : 'All Clients';
-  const prevCamp = existingDash ? String(existingDash.getRange('D3').getValue() || 'All Campaigns').trim() : 'All Campaigns';
 
   function assertEq(label, actual, expectedVal) {
     if (actual !== expectedVal) {
@@ -4852,86 +4909,92 @@ function testDeliverabilityBeyondRow1000(keepFixture) {
     }
   }
 
-  try {
-    const seeded = seedDeliverabilityOver1000Fixture(1020);
-    const dash = seeded.dashboard;
-    const exp = seeded.expected;
-    const tz = (typeof ss.getSpreadsheetTimeZone === 'function')
-      ? ss.getSpreadsheetTimeZone()
-      : Session.getScriptTimeZone();
+  return withDeliverabilityTestLock_(function() {
+    const existingDash = ss.getSheetByName(DELIVERABILITY_DASHBOARD_SHEET_NAME);
+    const prevClient = existingDash ? String(existingDash.getRange('B3').getValue() || 'All Clients').trim() : 'All Clients';
+    const prevCamp = existingDash ? String(existingDash.getRange('D3').getValue() || 'All Campaigns').trim() : 'All Campaigns';
 
-    const actualSent = Number(dash.getRange('A7').getValue());
-    const actualDelivered = Number(dash.getRange('C7').getValue());
-    const actualHard = Number(dash.getRange('E7').getValue());
-    const actualSoft = Number(dash.getRange('G7').getValue());
-    const actualReplied = Number(dash.getRange('I7').getValue());
-    const actualLatest = String(dash.getRange('I1').getDisplayValue() || '').trim();
-    const expectedLatest = Utilities.formatDate(exp.latestDate, tz, 'yyyy-MM-dd HH:mm');
+    try {
+      const seeded = seedDeliverabilityOver1000FixtureUnsafe_(ss, 1020);
+      const dash = seeded.dashboard;
+      const exp = seeded.expected;
+      const tz = (typeof ss.getSpreadsheetTimeZone === 'function')
+        ? ss.getSpreadsheetTimeZone()
+        : Session.getScriptTimeZone();
 
-    assertEq('endRow > 1000', seeded.endRow > 1000, true);
-    assertEq('KPI Sent (A7)', actualSent, exp.sent);
-    assertEq('KPI Delivered (C7)', actualDelivered, exp.delivered);
-    assertEq('KPI Hard Bounces (E7)', actualHard, exp.hardBounces);
-    assertEq('KPI Soft Bounces (G7)', actualSoft, exp.softBounces);
-    assertEq('KPI Replied (I7)', actualReplied, exp.replied);
-    assertEq('Latest Event Timestamp (I1)', actualLatest, expectedLatest);
+      const actualSent = Number(dash.getRange('A7').getValue());
+      const actualDelivered = Number(dash.getRange('C7').getValue());
+      const actualHard = Number(dash.getRange('E7').getValue());
+      const actualSoft = Number(dash.getRange('G7').getValue());
+      const actualReplied = Number(dash.getRange('I7').getValue());
+      const actualLatest = String(dash.getRange('I1').getDisplayValue() || '').trim();
+      const expectedLatest = Utilities.formatDate(exp.latestDate, tz, 'yyyy-MM-dd HH:mm');
 
-    // Verify Campaign Comparison table & chart range (B15:F29) includes post-1000 rows
-    const campRowTotals = dash.getRange('B15:F15').getValues()[0];
-    assertEq('Campaign Sent (B15)', Number(campRowTotals[0]), exp.sent);
-    assertEq('Campaign Delivered (C15)', Number(campRowTotals[1]), exp.delivered);
-    assertEq('Campaign Hard (D15)', Number(campRowTotals[2]), exp.hardBounces);
-    assertEq('Campaign Soft (E15)', Number(campRowTotals[3]), exp.softBounces);
-    assertEq('Campaign Replied (F15)', Number(campRowTotals[4]), exp.replied);
+      assertEq('endRow > 1000', seeded.endRow > 1000, true);
+      assertEq('KPI Sent (A7)', actualSent, exp.sent);
+      assertEq('KPI Delivered (C7)', actualDelivered, exp.delivered);
+      assertEq('KPI Hard Bounces (E7)', actualHard, exp.hardBounces);
+      assertEq('KPI Soft Bounces (G7)', actualSoft, exp.softBounces);
+      assertEq('KPI Replied (I7)', actualReplied, exp.replied);
+      assertEq('Latest Event Timestamp (I1)', actualLatest, expectedLatest);
 
-    // Verify SMTP Bounce Chart range (B33:B47) & Daily Volume Chart range (B51:E80)
-    const smtpSum = dash.getRange('B33:B47').getValues().reduce(function(acc, r) {
-      return acc + (Number(r[0]) || 0);
-    }, 0);
-    assertEq('SMTP Bounce Distribution Total (B33:B47)', smtpSum, exp.hardBounces + exp.softBounces);
+      // Verify Campaign Comparison table & chart range (B15:F29) includes post-1000 rows
+      const campRowTotals = dash.getRange('B15:F15').getValues()[0];
+      assertEq('Campaign Sent (B15)', Number(campRowTotals[0]), exp.sent);
+      assertEq('Campaign Delivered (C15)', Number(campRowTotals[1]), exp.delivered);
+      assertEq('Campaign Hard (D15)', Number(campRowTotals[2]), exp.hardBounces);
+      assertEq('Campaign Soft (E15)', Number(campRowTotals[3]), exp.softBounces);
+      assertEq('Campaign Replied (F15)', Number(campRowTotals[4]), exp.replied);
 
-    const dailySums = dash.getRange('B51:E80').getValues().reduce(function(acc, r) {
-      acc.sent += Number(r[0]) || 0;
-      acc.delivered += Number(r[1]) || 0;
-      acc.bounced += Number(r[2]) || 0;
-      acc.replied += Number(r[3]) || 0;
-      return acc;
-    }, { sent: 0, delivered: 0, bounced: 0, replied: 0 });
-    assertEq('Daily Sent Total (B51:B80)', dailySums.sent, exp.sent);
-    assertEq('Daily Delivered Total (C51:C80)', dailySums.delivered, exp.delivered);
-    assertEq('Daily Bounced Total (D51:D80)', dailySums.bounced, exp.hardBounces + exp.softBounces);
-    assertEq('Daily Replied Total (E51:E80)', dailySums.replied, exp.replied);
+      // Verify SMTP Bounce Chart range (B33:B47) & Daily Volume Chart range (B51:E80)
+      const smtpSum = dash.getRange('B33:B47').getValues().reduce(function(acc, r) {
+        return acc + (Number(r[0]) || 0);
+      }, 0);
+      assertEq('SMTP Bounce Distribution Total (B33:B47)', smtpSum, exp.hardBounces + exp.softBounces);
 
-    // Verify Maintained Last Row & Count Reconciliation panel (Rows 84-89)
-    const reconLastRow = Number(dash.getRange('D84').getValue());
-    const reconScoped = Number(dash.getRange('D86').getValue());
-    const reconReportTotal = Number(dash.getRange('D87').getValue());
-    const reconCampTableTotal = Number(dash.getRange('D88').getValue());
-    const reconStatus = String(dash.getRange('D89').getValue() || '').trim();
+      const dailySums = dash.getRange('B51:E80').getValues().reduce(function(acc, r) {
+        acc.sent += Number(r[0]) || 0;
+        acc.delivered += Number(r[1]) || 0;
+        acc.bounced += Number(r[2]) || 0;
+        acc.replied += Number(r[3]) || 0;
+        return acc;
+      }, { sent: 0, delivered: 0, bounced: 0, replied: 0 });
+      assertEq('Daily Sent Total (B51:B80)', dailySums.sent, exp.sent);
+      assertEq('Daily Delivered Total (C51:C80)', dailySums.delivered, exp.delivered);
+      assertEq('Daily Bounced Total (D51:D80)', dailySums.bounced, exp.hardBounces + exp.softBounces);
+      assertEq('Daily Replied Total (E51:E80)', dailySums.replied, exp.replied);
 
-    assertEq('Reconciliation Last Row >= 1021', reconLastRow >= 1021, true);
-    assertEq('Reconciliation Scoped Events (D86)', reconScoped, exp.total);
-    assertEq('Reconciliation Report Total (D87)', reconReportTotal, exp.total);
-    assertEq('Reconciliation Campaign Total (D88)', reconCampTableTotal, exp.total);
-    assertEq('Reconciliation Status (D89)', reconStatus, 'RECONCILED');
+      // Verify Maintained Last Row & Count Reconciliation panel (Rows 84-89)
+      const reconLastRow = Number(dash.getRange('D84').getValue());
+      const reconScoped = Number(dash.getRange('D86').getValue());
+      const reconReportTotal = Number(dash.getRange('D87').getValue());
+      const reconCampTableTotal = Number(dash.getRange('D88').getValue());
+      const reconStatus = String(dash.getRange('D89').getValue() || '').trim();
 
-    // Verify sidebar query API matches the exact same totals
-    const apiMetrics = queryEmailDeliverabilityMetrics(DELIVERABILITY_TEST_CLIENT_, DELIVERABILITY_TEST_CAMPAIGN_);
-    assertEq('queryEmailDeliverabilityMetrics.sent', apiMetrics.sent, exp.sent);
-    assertEq('queryEmailDeliverabilityMetrics.delivered', apiMetrics.delivered, exp.delivered);
-    assertEq('queryEmailDeliverabilityMetrics.hardBounces', apiMetrics.hardBounces, exp.hardBounces);
-    assertEq('queryEmailDeliverabilityMetrics.softBounces', apiMetrics.softBounces, exp.softBounces);
-    assertEq('queryEmailDeliverabilityMetrics.replied', apiMetrics.replied, exp.replied);
-    assertEq('queryEmailDeliverabilityMetrics.lastEventAt', apiMetrics.lastEventAt, expectedLatest);
+      assertEq('Reconciliation Last Row >= 1021', reconLastRow >= 1021, true);
+      assertEq('Reconciliation Scoped Events (D86)', reconScoped, exp.total);
+      assertEq('Reconciliation Report Total (D87)', reconReportTotal, exp.total);
+      assertEq('Reconciliation Campaign Total (D88)', reconCampTableTotal, exp.total);
+      assertEq('Reconciliation Status (D89)', reconStatus, 'RECONCILED');
 
-    const passMsg = 'PASS: Verified ' + exp.total + ' EmailEvents rows (ending at row ' + reconLastRow +
-      ') across KPIs, Latest Event (' + actualLatest + '), 3 chart tables, Count Reconciliation (' +
-      reconStatus + '), and queryEmailDeliverabilityMetrics().';
-    Logger.log(passMsg);
-    return { success: true, message: passMsg, expected: exp };
-  } finally {
-    if (keepFixture !== true) {
-      cleanupDeliverabilityOver1000Fixture(prevClient, prevCamp);
+      // Verify sidebar query API matches the exact same totals
+      const apiMetrics = queryEmailDeliverabilityMetrics(DELIVERABILITY_TEST_CLIENT_, DELIVERABILITY_TEST_CAMPAIGN_);
+      assertEq('queryEmailDeliverabilityMetrics.sent', apiMetrics.sent, exp.sent);
+      assertEq('queryEmailDeliverabilityMetrics.delivered', apiMetrics.delivered, exp.delivered);
+      assertEq('queryEmailDeliverabilityMetrics.hardBounces', apiMetrics.hardBounces, exp.hardBounces);
+      assertEq('queryEmailDeliverabilityMetrics.softBounces', apiMetrics.softBounces, exp.softBounces);
+      assertEq('queryEmailDeliverabilityMetrics.replied', apiMetrics.replied, exp.replied);
+      assertEq('queryEmailDeliverabilityMetrics.lastEventAt', apiMetrics.lastEventAt, expectedLatest);
+
+      const passMsg = 'PASS: Verified ' + exp.total + ' EmailEvents rows (ending at row ' + reconLastRow +
+        ') across KPIs, Latest Event (' + actualLatest + '), 3 chart tables, Count Reconciliation (' +
+        reconStatus + '), and queryEmailDeliverabilityMetrics().';
+      Logger.log(passMsg);
+      return { success: true, message: passMsg, expected: exp };
+    } finally {
+      if (keepFixture !== true) {
+        cleanupDeliverabilityOver1000FixtureUnsafe_(ss, prevClient, prevCamp);
+      }
     }
-  }
+  });
 }

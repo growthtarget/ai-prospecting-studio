@@ -456,6 +456,78 @@
       suppScopeSel.appendChild(h('option', { value: GS.state.selectedClientName || 'Growth Target', text: (GS.state.selectedClientName || 'Active Client') + ' (Scoped)' }));
       suppScopeSel.appendChild(h('option', { value: 'Global', text: 'Global (All Clients)' }));
     }
+
+    syncAllClientsToggleVisibility();
+    populateLogCampaignDropdowns();
+  }
+
+  function isAgencyOwner() {
+    var boot = GS.state.bootstrap;
+    return Boolean(boot && boot.auth && boot.auth.isOwner === true);
+  }
+
+  function syncAllClientsToggleVisibility(serverAllowed) {
+    var allowed = (typeof serverAllowed === 'boolean') ? serverAllowed : isAgencyOwner();
+    [
+      ['log-api-all-clients-wrap', 'log-api-all-clients'],
+      ['log-exec-all-clients-wrap', 'log-exec-all-clients']
+    ].forEach(function(pair) {
+      var wrap = $(pair[0]);
+      var cb = $(pair[1]);
+      if (wrap) wrap.classList.toggle('hidden', !allowed);
+      if (cb && !allowed) cb.checked = false;
+    });
+  }
+
+  function populateLogCampaignDropdown(selectId, allClientsChecked) {
+    var sel = $(selectId);
+    if (!sel) return;
+    var prevVal = sel.value || '';
+    var allCamps = (GS.state.bootstrap && GS.state.bootstrap.campaigns) || [];
+    var selClientLow = String(GS.state.selectedClientName || '').trim().toLowerCase();
+    var list = allClientsChecked
+      ? allCamps
+      : allCamps.filter(function(c) {
+          return String(c.department || '').trim().toLowerCase() === selClientLow;
+        });
+
+    clearEl(sel);
+    sel.appendChild(h('option', {
+      value: '',
+      text: allClientsChecked ? 'All Campaigns (All Clients)' : 'All Client Campaigns'
+    }));
+
+    var foundPrev = false;
+    list.forEach(function(c) {
+      if (prevVal && c.id === prevVal) foundPrev = true;
+      var label = c.id + ' — ' + (c.name || c.id) + (allClientsChecked ? (' (' + (c.department || 'Unassigned') + ')') : '');
+      sel.appendChild(h('option', { value: c.id, text: label }));
+    });
+    sel.value = foundPrev ? prevVal : '';
+  }
+
+  function populateLogCampaignDropdowns() {
+    var owner = isAgencyOwner();
+    var apiAll = Boolean(owner && $('log-api-all-clients') && $('log-api-all-clients').checked);
+    var execAll = Boolean(owner && $('log-exec-all-clients') && $('log-exec-all-clients').checked);
+    populateLogCampaignDropdown('log-api-campaign', apiAll);
+    populateLogCampaignDropdown('log-exec-campaign', execAll);
+  }
+
+  function resolveLogClientLabel(row) {
+    var cid = String((row && row.campaignId) || '').trim();
+    if (cid) {
+      var camps = (GS.state.bootstrap && GS.state.bootstrap.campaigns) || [];
+      var cidLow = cid.toLowerCase();
+      for (var i = 0; i < camps.length; i++) {
+        if (String(camps[i].id || '').trim().toLowerCase() === cidLow) {
+          return camps[i].department || row.clientKey || 'Unresolved';
+        }
+      }
+    }
+    if (row && row.clientKey) return row.clientKey;
+    if (cid === 'LISTS_SETTINGS' || cid === 'AGENT_SETTINGS' || cid === 'CLIENT_HUB') return 'System / Global';
+    return 'Unresolved';
   }
 
   function renderGlobalPillsAndBanners() {
@@ -1674,69 +1746,82 @@
     else if (uiState.cfgTab === 'execution') loadLogsAndSettings('execution', false);
   }
 
-  function loadLogsAndSettings(logType, guardrailsOnly) {
+  function loadLogsAndSettings(logType, guardrailsOnly, includeSettingsOpt) {
+    var includeSettings = includeSettingsOpt !== undefined ? Boolean(includeSettingsOpt) : Boolean(guardrailsOnly);
+    var owner = isAgencyOwner();
     var filters = logType === 'api'
       ? {
-          allClients: $('log-api-all-clients').checked,
+          allClients: Boolean(owner && $('log-api-all-clients') && $('log-api-all-clients').checked),
+          campaignId: $('log-api-campaign') ? $('log-api-campaign').value : '',
           service: $('log-api-service').value.trim(),
           status: $('log-api-status').value,
           dateFrom: $('log-api-from').value,
           dateTo: $('log-api-to').value,
-          search: $('log-api-search').value.trim()
+          search: $('log-api-search').value.trim(),
+          includeSettings: includeSettings
         }
       : {
+          allClients: Boolean(owner && $('log-exec-all-clients') && $('log-exec-all-clients').checked),
+          campaignId: $('log-exec-campaign') ? $('log-exec-campaign').value : '',
           action: $('log-exec-action').value.trim(),
           status: $('log-exec-status').value,
           dateFrom: $('log-exec-from').value,
           dateTo: $('log-exec-to').value,
-          search: $('log-exec-search').value.trim()
+          search: $('log-exec-search').value.trim(),
+          includeSettings: includeSettings
         };
     var pg = logType === 'api' ? { page: uiState.cfgApiPage, pageSize: 30 } : { page: uiState.cfgExecPage, pageSize: 30 };
 
     callServer('getLogsAndSettingsPage', GS.state.selectedClientName || 'Growth Target', logType, filters, pg)
       .then(function(res) {
         if (!res || !res.success) return;
+        if (typeof res.canViewAllClients === 'boolean') {
+          syncAllClientsToggleVisibility(res.canViewAllClients);
+        }
         if (res.budget) {
           uiState.lastBudget = res.budget;
           renderSpendChip(res.budget);
         }
 
-        // Agent Settings Guardrails
-        var gBody = $('cfg-guardrails-tbody');
-        clearEl(gBody);
-        uiState.cfgGuardrailKeys = [];
-        (res.agentSettings || []).forEach(function(row) {
-          var valNode;
-          if (row.editable && !row.isSecret) {
-            var kUp = row.settingKey.toUpperCase();
-            var baseKey = kUp.indexOf('DAILY_SPEND_CAP_USD') >= 0 ? 'DAILY_SPEND_CAP_USD'
-              : (kUp.indexOf('MIN_VERIFIER_CREDITS') >= 0 ? 'MIN_VERIFIER_CREDITS'
-                : (kUp.indexOf('DAILY_SEND_LIMIT') >= 0 ? 'DAILY_SEND_LIMIT' : 'GOOGLE_SEARCH_GROUNDING'));
-            uiState.cfgGuardrailKeys.push(baseKey);
-            if (baseKey === 'GOOGLE_SEARCH_GROUNDING') {
-              valNode = h('select', { class: 'select input-inline', id: 'guard-' + baseKey }, [
-                h('option', { value: 'TRUE', text: 'TRUE' }),
-                h('option', { value: 'FALSE', text: 'FALSE' })
-              ]);
-              valNode.value = String(row.displayValue).toUpperCase() === 'FALSE' ? 'FALSE' : 'TRUE';
+        // Agent Settings Guardrails (only update when server included them)
+        if (Array.isArray(res.agentSettings)) {
+          var gBody = $('cfg-guardrails-tbody');
+          clearEl(gBody);
+          uiState.cfgGuardrailKeys = [];
+          res.agentSettings.forEach(function(row) {
+            var valNode;
+            if (row.editable && !row.isSecret) {
+              var kUp = row.settingKey.toUpperCase();
+              var baseKey = kUp.indexOf('DAILY_SPEND_CAP_USD') >= 0 ? 'DAILY_SPEND_CAP_USD'
+                : (kUp.indexOf('MIN_VERIFIER_CREDITS') >= 0 ? 'MIN_VERIFIER_CREDITS'
+                  : (kUp.indexOf('DAILY_SEND_LIMIT') >= 0 ? 'DAILY_SEND_LIMIT' : 'GOOGLE_SEARCH_GROUNDING'));
+              uiState.cfgGuardrailKeys.push(baseKey);
+              if (baseKey === 'GOOGLE_SEARCH_GROUNDING') {
+                valNode = h('select', { class: 'select input-inline', id: 'guard-' + baseKey }, [
+                  h('option', { value: 'TRUE', text: 'TRUE' }),
+                  h('option', { value: 'FALSE', text: 'FALSE' })
+                ]);
+                valNode.value = String(row.displayValue).toUpperCase() === 'FALSE' ? 'FALSE' : 'TRUE';
+              } else {
+                valNode = h('input', { type: 'number', step: baseKey === 'DAILY_SPEND_CAP_USD' ? '0.5' : '1', min: '0', class: 'input input-inline mono', id: 'guard-' + baseKey, value: row.displayValue });
+              }
             } else {
-              valNode = h('input', { type: 'number', step: baseKey === 'DAILY_SPEND_CAP_USD' ? '0.5' : '1', min: '0', class: 'input input-inline mono', id: 'guard-' + baseKey, value: row.displayValue });
+              valNode = row.isSecret
+                ? pill(row.displayValue, row.displayValue.indexOf('Protected') >= 0 ? 'pill-emerald' : 'pill-slate')
+                : h('span', { class: 'mono', text: row.displayValue || '—' });
             }
-          } else {
-            valNode = row.isSecret
-              ? pill(row.displayValue, row.displayValue.indexOf('Protected') >= 0 ? 'pill-emerald' : 'pill-slate')
-              : h('span', { class: 'mono', text: row.displayValue || '—' });
-          }
-          gBody.appendChild(h('tr', null, [
-            h('td', { text: row.category }),
-            h('td', { class: 'mono', style: 'font-size:11px;', text: row.settingKey }),
-            h('td', null, [valNode]),
-            h('td', { class: 'hint', text: row.description })
-          ]));
-        });
+            gBody.appendChild(h('tr', null, [
+              h('td', { text: row.category }),
+              h('td', { class: 'mono', style: 'font-size:11px;', text: row.settingKey }),
+              h('td', null, [valNode]),
+              h('td', { class: 'hint', text: row.description })
+            ]));
+          });
+        }
 
         if (guardrailsOnly) return;
 
+        var showScopeLabel = Boolean(res.allClientsApplied);
         if (logType === 'api') {
           var aBody = $('cfg-api-tbody');
           var ap = res.logPage || { rows: [] };
@@ -1748,7 +1833,10 @@
               var tone = r.status === 'SUCCESS' ? 'pill-emerald' : (r.status === 'OUT_OF_CREDITS' || r.status === 'ERROR' ? 'pill-rose' : 'pill-amber');
               aBody.appendChild(h('tr', null, [
                 h('td', { class: 'mono nowrap', text: r.timestamp }),
-                h('td', null, [h('span', { class: 'code-id', text: r.campaignId })]),
+                h('td', null, [
+                  h('span', { class: 'code-id', text: r.campaignId || '—' }),
+                  showScopeLabel ? h('span', { class: 'cell-sub', text: resolveLogClientLabel(r) }) : null
+                ]),
                 h('td', { text: r.serviceName }),
                 h('td', { class: 'mono', style: 'font-size:11px;', text: r.operation }),
                 h('td', { class: 'mono', text: String(r.httpStatus || '') }),
@@ -1759,7 +1847,7 @@
               ]));
             });
           }
-          renderPagination('cfg-api-pagination', ap, function(np) { uiState.cfgApiPage = np; loadLogsAndSettings('api', false); });
+          renderPagination('cfg-api-pagination', ap, function(np) { uiState.cfgApiPage = np; loadLogsAndSettings('api', false, false); });
         } else {
           var xBody = $('cfg-exec-tbody');
           var xp = res.logPage || { rows: [] };
@@ -1771,7 +1859,10 @@
               var tone = r.status === 'SUCCESS' ? 'pill-emerald' : (r.status === 'ERROR' ? 'pill-rose' : (r.status === 'WARN' ? 'pill-amber' : 'pill-cyan'));
               xBody.appendChild(h('tr', null, [
                 h('td', { class: 'mono nowrap', text: r.timestamp }),
-                h('td', null, [h('span', { class: 'code-id', text: r.campaignId })]),
+                h('td', null, [
+                  h('span', { class: 'code-id', text: r.campaignId || '—' }),
+                  showScopeLabel ? h('span', { class: 'cell-sub', text: resolveLogClientLabel(r) }) : null
+                ]),
                 h('td', { class: 'mono', style: 'font-size:11px;', text: r.action }),
                 h('td', { class: 'cell-truncate', text: r.target }),
                 h('td', null, [pill(r.status, tone)]),
@@ -1779,7 +1870,7 @@
               ]));
             });
           }
-          renderPagination('cfg-exec-pagination', xp, function(np) { uiState.cfgExecPage = np; loadLogsAndSettings('execution', false); });
+          renderPagination('cfg-exec-pagination', xp, function(np) { uiState.cfgExecPage = np; loadLogsAndSettings('execution', false, false); });
         }
       })
       .catch(function(err) { GS.toast('Config/Logs load failed: ' + err.message, 'error'); });
@@ -1920,9 +2011,9 @@
       var pane = $('cfg-pane-' + name);
       if (pane) pane.classList.toggle('hidden', name !== tab);
     });
-    if (tab === 'guardrails') loadLogsAndSettings('execution', true);
-    else if (tab === 'api') loadLogsAndSettings('api', false);
-    else if (tab === 'execution') loadLogsAndSettings('execution', false);
+    if (tab === 'guardrails') loadLogsAndSettings('execution', true, true);
+    else if (tab === 'api') { populateLogCampaignDropdowns(); loadLogsAndSettings('api', false, !uiState.lastBudget); }
+    else if (tab === 'execution') { populateLogCampaignDropdowns(); loadLogsAndSettings('execution', false, !uiState.lastBudget); }
   }
 
   // ==========================================================================
@@ -2200,7 +2291,7 @@
         return String(c.department || '').trim().toLowerCase() === String(nextClient).toLowerCase();
       });
       GS.state.selectedCampaignId = camps.length ? camps[0].id : '';
-      uiState.ovPage = 1; uiState.discPage = 1; uiState.persPage = 1; uiState.suppPage = 1; uiState.lastBudget = null;
+      uiState.ovPage = 1; uiState.discPage = 1; uiState.persPage = 1; uiState.suppPage = 1; uiState.cfgApiPage = 1; uiState.cfgExecPage = 1; uiState.lastBudget = null;
       renderClientAndCampaignSelectors();
       renderGlobalPillsAndBanners();
       if (window.GrowthSignalReportView && typeof window.GrowthSignalReportView.onContextChange === 'function') {
@@ -2212,7 +2303,7 @@
 
     bind('gs-campaign-select', 'change', function(e) {
       GS.state.selectedCampaignId = e.target.value;
-      uiState.ovPage = 1; uiState.discPage = 1; uiState.persPage = 1;
+      uiState.ovPage = 1; uiState.discPage = 1; uiState.persPage = 1; uiState.cfgApiPage = 1; uiState.cfgExecPage = 1;
       uiState.cfgNewMode = false;
       renderGlobalPillsAndBanners();
       if (window.GrowthSignalReportView && typeof window.GrowthSignalReportView.onContextChange === 'function') {
@@ -2493,13 +2584,35 @@
         .then(function(res) { setBusy(false); GS.toast(res.message || 'Guardrails saved.', 'success'); loadLogsAndSettings('execution', true); })
         .catch(function(err) { setBusy(false); GS.toast(err.message, 'error'); });
     });
-    bind('btn-log-api-apply', 'click', function() { uiState.cfgApiPage = 1; loadLogsAndSettings('api', false); });
+    bind('btn-log-api-apply', 'click', function() { uiState.cfgApiPage = 1; loadLogsAndSettings('api', false, false); });
+    ['log-api-campaign', 'log-api-status'].forEach(function(id) {
+      bind(id, 'change', function() { uiState.cfgApiPage = 1; loadLogsAndSettings('api', false, false); });
+    });
+    bind('log-api-all-clients', 'change', function() {
+      populateLogCampaignDropdowns();
+      uiState.cfgApiPage = 1;
+      loadLogsAndSettings('api', false, false);
+    });
+    ['log-api-service', 'log-api-search'].forEach(function(id) {
+      bind(id, 'keydown', function(e) { if (e.key === 'Enter') { uiState.cfgApiPage = 1; loadLogsAndSettings('api', false, false); } });
+    });
     bind('btn-log-rebuild-ledger', 'click', function() {
       callServer('rebuildApiDailyLedgerFromWebApp')
-        .then(function(res) { GS.toast('O(1) Ledger rebuilt (' + (res.clientsReconciled || 0) + ' clients).', 'success'); loadLogsAndSettings('api', false); })
+        .then(function(res) { GS.toast('O(1) Ledger rebuilt (' + (res.clientsReconciled || 0) + ' clients).', 'success'); loadLogsAndSettings('api', false, true); })
         .catch(function(err) { GS.toast(err.message, 'error'); });
     });
-    bind('btn-log-exec-apply', 'click', function() { uiState.cfgExecPage = 1; loadLogsAndSettings('execution', false); });
+    bind('btn-log-exec-apply', 'click', function() { uiState.cfgExecPage = 1; loadLogsAndSettings('execution', false, false); });
+    ['log-exec-campaign', 'log-exec-status'].forEach(function(id) {
+      bind(id, 'change', function() { uiState.cfgExecPage = 1; loadLogsAndSettings('execution', false, false); });
+    });
+    bind('log-exec-all-clients', 'change', function() {
+      populateLogCampaignDropdowns();
+      uiState.cfgExecPage = 1;
+      loadLogsAndSettings('execution', false, false);
+    });
+    ['log-exec-action', 'log-exec-search'].forEach(function(id) {
+      bind(id, 'keydown', function(e) { if (e.key === 'Enter') { uiState.cfgExecPage = 1; loadLogsAndSettings('execution', false, false); } });
+    });
 
     // Ops 1: Clients
     bind('btn-clients-refresh', 'click', loadClientsHub);

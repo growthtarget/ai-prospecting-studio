@@ -1365,134 +1365,275 @@ function saveAndActivateCampaignFromWebApp(payload) {
 }
 
 function getLogsAndSettingsPage(clientName, logType, filters, pagination) {
-  assertWebAppAuthorizedUser_();
+  const auth = assertWebAppAuthorizedUser_();
   const ss = getMasterSpreadsheet_();
   const cleanClient = String(clientName || 'Growth Target').trim();
   const isLocal = wbIsLocalClient_(cleanClient);
   const targetClientCat = ('Client: ' + cleanClient).toLowerCase();
   const f = (filters && typeof filters === 'object') ? filters : {};
   const p = (pagination && typeof pagination === 'object') ? pagination : {};
+  const includeSettings = f.includeSettings !== false;
+  const isAgencyAdmin = Boolean(auth && auth.isOwner === true);
+  const requestedAllClients = (
+    f.allClients === true ||
+    String(f.allClients || '').trim().toLowerCase() === 'true'
+  );
+
+  if (requestedAllClients && !isAgencyAdmin) {
+    throw new Error('Unauthorized: Cross-client log access ("allClients") requires agency-admin privileges.');
+  }
+  const allowAllClients = Boolean(requestedAllClients && isAgencyAdmin);
+
+  const campaignFilterLow = String(f.campaignId || '').trim().toLowerCase();
+  const serviceFilterLow = String(f.service || '').trim().toLowerCase();
+  const actionFilterLow = String(f.action || '').trim().toLowerCase();
+  const statusFilterLow = String(f.status || '').trim().toLowerCase();
+  const dateFromF = String(f.dateFrom || '').trim();
+  const dateToF = String(f.dateTo || '').trim();
   const searchF = String(f.search || '').trim().toLowerCase();
 
-  // Filter Agent Settings explicitly in JS (getValues ignores Sheet filters!)
-  const agentSettings = wbReadSheetObjects_(ss, 'Agent Settings').rows
-    .filter(function(r) {
-      const catLow = String(r['Category'] || '').trim().toLowerCase();
-      const isClientRow = catLow.indexOf('client:') === 0;
-      return isLocal ? !isClientRow : (catLow === targetClientCat);
-    })
-    .map(function(r) {
-      const key = String(r['Setting Key'] || '').trim();
-      const kUp = key.toUpperCase();
-      const isSecret = /(?:API_KEY|SECRET|RELAY_URL|WEBHOOK_URL|MS_TENANT_ID|MS_CLIENT_ID)/.test(kUp);
-      const rawVal = r['Value'];
-      const editableGuardrail = (
-        kUp.indexOf('DAILY_SPEND_CAP_USD') >= 0 ||
-        kUp.indexOf('MIN_VERIFIER_CREDITS') >= 0 ||
-        kUp.indexOf('DAILY_SEND_LIMIT') >= 0 ||
-        kUp.indexOf('GOOGLE_SEARCH_GROUNDING') >= 0
-      );
-      return {
-        category: String(r['Category'] || '').trim(),
-        settingKey: key,
-        displayValue: isSecret
-          ? (String(rawVal || '').trim() ? 'Configured in Script Properties (Protected)' : 'Not Configured')
-          : String(rawVal === null || rawVal === undefined ? '' : rawVal),
-        isSecret: isSecret,
-        editable: editableGuardrail,
-        description: String(r['Status / Description'] || '').trim()
-      };
-    });
+  let agentSettings = null;
+  if (includeSettings) {
+    // Filter Agent Settings explicitly in JS (getValues ignores Sheet filters!)
+    agentSettings = wbReadSheetObjects_(ss, 'Agent Settings').rows
+      .filter(function(r) {
+        const catLow = String(r['Category'] || '').trim().toLowerCase();
+        const isClientRow = catLow.indexOf('client:') === 0;
+        return isLocal ? !isClientRow : (catLow === targetClientCat);
+      })
+      .map(function(r) {
+        const key = String(r['Setting Key'] || '').trim();
+        const kUp = key.toUpperCase();
+        const isSecret = /(?:API_KEY|SECRET|RELAY_URL|WEBHOOK_URL|MS_TENANT_ID|MS_CLIENT_ID)/.test(kUp);
+        const rawVal = r['Value'];
+        const editableGuardrail = (
+          kUp.indexOf('DAILY_SPEND_CAP_USD') >= 0 ||
+          kUp.indexOf('MIN_VERIFIER_CREDITS') >= 0 ||
+          kUp.indexOf('DAILY_SEND_LIMIT') >= 0 ||
+          kUp.indexOf('GOOGLE_SEARCH_GROUNDING') >= 0
+        );
+        return {
+          category: String(r['Category'] || '').trim(),
+          settingKey: key,
+          displayValue: isSecret
+            ? (String(rawVal || '').trim() ? 'Configured in Script Properties (Protected)' : 'Not Configured')
+            : String(rawVal === null || rawVal === undefined ? '' : rawVal),
+          isSecret: isSecret,
+          editable: editableGuardrail,
+          description: String(r['Status / Description'] || '').trim()
+        };
+      });
+  }
 
-  let logPage = { totalRows: 0, page: 1, pageSize: 25, totalPages: 1, rows: [] };
+  let logPage = { totalRows: 0, page: 1, pageSize: 30, totalPages: 1, rows: [] };
   const mode = String(logType || 'execution').trim().toLowerCase();
   const sanitizeFn = (typeof sanitizeTrackerDetails_ === 'function')
     ? sanitizeTrackerDetails_
     : function(t) { return String(t || ''); };
 
-  if (mode === 'api') {
-    const campClientMap = (typeof buildCampaignToClientKeyMap_ === 'function')
-      ? buildCampaignToClientKeyMap_(ss)
-      : {};
-    const targetClientKey = (typeof normalizeTrackerClientKey_ === 'function')
-      ? normalizeTrackerClientKey_(cleanClient)
-      : wbNormKey_(cleanClient);
+  const tz = (ss && typeof ss.getSpreadsheetTimeZone === 'function')
+    ? ss.getSpreadsheetTimeZone()
+    : Session.getScriptTimeZone();
 
-    const apiRows = wbReadSheetObjects_(ss, 'API_Usage_Log').rows
-      .map(function(r) {
-        const tsIso = wbFormatDate_(r['Timestamp'], ss, true);
-        const dateOnly = tsIso.slice(0, 10);
-        const details = sanitizeFn(String(r['Details / Error'] || ''));
-        const cid = String(r['Campaign ID'] || '').trim();
-        let rowClientKey = '';
-        const tagMatch = details.match(/\[Client:\s*([^\]]+)\]/i);
-        if (tagMatch && tagMatch[1]) {
-          rowClientKey = (typeof normalizeTrackerClientKey_ === 'function')
-            ? normalizeTrackerClientKey_(tagMatch[1])
-            : wbNormKey_(tagMatch[1]);
-        } else if (cid && campClientMap[cid.toLowerCase()]) {
-          rowClientKey = campClientMap[cid.toLowerCase()];
+  function formatTsFast(val) {
+    if (val === '' || val === null || val === undefined) return { iso: '', dateOnly: '' };
+    if (val instanceof Date) {
+      if (isNaN(val.getTime())) return { iso: '', dateOnly: '' };
+      const iso = Utilities.formatDate(val, tz, 'yyyy-MM-dd HH:mm:ss');
+      return { iso: iso, dateOnly: iso.slice(0, 10) };
+    }
+    const s = String(val).trim();
+    if (!s) return { iso: '', dateOnly: '' };
+    const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T\s]+(\d{2}:\d{2}:\d{2}))?/);
+    if (isoMatch) {
+      const dPart = isoMatch[1];
+      return { iso: isoMatch[2] ? (dPart + ' ' + isoMatch[2]) : dPart, dateOnly: dPart };
+    }
+    const d = new Date(s);
+    if (isNaN(d.getTime())) return { iso: s, dateOnly: '' };
+    const iso = Utilities.formatDate(d, tz, 'yyyy-MM-dd HH:mm:ss');
+    return { iso: iso, dateOnly: iso.slice(0, 10) };
+  }
+
+  // Always derive row ownership from authoritative Campaigns / Campaign Configuration mapping
+  const campClientMap = (typeof buildCampaignToClientKeyMap_ === 'function')
+    ? buildCampaignToClientKeyMap_(ss)
+    : {};
+  const targetClientKey = (typeof normalizeTrackerClientKey_ === 'function')
+    ? normalizeTrackerClientKey_(cleanClient)
+    : wbNormKey_(cleanClient);
+
+  function resolveAuthoritativeClientKey(cid) {
+    const key = String(cid || '').trim().toLowerCase();
+    return (key && campClientMap[key]) ? campClientMap[key] : '';
+  }
+
+  if (mode === 'api') {
+    const apiSheet = ss ? ss.getSheetByName('API_Usage_Log') : null;
+    if (apiSheet && apiSheet.getLastRow() > 1 && apiSheet.getLastColumn() >= 1) {
+      const vals = apiSheet.getDataRange().getValues();
+      const hdrs = vals[0].map(function(h) { return String(h || '').trim(); });
+      const tsIdx = hdrs.indexOf('Timestamp');
+      const cidIdx = hdrs.indexOf('Campaign ID');
+      const svcIdx = hdrs.indexOf('Service Name');
+      const opIdx = hdrs.indexOf('Operation');
+      const httpIdx = hdrs.indexOf('HTTP Status');
+      const inIdx = hdrs.indexOf('Input Tokens / Units');
+      const outIdx = hdrs.indexOf('Output Tokens');
+      const costIdx = hdrs.indexOf('Est. Cost ($)');
+      const stIdx = hdrs.indexOf('Status');
+      const detIdx = hdrs.indexOf('Details / Error');
+
+      const matched = [];
+      for (let i = 1; i < vals.length; i++) {
+        const row = vals[i];
+        if (!row.some(function(c) { return c !== '' && c !== null && c !== undefined; })) continue;
+
+        const cid = cidIdx >= 0 ? String(row[cidIdx] || '').trim() : '';
+        const cidLow = cid.toLowerCase();
+        const rowClientKey = resolveAuthoritativeClientKey(cid);
+
+        if (!allowAllClients) {
+          if (!targetClientKey || !rowClientKey || rowClientKey !== targetClientKey) continue;
         }
-        return {
-          _ts: tsIso,
-          timestamp: tsIso,
-          dateOnly: dateOnly,
+        if (campaignFilterLow && cidLow !== campaignFilterLow) continue;
+
+        const svc = svcIdx >= 0 ? String(row[svcIdx] || '').trim() : '';
+        if (serviceFilterLow && svc.toLowerCase().indexOf(serviceFilterLow) < 0) continue;
+
+        const st = stIdx >= 0 ? String(row[stIdx] || '').trim() : '';
+        if (statusFilterLow && st.toLowerCase() !== statusFilterLow) continue;
+
+        const tsInfo = formatTsFast(tsIdx >= 0 ? row[tsIdx] : '');
+        if (dateFromF && (!tsInfo.dateOnly || tsInfo.dateOnly < dateFromF)) continue;
+        if (dateToF && (!tsInfo.dateOnly || tsInfo.dateOnly > dateToF)) continue;
+
+        const op = opIdx >= 0 ? String(row[opIdx] || '').trim() : '';
+        let sanitizedDetails = null;
+        if (searchF) {
+          const metaHit = (svc + ' ' + op + ' ' + cid).toLowerCase().indexOf(searchF) >= 0;
+          if (!metaHit) {
+            sanitizedDetails = sanitizeFn(detIdx >= 0 ? String(row[detIdx] || '') : '');
+            if (sanitizedDetails.toLowerCase().indexOf(searchF) < 0) continue;
+          }
+        }
+
+        matched.push({
+          row: row,
+          tsIso: tsInfo.iso,
+          dateOnly: tsInfo.dateOnly,
           campaignId: cid,
           clientKey: rowClientKey,
-          serviceName: String(r['Service Name'] || '').trim(),
-          operation: String(r['Operation'] || '').trim(),
-          httpStatus: r['HTTP Status'],
-          inputUnits: Number(r['Input Tokens / Units']) || 0,
-          outputUnits: Number(r['Output Tokens']) || 0,
-          costUsd: Number(r['Est. Cost ($)']) || 0,
-          status: String(r['Status'] || '').trim(),
-          details: details
-        };
-      })
-      .filter(function(r) {
-        if (!f.allClients && targetClientKey && r.clientKey && r.clientKey !== targetClientKey) return false;
-        if (f.campaignId && r.campaignId.toLowerCase() !== String(f.campaignId).trim().toLowerCase()) return false;
-        if (f.service && r.serviceName.toLowerCase().indexOf(String(f.service).trim().toLowerCase()) < 0) return false;
-        if (f.status && r.status.toLowerCase() !== String(f.status).trim().toLowerCase()) return false;
-        if (f.dateFrom && r.dateOnly && r.dateOnly < String(f.dateFrom)) return false;
-        if (f.dateTo && r.dateOnly && r.dateOnly > String(f.dateTo)) return false;
-        if (searchF && (r.details + ' ' + r.serviceName + ' ' + r.operation + ' ' + r.campaignId).toLowerCase().indexOf(searchF) < 0) return false;
-        return true;
-      })
-      .sort(function(a, b) { return String(b._ts).localeCompare(String(a._ts)); });
+          serviceName: svc,
+          operation: op,
+          status: st,
+          sanitizedDetails: sanitizedDetails
+        });
+      }
 
-    logPage = wbPaginate_(apiRows, p.page || 1, p.pageSize || 30);
-  } else {
-    const execRows = wbReadSheetObjects_(ss, 'Execution Logs').rows
-      .map(function(r) {
-        const tsIso = wbFormatDate_(r['Timestamp'], ss, true);
+      matched.sort(function(a, b) { return String(b.tsIso).localeCompare(String(a.tsIso)); });
+      const paged = wbPaginate_(matched, p.page || 1, p.pageSize || 30);
+      paged.rows = paged.rows.map(function(m) {
+        const rawDet = detIdx >= 0 ? String(m.row[detIdx] || '') : '';
         return {
-          _ts: tsIso,
-          timestamp: tsIso,
-          dateOnly: tsIso.slice(0, 10),
-          campaignId: String(r['Campaign ID'] || '').trim(),
-          action: String(r['Action'] || '').trim(),
-          target: String(r['Target'] || '').trim(),
-          status: String(r['Status'] || '').trim(),
-          details: sanitizeFn(String(r['Details'] || ''))
+          _ts: m.tsIso,
+          timestamp: m.tsIso,
+          dateOnly: m.dateOnly,
+          campaignId: m.campaignId,
+          clientKey: m.clientKey,
+          serviceName: m.serviceName,
+          operation: m.operation,
+          httpStatus: httpIdx >= 0 ? m.row[httpIdx] : '',
+          inputUnits: inIdx >= 0 ? (Number(m.row[inIdx]) || 0) : 0,
+          outputUnits: outIdx >= 0 ? (Number(m.row[outIdx]) || 0) : 0,
+          costUsd: costIdx >= 0 ? (Number(m.row[costIdx]) || 0) : 0,
+          status: m.status,
+          details: m.sanitizedDetails !== null ? m.sanitizedDetails : sanitizeFn(rawDet)
         };
-      })
-      .filter(function(r) {
-        if (f.campaignId && r.campaignId.toLowerCase() !== String(f.campaignId).trim().toLowerCase()) return false;
-        if (f.action && r.action.toLowerCase().indexOf(String(f.action).trim().toLowerCase()) < 0) return false;
-        if (f.status && r.status.toLowerCase() !== String(f.status).trim().toLowerCase()) return false;
-        if (f.dateFrom && r.dateOnly && r.dateOnly < String(f.dateFrom)) return false;
-        if (f.dateTo && r.dateOnly && r.dateOnly > String(f.dateTo)) return false;
-        if (searchF && (r.details + ' ' + r.action + ' ' + r.target + ' ' + r.campaignId).toLowerCase().indexOf(searchF) < 0) return false;
-        return true;
-      })
-      .sort(function(a, b) { return String(b._ts).localeCompare(String(a._ts)); });
+      });
+      logPage = paged;
+    }
+  } else {
+    const execSheet = ss ? ss.getSheetByName('Execution Logs') : null;
+    if (execSheet && execSheet.getLastRow() > 1 && execSheet.getLastColumn() >= 1) {
+      const vals = execSheet.getDataRange().getValues();
+      const hdrs = vals[0].map(function(h) { return String(h || '').trim(); });
+      const tsIdx = hdrs.indexOf('Timestamp');
+      const cidIdx = hdrs.indexOf('Campaign ID');
+      const actIdx = hdrs.indexOf('Action');
+      const tgtIdx = hdrs.indexOf('Target');
+      const stIdx = hdrs.indexOf('Status');
+      const detIdx = hdrs.indexOf('Details');
 
-    logPage = wbPaginate_(execRows, p.page || 1, p.pageSize || 30);
+      const matched = [];
+      for (let i = 1; i < vals.length; i++) {
+        const row = vals[i];
+        if (!row.some(function(c) { return c !== '' && c !== null && c !== undefined; })) continue;
+
+        const cid = cidIdx >= 0 ? String(row[cidIdx] || '').trim() : '';
+        const cidLow = cid.toLowerCase();
+        const rowClientKey = resolveAuthoritativeClientKey(cid);
+
+        if (!allowAllClients) {
+          if (!targetClientKey || !rowClientKey || rowClientKey !== targetClientKey) continue;
+        }
+        if (campaignFilterLow && cidLow !== campaignFilterLow) continue;
+
+        const act = actIdx >= 0 ? String(row[actIdx] || '').trim() : '';
+        if (actionFilterLow && act.toLowerCase().indexOf(actionFilterLow) < 0) continue;
+
+        const st = stIdx >= 0 ? String(row[stIdx] || '').trim() : '';
+        if (statusFilterLow && st.toLowerCase() !== statusFilterLow) continue;
+
+        const tsInfo = formatTsFast(tsIdx >= 0 ? row[tsIdx] : '');
+        if (dateFromF && (!tsInfo.dateOnly || tsInfo.dateOnly < dateFromF)) continue;
+        if (dateToF && (!tsInfo.dateOnly || tsInfo.dateOnly > dateToF)) continue;
+
+        const tgt = tgtIdx >= 0 ? String(row[tgtIdx] || '').trim() : '';
+        let sanitizedDetails = null;
+        if (searchF) {
+          const metaHit = (act + ' ' + tgt + ' ' + cid).toLowerCase().indexOf(searchF) >= 0;
+          if (!metaHit) {
+            sanitizedDetails = sanitizeFn(detIdx >= 0 ? String(row[detIdx] || '') : '');
+            if (sanitizedDetails.toLowerCase().indexOf(searchF) < 0) continue;
+          }
+        }
+
+        matched.push({
+          row: row,
+          tsIso: tsInfo.iso,
+          dateOnly: tsInfo.dateOnly,
+          campaignId: cid,
+          clientKey: rowClientKey,
+          action: act,
+          target: tgt,
+          status: st,
+          sanitizedDetails: sanitizedDetails
+        });
+      }
+
+      matched.sort(function(a, b) { return String(b.tsIso).localeCompare(String(a.tsIso)); });
+      const paged = wbPaginate_(matched, p.page || 1, p.pageSize || 30);
+      paged.rows = paged.rows.map(function(m) {
+        const rawDet = detIdx >= 0 ? String(m.row[detIdx] || '') : '';
+        return {
+          _ts: m.tsIso,
+          timestamp: m.tsIso,
+          dateOnly: m.dateOnly,
+          campaignId: m.campaignId,
+          clientKey: m.clientKey,
+          action: m.action,
+          target: m.target,
+          status: m.status,
+          details: m.sanitizedDetails !== null ? m.sanitizedDetails : sanitizeFn(rawDet)
+        };
+      });
+      logPage = paged;
+    }
   }
 
   let budget = null;
-  if (typeof getClientBudgetSummary_ === 'function') {
+  if (includeSettings && typeof getClientBudgetSummary_ === 'function') {
     try {
       const b = getClientBudgetSummary_('', cleanClient, ss, { allowExplicitClientWhenUnregistered: true });
       budget = {
@@ -1512,10 +1653,12 @@ function getLogsAndSettingsPage(clientName, logType, filters, pagination) {
     success: true,
     clientName: cleanClient,
     logType: mode,
+    canViewAllClients: isAgencyAdmin,
+    allClientsApplied: allowAllClients,
+    includeSettings: includeSettings,
     agentSettings: agentSettings,
     budget: budget,
-    logPage: logPage,
-    providerReadiness: wbGetProviderReadiness_(ss, cleanClient, f.campaignId || '')
+    logPage: logPage
   };
 }
 
@@ -1967,8 +2110,7 @@ function getTriggersLeasesAndQuotaStatus(clientName) {
     success: true,
     runtime: runtime,
     quota: quota,
-    upcomingFollowUps: upcomingFollowUps.slice(0, 50),
-    pilotRunnerNote: 'PilotSandboxRunner.js requires schema alignment (16/30/31/54 cols) before running live sandbox tests.'
+    upcomingFollowUps: upcomingFollowUps.slice(0, 50)
   };
 }
 
@@ -2016,7 +2158,6 @@ function runHeadlessDiagnosticsSuite(includeOfflineChecks, includeOver1000Test) 
     quota: quota,
     offlineChecks: offlineChecks,
     over1000Test: over1000Test,
-    pilotRunnerNote: 'PilotSandboxRunner.js requires schema alignment (16/30/31/54 cols) before running live sandbox tests.',
     ranAt: wbFormatDate_(new Date(), ss, true)
   };
 }
