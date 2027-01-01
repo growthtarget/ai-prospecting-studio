@@ -1476,6 +1476,13 @@ function processOutreachQueue_(forceDrafts, options) {
 
     if (isPreviewLive) {
       confirmMsg += 'Daily Send Limit: ' + previewUsed + ' / ' + previewCap + ' sent today (' + Math.max(0, previewCap - previewUsed) + ' remaining)\n';
+      const previewModeLow = previewMode.toLowerCase();
+      if (previewModeLow.indexOf('smartlead') >= 0 ||
+          previewModeLow.indexOf('instantly') >= 0 ||
+          previewModeLow.indexOf('webhook') >= 0 ||
+          previewModeLow.indexOf('custom') >= 0) {
+        confirmMsg += '⚠️ Note: Deliverability, bounces, replies, opt-outs & follow-ups are NOT synced automatically for ' + previewMode + ' yet — manage stops/reporting inside ' + previewMode + '.\n';
+      }
     }
     if (preview.otherCampaignReadyCount > 0) {
       confirmMsg += '• Excluded from other campaigns: ' + preview.otherCampaignReadyCount + '\n';
@@ -2261,6 +2268,18 @@ function processOutreachQueue_(forceDrafts, options) {
                   writeSenderCellWithRetry_(sheet, postRowIdx, cols.sentAtCol, nowIso, 'yyyy-mm-dd hh:mm:ss');
                 } catch (sErr) {
                   metaErrors.push('Sent At: ' + (sErr && sErr.message ? sErr.message : sErr));
+                }
+              }
+              if (cols.seqNoteCol >= 0 && finalStatus === 'Pushed to Sequencer') {
+                try {
+                  writeSenderCellWithRetry_(
+                    sheet,
+                    postRowIdx,
+                    cols.seqNoteCol,
+                    'Pushed to ' + rawProvider + ' (' + todayIso + ') — deliverability, opt-outs & follow-ups managed externally (no EmailEvents sync yet).'
+                  );
+                } catch (snErr) {
+                  metaErrors.push('Reply / Sequence Note: ' + (snErr && snErr.message ? snErr.message : snErr));
                 }
               }
 

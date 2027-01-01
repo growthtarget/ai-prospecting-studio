@@ -156,6 +156,80 @@ function executeOutreachHttpPost_(url, fetchOptions, providerLabel, rowDeadlineM
 }
 
 /**
+ * Validates HTTP 2xx bodies from Smartlead, Instantly, or Custom Webhook so
+ * silent failure payloads (e.g. HTTP 200 {"success": false} / upload_count: 0)
+ * are never recorded as "Pushed to Sequencer". Returns any provider tracking ID.
+ */
+function validateExternalPushResponse_(providerLabel, httpRes, kind) {
+  const text = String((httpRes && httpRes.text) || '').trim();
+  if (!text) return { trackId: '' };
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    // Plain-text 200 responses (e.g. "Accepted" / "OK" from Zapier/Make/n8n) stay valid for custom webhooks
+    if (kind === 'webhook') {
+      return { trackId: '' };
+    }
+    throw createOutreachDispatchError_(
+      providerLabel + ' returned non-JSON HTTP ' + ((httpRes && httpRes.code) || 200) + ' body: ' + text.slice(0, 200),
+      true
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { trackId: '' };
+  }
+
+  const statusLow = String(parsed.status || '').trim().toLowerCase();
+  const hasExplicitError = Boolean(
+    parsed.ok === false ||
+    parsed.success === false ||
+    statusLow === 'error' ||
+    statusLow === 'fail' ||
+    statusLow === 'failed' ||
+    (parsed.error !== undefined && parsed.error !== null && parsed.error !== false && String(parsed.error).trim() !== '')
+  );
+  if (hasExplicitError) {
+    const errDetail = parsed.error || parsed.message || text;
+    throw createOutreachDispatchError_(
+      providerLabel + ' rejected push (HTTP ' + ((httpRes && httpRes.code) || 200) + '): ' +
+        String(typeof errDetail === 'object' ? JSON.stringify(errDetail) : errDetail).slice(0, 240),
+      false
+    );
+  }
+
+  if (kind === 'smartlead' || kind === 'instantly') {
+    const invalidCount = Number(parsed.invalid_email_count);
+    const hasInvalidList = Array.isArray(parsed.invalid_emails) && parsed.invalid_emails.length > 0;
+    const uploadCountRaw = kind === 'smartlead' ? parsed.upload_count : parsed.leads_uploaded;
+    const uploadCount = (uploadCountRaw !== undefined && uploadCountRaw !== null && uploadCountRaw !== '')
+      ? Number(uploadCountRaw)
+      : NaN;
+
+    if ((isFinite(invalidCount) && invalidCount > 0) || hasInvalidList) {
+      throw createOutreachDispatchError_(
+        providerLabel + ' rejected lead email: ' + text.slice(0, 240),
+        false
+      );
+    }
+    if (isFinite(uploadCount) && uploadCount === 0) {
+      throw createOutreachDispatchError_(
+        providerLabel + ' accepted 0 leads (duplicate, invalid, or skipped): ' + text.slice(0, 240),
+        false
+      );
+    }
+  }
+
+  const rawId = parsed.id || parsed.lead_id || parsed.message_id || parsed.upload_id ||
+    (parsed.data && typeof parsed.data === 'object' ? (parsed.data.id || parsed.data.lead_id || parsed.data.message_id) : '') || '';
+  return {
+    trackId: rawId ? String(rawId).trim() : ''
+  };
+}
+
+/**
  * Resolves an optional client-scoped non-throwing configuration value from Script Properties only.
  * Strictly respects Client / Owner boundaries (external clients never fall back to local defaults,
  * and unresolved ownership returns '').
@@ -563,13 +637,18 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       }]
     };
 
-    executeOutreachHttpPost_(url, {
+    const slRes = executeOutreachHttpPost_(url, {
       method: 'post',
       contentType: 'application/json',
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
     }, 'Smartlead', rowDeadlineMs);
-    return { status: 'pushed_smartlead' };
+    const slCheck = validateExternalPushResponse_('Smartlead', slRes, 'smartlead');
+    return {
+      status: 'pushed_smartlead',
+      providerMessageId: slCheck.trackId,
+      queueTrackId: slCheck.trackId
+    };
   }
 
   // 4. Instantly Sequencer Integration (Option B)
@@ -601,13 +680,18 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       }
     };
 
-    executeOutreachHttpPost_(url, {
+    const inRes = executeOutreachHttpPost_(url, {
       method: 'post',
       contentType: 'application/json',
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
     }, 'Instantly', rowDeadlineMs);
-    return { status: 'pushed_instantly' };
+    const inCheck = validateExternalPushResponse_('Instantly', inRes, 'instantly');
+    return {
+      status: 'pushed_instantly',
+      providerMessageId: inCheck.trackId,
+      queueTrackId: inCheck.trackId
+    };
   }
 
   // 5. Custom HTTPS Webhook (Zapier, Make, n8n, CRM)
@@ -654,14 +738,19 @@ function dispatchOutreach_(item, provider, config, spreadsheet, msTokenCache) {
       timestamp: new Date().toISOString()
     };
 
-    executeOutreachHttpPost_(webhookUrl, {
+    const whRes = executeOutreachHttpPost_(webhookUrl, {
       method: 'post',
       contentType: 'application/json',
       headers: headers,
       payload: JSON.stringify(payload),
       muteHttpExceptions: true
     }, 'Webhook', rowDeadlineMs);
-    return { status: 'pushed_webhook' };
+    const whCheck = validateExternalPushResponse_('Webhook', whRes, 'webhook');
+    return {
+      status: 'pushed_webhook',
+      providerMessageId: whCheck.trackId,
+      queueTrackId: whCheck.trackId
+    };
   }
 
   throw createOutreachDispatchError_('Unsupported email sender provider: ' + provider, false);

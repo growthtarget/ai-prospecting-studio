@@ -1905,7 +1905,7 @@ function syncQueueWithSequenceUpdates_(ss, seqEventsMap) {
     const currNote = seqNoteCol ? String(row[seqNoteCol - 1] || '').trim() : '';
     const currSendLow = sendStatusCol ? String(row[sendStatusCol - 1] || '').trim().toLowerCase() : '';
 
-    if (isTerminalSequenceStatus_(currSeqStatus)) continue;
+    if (isTerminalSequenceStatus_(currSeqStatus) || currSendLow === 'pushed to sequencer') continue;
 
     let targetStep = currStep;
     let targetStatus = currSeqStatus;
@@ -1914,10 +1914,10 @@ function syncQueueWithSequenceUpdates_(ss, seqEventsMap) {
 
     const sentDateObj = evInfo.sentDate || (sentAtCol && row[sentAtCol - 1] ? new Date(row[sentAtCol - 1]) : null);
     const sentDateIso = sentDateObj ? formatDeliverabilityIsoDate_(sentDateObj, ss) : '';
-    if ((evInfo.hasSent || currSendLow === 'sent' || currSendLow === 'pushed to sequencer') && targetStep === 0) {
+    if ((evInfo.hasSent || currSendLow === 'sent') && targetStep === 0) {
       targetStep = 1;
     }
-    if ((evInfo.hasSent || currSendLow === 'sent' || currSendLow === 'pushed to sequencer') &&
+    if ((evInfo.hasSent || currSendLow === 'sent') &&
         (!targetStatus || targetStatus === 'Draft Only (Awaiting Email 1)')) {
       const dueFromSent = addBusinessDaysIso_(sentDateObj || new Date(), timing.fu1Days, ss);
       targetStatus = 'Active (Next Due)';
